@@ -2,11 +2,16 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   DEFAULT_DATE_OVERRIDES,
+  DEFAULT_HERO_SHOWCASE_URL,
   DEFAULT_SCHEDULE_PROFILES,
   DEFAULT_SEASONAL_CAMPAIGNS,
   DEFAULT_STUDIO_SETTINGS,
   PACKAGES,
+  PORTFOLIO_ITEMS,
+  SEED_BOOKINGS,
+  SEED_GALLERIES,
 } from '../data/catalog';
+import { normalizeWorkerBaseUrl } from '../services/bridgeApi';
 import { CustomPromoCode, GalleryPhoto } from '../types/studio';
 import { normalizeImageUrl } from './mediaHelper';
 import {
@@ -15,6 +20,7 @@ import {
   calculateGallerySelection,
   calculateQuote,
   detectInAppBrowser,
+  generateDppLaunchBat,
   generateRawFilterScripts,
   resolveActiveSeason,
   resolveDaySlots,
@@ -233,4 +239,54 @@ test('buildVietQrUrl, resolvePaymentQrUrl and detectInAppBrowser produce valid o
 
   assert.equal(detectInAppBrowser('Mozilla/5.0 Zalo/24.0'), 'Zalo');
   assert.equal(detectInAppBrowser('Mozilla/5.0 Chrome/120.0'), null);
+});
+
+test('generateDppLaunchBat creates safe Windows .bat for .CR2/.CR3 and strips shell metacharacters', () => {
+  const photos: GalleryPhoto[] = [
+    {
+      id: 'p1',
+      filename: 'IMG_7001.JPG',
+      rawFilename: '..\\..\\IMG_7001.CR3',
+      previewUrl: '',
+      finalUrl: '',
+      selected: true,
+      tier: 'beauty_pro',
+      tags: ['Mịn da'],
+      note: 'Chỉnh sáng & xóa dây điện | test',
+    },
+  ];
+
+  const bat = generateDppLaunchBat('NS261299', photos, {
+    rawRootFolder: 'D:\\RAW\\2026-12',
+    customerName: 'Nguyen Van A & Co',
+  });
+
+  assert.ok(bat.includes('02_Can_Retouch_NS261299'));
+  assert.ok(bat.includes('IMG_7001.CR2'));
+  assert.ok(bat.includes('IMG_7001.CR3'));
+  assert.ok(bat.includes('DPP4.exe'));
+  assert.ok(bat.includes('YEU_CAU_RETOUCH.txt'));
+  assert.equal(bat.includes('..\\..'), false);
+  assert.equal(bat.includes('& Co'), false);
+  assert.equal(bat.includes('| test'), false);
+});
+
+test('normalizeWorkerBaseUrl auto-prepends https for bare worker hostnames and rejects unsafe schemes', () => {
+  assert.equal(
+    normalizeWorkerBaseUrl('nostaldern-bridge.example.workers.dev/'),
+    'https://nostaldern-bridge.example.workers.dev',
+  );
+  assert.equal(
+    normalizeWorkerBaseUrl('https://nostaldern-bridge.example.workers.dev///'),
+    'https://nostaldern-bridge.example.workers.dev',
+  );
+  assert.equal(normalizeWorkerBaseUrl('javascript:alert(1)'), '');
+  assert.equal(normalizeWorkerBaseUrl('not a url'), '');
+});
+
+test('default catalog ships cleanly without AI showcase images or seeded demo orders', () => {
+  assert.equal(DEFAULT_HERO_SHOWCASE_URL, '');
+  assert.equal(PORTFOLIO_ITEMS.length, 0);
+  assert.equal(SEED_BOOKINGS.length, 0);
+  assert.equal(SEED_GALLERIES.length, 0);
 });

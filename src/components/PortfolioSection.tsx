@@ -1,6 +1,7 @@
 import { ArrowRight, Camera, ChevronLeft, ChevronRight, MessageSquare, X } from 'lucide-react';
 import { useEffect, useState } from 'react';
 import { PackageCategory, PortfolioItem, SiteContent } from '../types/studio';
+import { sanitizeImageSrc } from '../utils/mediaHelper';
 
 interface PortfolioSectionProps {
   portfolio: PortfolioItem[];
@@ -145,9 +146,9 @@ export function PortfolioSection({
                       isTallLead ? 'aspect-[3/4] sm:h-full' : 'aspect-[4/3]'
                     }`}
                   >
-                    {!isBroken ? (
+                    {!isBroken && sanitizeImageSrc(item.imageUrl) ? (
                       <img
-                        src={item.imageUrl}
+                        src={sanitizeImageSrc(item.imageUrl)}
                         alt={item.title}
                         loading={idx < 2 ? 'eager' : 'lazy'}
                         referrerPolicy="no-referrer"
@@ -221,7 +222,7 @@ export function PortfolioSection({
               )}
 
               <img
-                src={lightboxItem.imageUrl}
+                src={sanitizeImageSrc(lightboxItem.imageUrl)}
                 alt={lightboxItem.title}
                 referrerPolicy="no-referrer"
                 draggable={false}

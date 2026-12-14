@@ -6,6 +6,7 @@ export interface WorkerEnv {
 
   // Firebase Service Account credentials (set via `wrangler secret put`)
   FIREBASE_PROJECT_ID: string;
+  FIREBASE_DATABASE_ID?: string;
   FIREBASE_CLIENT_EMAIL: string;
   FIREBASE_PRIVATE_KEY: string;
 
@@ -13,13 +14,23 @@ export interface WorkerEnv {
   ADMIN_UPLOAD_KEY: string;
   WEBHOOK_SECRET: string;
   PAYOS_CHECKSUM_KEY?: string;
+  MEDIA_SIGNING_SECRET?: string;
 
   // Non-secret config vars (defined in wrangler.toml)
   ALLOWED_ORIGINS?: string;
   DRIVE_ROOT_FOLDER_NAME?: string;
+  ADMIN_EMAIL?: string;
 }
 
 export type DriveFolderKind = 'raw' | 'retouch';
+
+export type MediaTokenMode = 'preview' | 'download';
+
+export interface VerifiedFirebaseUser {
+  uid: string;
+  email: string;
+  emailVerified: boolean;
+}
 
 export interface DriveFolderTree {
   rootFolderId: string;

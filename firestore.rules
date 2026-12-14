@@ -11,6 +11,14 @@ service cloud.firestore {
       return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
     }
 
+    function isSafeOptionalUrl(url, maxLen) {
+      return url is string && url.size() <= maxLen && (url == '' || url.matches('^(https://|/assets/).+$'));
+    }
+
+    function isSafeHttpsOptionalUrl(url, maxLen) {
+      return url is string && url.size() <= maxLen && (url == '' || url.matches('^https://.+$'));
+    }
+
     function incoming() {
       return request.resource.data;
     }
@@ -52,7 +60,7 @@ service cloud.firestore {
       (!('bankName' in data) || (data.bankName is string && data.bankName.size() <= 80)) &&
       data.bankAccount is string && data.bankAccount.size() >= 4 && data.bankAccount.size() <= 40 &&
       data.bankAccountName is string && data.bankAccountName.size() >= 2 && data.bankAccountName.size() <= 80 &&
-      (!('qrImageUrl' in data) || (data.qrImageUrl is string && data.qrImageUrl.size() <= 500)) &&
+      (!('qrImageUrl' in data) || isSafeOptionalUrl(data.qrImageUrl, 500)) &&
       data.seasonMode in ['auto', 'manual'] &&
       data.manualSeasonId is string && data.manualSeasonId.size() >= 1 && data.manualSeasonId.size() <= 40 &&
       data.activeProfileId is string && data.activeProfileId.size() >= 1 && data.activeProfileId.size() <= 64 &&
@@ -89,22 +97,22 @@ service cloud.firestore {
       ]) &&
       data.brandName is string && data.brandName.size() >= 1 && data.brandName.size() <= 80 &&
       data.brandSubtitle is string && data.brandSubtitle.size() <= 120 &&
-      data.logoUrl is string && data.logoUrl.size() <= 500 &&
+      isSafeOptionalUrl(data.logoUrl, 500) &&
       data.zaloPhone is string && data.zaloPhone.size() <= 32 &&
-      data.zaloUrl is string && data.zaloUrl.size() <= 300 &&
+      isSafeHttpsOptionalUrl(data.zaloUrl, 300) &&
       data.tiktokHandle is string && data.tiktokHandle.size() <= 64 &&
-      data.tiktokUrl is string && data.tiktokUrl.size() <= 300 &&
+      isSafeHttpsOptionalUrl(data.tiktokUrl, 300) &&
       data.region is string && data.region.size() <= 160 &&
       data.cameraGear is string && data.cameraGear.size() <= 160 &&
-      data.heroCoverUrl is string && data.heroCoverUrl.size() <= 500 &&
+      isSafeOptionalUrl(data.heroCoverUrl, 500) &&
       data.heroCaption is string && data.heroCaption.size() <= 160 &&
       data.portfolioHeading is string && data.portfolioHeading.size() <= 140 &&
       data.portfolioSubheading is string && data.portfolioSubheading.size() <= 300 &&
       data.beforeAfterTitle is string && data.beforeAfterTitle.size() <= 140 &&
       data.beforeAfterSubtitle is string && data.beforeAfterSubtitle.size() <= 300 &&
       data.beforeAfterExif is string && data.beforeAfterExif.size() <= 120 &&
-      data.beforeAfterRawUrl is string && data.beforeAfterRawUrl.size() <= 500 &&
-      data.beforeAfterRetouchUrl is string && data.beforeAfterRetouchUrl.size() <= 500 &&
+      isSafeOptionalUrl(data.beforeAfterRawUrl, 500) &&
+      isSafeOptionalUrl(data.beforeAfterRetouchUrl, 500) &&
       data.aboutKicker is string && data.aboutKicker.size() <= 80 &&
       data.aboutTitle is string && data.aboutTitle.size() <= 160 &&
       data.aboutBody is string && data.aboutBody.size() <= 800 &&
@@ -150,6 +158,7 @@ service cloud.firestore {
       data.exif is string && data.exif.size() <= 120 &&
       data.location is string && data.location.size() <= 140 &&
       data.imageUrl is string && data.imageUrl.size() >= 1 && data.imageUrl.size() <= 500 &&
+      data.imageUrl.matches('^(https://|/assets/).+$') &&
       data.aspect in ['portrait', 'landscape'] &&
       data.updatedAt == request.time;
     }
@@ -226,7 +235,7 @@ service cloud.firestore {
       data.minOrder is number && data.minOrder >= 0 && data.minOrder <= 10000000 &&
       (!('freeAddonId' in data) || (data.freeAddonId is string && data.freeAddonId.size() <= 64)) &&
       (!('featuredPackageIds' in data) || (data.featuredPackageIds is list && data.featuredPackageIds.size() <= 10)) &&
-      (!('heroImage' in data) || (data.heroImage is string && data.heroImage.size() <= 500)) &&
+      (!('heroImage' in data) || isSafeOptionalUrl(data.heroImage, 500)) &&
       (!('accentSeason' in data) || (data.accentSeason is string && data.accentSeason.size() <= 32)) &&
       data.updatedAt == request.time;
     }
@@ -263,7 +272,7 @@ service cloud.firestore {
       data.keys().hasOnly([
         'bookingCode', 'ownerUid', 'customerName', 'customerPhone', 'location',
         'date', 'slotId', 'packageId', 'packageName', 'addonIds', 'promoCode', 'discountAmount',
-        'seasonId', 'peopleCount', 'notes', 'paymentMethod', 'bankRef',
+        'seasonId', 'peopleCount', 'notes', 'paymentMethod', 'bankRef', 'processedBankRefs',
         'totalAmount', 'depositAmount', 'paidAmount', 'status',
         'allowPortfolio', 'galleryPin', 'retouchQuota', 'confirmedAtIso',
         'rootFolderId', 'rawFolderId', 'retouchFolderId', 'driveFolderUrl',
@@ -286,12 +295,13 @@ service cloud.firestore {
       (!('notes' in data) || (data.notes is string && data.notes.size() <= 500)) &&
       (!('paymentMethod' in data) || (data.paymentMethod in ['vietqr', 'zalo_hold'])) &&
       (!('bankRef' in data) || (data.bankRef is string && data.bankRef.size() <= 80)) &&
+      (!('processedBankRefs' in data) || (data.processedBankRefs is list && data.processedBankRefs.size() <= 20 && (data.processedBankRefs.size() == 0 || data.processedBankRefs[0] is string))) &&
       (!('retouchQuota' in data) || (data.retouchQuota is number && data.retouchQuota >= 0 && data.retouchQuota <= 200)) &&
       (!('confirmedAtIso' in data) || (data.confirmedAtIso is string && data.confirmedAtIso.size() <= 40)) &&
       (!('rootFolderId' in data) || (data.rootFolderId is string && data.rootFolderId.size() <= 128)) &&
       (!('rawFolderId' in data) || (data.rawFolderId is string && data.rawFolderId.size() <= 128)) &&
       (!('retouchFolderId' in data) || (data.retouchFolderId is string && data.retouchFolderId.size() <= 128)) &&
-      (!('driveFolderUrl' in data) || (data.driveFolderUrl is string && data.driveFolderUrl.size() <= 300)) &&
+      (!('driveFolderUrl' in data) || isSafeHttpsOptionalUrl(data.driveFolderUrl, 300)) &&
       data.totalAmount is number && data.totalAmount >= 0 && data.totalAmount <= 50000000 &&
       data.depositAmount is number && data.depositAmount >= 0 && data.depositAmount <= 50000000 &&
       data.paidAmount is number && data.paidAmount >= 0 && data.paidAmount <= 50000000 &&
@@ -318,7 +328,7 @@ service cloud.firestore {
       (!('customerName' in data) || (data.customerName is string && data.customerName.size() <= 100)) &&
       (!('packageName' in data) || (data.packageName is string && data.packageName.size() <= 100)) &&
       data.pin is string && data.pin.size() == 4 && data.pin.matches('^[0-9]{4}$') &&
-      data.driveFolderUrl is string && data.driveFolderUrl.size() <= 300 &&
+      isSafeHttpsOptionalUrl(data.driveFolderUrl, 300) &&
       (!('rootFolderId' in data) || (data.rootFolderId is string && data.rootFolderId.size() <= 128)) &&
       (!('rawFolderId' in data) || (data.rawFolderId is string && data.rawFolderId.size() <= 128)) &&
       (!('retouchFolderId' in data) || (data.retouchFolderId is string && data.retouchFolderId.size() <= 128)) &&
@@ -425,6 +435,11 @@ service cloud.firestore {
             incoming().depositAmount >= 20000 &&
             incoming().depositAmount <= incoming().totalAmount &&
             (!('bankRef' in incoming()) || incoming().bankRef == '') &&
+            !('processedBankRefs' in incoming()) &&
+            !('rootFolderId' in incoming()) &&
+            !('rawFolderId' in incoming()) &&
+            !('retouchFolderId' in incoming()) &&
+            (!('driveFolderUrl' in incoming()) || incoming().driveFolderUrl == '') &&
             (!('discountAmount' in incoming()) || incoming().discountAmount <= incoming().totalAmount * 4)
           )
         );
@@ -509,18 +524,23 @@ service cloud.firestore {
       allow create: if isValidChatThreadId(threadId) &&
         isValidChatThread(incoming()) &&
         incoming().threadId == threadId &&
-        incoming().status == 'open';
+        incoming().status == 'open' &&
+        incoming().unreadByAdmin <= 1 &&
+        incoming().unreadByCustomer == 0;
       allow update: if isValidChatThreadId(threadId) &&
         isValidChatThread(incoming()) &&
         incoming().threadId == existing().threadId &&
         incoming().createdAtIso == existing().createdAtIso &&
         (
           isAdmin() || (
+            incoming().customerName == existing().customerName &&
+            incoming().customerPhone == existing().customerPhone &&
+            incoming().bookingCode == existing().bookingCode &&
             incoming().status == 'open' &&
+            incoming().unreadByAdmin <= existing().unreadByAdmin + 1 &&
             incoming().unreadByAdmin <= 200 &&
             incoming().unreadByCustomer <= existing().unreadByCustomer &&
             incoming().diff(existing()).affectedKeys().hasOnly([
-              'customerName', 'customerPhone', 'bookingCode',
               'lastMessage', 'lastMessageAtIso', 'unreadByAdmin', 'unreadByCustomer', 'status', 'updatedAt'
             ])
           )
@@ -535,10 +555,10 @@ service cloud.firestore {
           isValidChatMessage(incoming()) &&
           incoming().id == messageId &&
           incoming().threadId == threadId &&
+          exists(/databases/$(database)/documents/chat_threads/$(threadId)) &&
           (incoming().sender == 'customer' || isAdmin());
         allow update, delete: if isAdmin();
       }
     }
   }
 }
-

@@ -391,31 +391,54 @@ export function calculateGallerySelection(
   };
 }
 
+function sanitizeBatchText(raw: string): string {
+  return raw
+    .replace(/[\r\n]+/g, ' ')
+    .replace(/[&|<>%^"`]/g, '')
+    .trim();
+}
+
+function sanitizeRawFilename(raw: string): string {
+  const base = raw.split(/[\\/]/).pop() || '';
+  return base.replace(/[^A-Za-z0-9._-]/g, '').slice(0, 120);
+}
+
 export function generateRawFilterScripts(bookingCode: string, photos: GalleryPhoto[]): {
   powershell: string;
   python: string;
 } {
+  const safeCode = bookingCode.trim().toUpperCase().replace(/[^A-Z0-9_-]/g, '') || 'DON_CHUP';
   const selected = photos.filter((p) => p.selected);
-  const rawList = selected.map((p) => p.rawFilename);
+  const rawList = selected.map((p) => sanitizeRawFilename(p.rawFilename || p.filename)).filter(Boolean);
 
   const psFiles = rawList.map((f) => `"${f}"`).join(', ');
-  const powershell = `# Nostaldern RAW (.CR2) Filter Script — Đơn ${bookingCode}
+  const powershell = `# Nostaldern RAW (.CR2/.CR3) Filter Script — Don ${safeCode}
 $SourceDir = ".\\RAW_Originals"
-$TargetDir = ".\\${bookingCode}_Selected_RAW"
+$TargetDir = ".\\02_Can_Retouch_${safeCode}"
 New-Item -ItemType Directory -Force -Path $TargetDir | Out-Null
 $Files = @(${psFiles})
 foreach ($f in $Files) {
-  $src = Join-Path $SourceDir $f
-  if (Test-Path $src) { Copy-Item $src -Destination $TargetDir; Write-Host "Copied $f" }
-  else { Write-Warning "Missing $f" }
+  $base = [System.IO.Path]::GetFileNameWithoutExtension($f)
+  $candidates = @($f, "$base.CR2", "$base.CR3", "$base.cr2", "$base.cr3")
+  $copied = $false
+  foreach ($cand in $candidates) {
+    $src = Join-Path $SourceDir $cand
+    if (Test-Path $src) {
+      Copy-Item $src -Destination $TargetDir -Force
+      Write-Host "Copied $cand"
+      $copied = $true
+      break
+    }
+  }
+  if (-not $copied) { Write-Warning "Missing $f" }
 }`;
 
   const pyFiles = rawList.map((f) => `    "${f}",`).join('\n');
-  const python = `# Nostaldern RAW (.CR2) Filter Script — Đơn ${bookingCode}
+  const python = `# Nostaldern RAW (.CR2/.CR3) Filter Script — Don ${safeCode}
 import os, shutil
 
 SOURCE_DIR = "./RAW_Originals"
-TARGET_DIR = "./${bookingCode}_Selected_RAW"
+TARGET_DIR = "./02_Can_Retouch_${safeCode}"
 os.makedirs(TARGET_DIR, exist_ok=True)
 
 FILES = [
@@ -423,14 +446,111 @@ ${pyFiles}
 ]
 
 for filename in FILES:
-    src = os.path.join(SOURCE_DIR, filename)
-    if os.path.exists(src):
-        shutil.copy2(src, os.path.join(TARGET_DIR, filename))
-        print(f"Copied {filename}")
-    else:
+    stem, _ = os.path.splitext(filename)
+    copied = False
+    for cand in [filename, f"{stem}.CR2", f"{stem}.CR3", f"{stem}.cr2", f"{stem}.cr3"]:
+        src = os.path.join(SOURCE_DIR, cand)
+        if os.path.exists(src):
+            shutil.copy2(src, os.path.join(TARGET_DIR, cand))
+            print(f"Copied {cand}")
+            copied = True
+            break
+    if not copied:
         print(f"Missing {filename}")`;
 
   return { powershell, python };
+}
+
+export function generateDppLaunchBat(
+  bookingCode: string,
+  photos: GalleryPhoto[],
+  options?: {
+    customDppPath?: string;
+    rawRootFolder?: string;
+    customerName?: string;
+  },
+): string {
+  const safeCode = bookingCode.trim().toUpperCase().replace(/[^A-Z0-9_-]/g, '') || 'DON_CHUP';
+  const safeCustomer = sanitizeBatchText(options?.customerName || 'Khach hang');
+  const safeDppPath = sanitizeBatchText(
+    options?.customDppPath || 'C:\\Program Files\\Canon\\Digital Photo Professional 4\\DPP4.exe',
+  );
+  const safeRawFolder = sanitizeBatchText(options?.rawRootFolder || '');
+
+  const selected = photos.filter((p) => p.selected);
+  const targetPhotos = selected.length > 0 ? selected : photos;
+  const stems = Array.from(
+    new Set(
+      targetPhotos
+        .map((p) => sanitizeRawFilename(p.rawFilename || p.filename))
+        .filter(Boolean)
+        .map((f) => f.replace(/\.[^.]+$/, '')),
+    ),
+  );
+
+  const briefLines = selected.map((p, idx) => {
+    const tierLabel = p.tier === 'beauty_pro' ? 'Beauty Pro' : 'Co ban';
+    const tags = p.tags.length > 0 ? `[${sanitizeBatchText(p.tags.join(', '))}]` : '[Mac dinh]';
+    const note = p.note.trim() ? ` - Ghi chu: ${sanitizeBatchText(p.note)}` : '';
+    return `${idx + 1}. ${sanitizeRawFilename(p.rawFilename || p.filename)} (${tierLabel}) ${tags}${note}`;
+  });
+
+  const copyCommands =
+    stems.length > 0
+      ? stems
+          .map(
+            (stem) =>
+              `if exist "%SRC_DIR%\\${stem}.CR2" (copy /Y "%SRC_DIR%\\${stem}.CR2" "%OUT_DIR%\\" >nul & set /a COPIED+=1) else if exist "%SRC_DIR%\\${stem}.CR3" (copy /Y "%SRC_DIR%\\${stem}.CR3" "%OUT_DIR%\\" >nul & set /a COPIED+=1) else if exist "%SRC_DIR%\\${stem}.JPG" (copy /Y "%SRC_DIR%\\${stem}.JPG" "%OUT_DIR%\\" >nul & set /a COPIED+=1) else (echo [THIEU] ${stem}.CR2/.CR3)`,
+          )
+          .join('\r\n')
+      : 'echo Khong co danh sach file chon cu the, se mo thang thu muc RAW goc.';
+
+  const briefCommands =
+    briefLines.length > 0
+      ? briefLines.map((line) => `>> "%BRIEF_FILE%" echo ${line}`).join('\r\n')
+      : '>> "%BRIEF_FILE%" echo Khach chua de lai ghi chu retouch rieng.';
+
+  const sourceLine = safeRawFolder
+    ? `set "SRC_DIR=${safeRawFolder}"`
+    : 'set "SRC_DIR=%~dp0"';
+
+  return [
+    '@echo off',
+    'chcp 65001 >nul',
+    `title Nostaldern x Canon DPP 4 — Don ${safeCode}`,
+    'echo ============================================================',
+    `echo   NOSTALDERN CANON DPP 4 LAUNCHER — DON ${safeCode}`,
+    `echo   Khach hang: ${safeCustomer}`,
+    'echo ============================================================',
+    sourceLine,
+    'if "%SRC_DIR:~-1%"=="\\" set "SRC_DIR=%SRC_DIR:~0,-1%"',
+    `set "OUT_DIR=%SRC_DIR%\\02_Can_Retouch_${safeCode}"`,
+    'if not exist "%OUT_DIR%" mkdir "%OUT_DIR%"',
+    'set /a COPIED=0',
+    '',
+    'echo Dang loc anh khach chon (.CR2 / .CR3) vao %OUT_DIR% ...',
+    copyCommands,
+    '',
+    'set "BRIEF_FILE=%OUT_DIR%\\YEU_CAU_RETOUCH.txt"',
+    `> "%BRIEF_FILE%" echo NOSTALDERN PHIEU RETOUCH — DON ${safeCode} (${safeCustomer})`,
+    '>> "%BRIEF_FILE%" echo ============================================================',
+    briefCommands,
+    'echo Da sao chep %COPIED% file va tao phieu YEU_CAU_RETOUCH.txt.',
+    '',
+    'set "DPP_EXE="',
+    `if exist "${safeDppPath}" set "DPP_EXE=${safeDppPath}"`,
+    'if not defined DPP_EXE if exist "C:\\Program Files\\Canon\\Digital Photo Professional 4\\DPP4.exe" set "DPP_EXE=C:\\Program Files\\Canon\\Digital Photo Professional 4\\DPP4.exe"',
+    'if not defined DPP_EXE if exist "C:\\Program Files (x86)\\Canon\\Digital Photo Professional 4\\DPP4.exe" set "DPP_EXE=C:\\Program Files (x86)\\Canon\\Digital Photo Professional 4\\DPP4.exe"',
+    '',
+    'if defined DPP_EXE (',
+    '  echo Dang mo Canon Digital Photo Professional 4...',
+    '  start "" "%DPP_EXE%" "%OUT_DIR%"',
+    ') else (',
+    '  echo [CHUA TIM THAY DPP4.exe] Dang mo thu muc ket qua bang Explorer...',
+    '  explorer "%OUT_DIR%"',
+    ')',
+    'timeout /t 3 >nul',
+  ].join('\r\n');
 }
 
 export function detectInAppBrowser(userAgent: string): string | null {

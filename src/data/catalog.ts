@@ -16,7 +16,7 @@ import type {
 } from '../types/studio.ts';
 
 export const BRAND_LOGO_URL = '/assets/aistudio/logo_f1f774b8.png';
-export const DEFAULT_HERO_SHOWCASE_URL = '/assets/showcase/hero_courtyard_portrait.jpg';
+export const DEFAULT_HERO_SHOWCASE_URL = '';
 
 export const ADMIN_EMAIL = 'nguyenvanthat2345@gmail.com';
 
@@ -725,49 +725,8 @@ export const DEFAULT_DATE_OVERRIDES: DateOverride[] = [
   },
 ];
 
-// Curated editorial showcase works (Admin can replace or delete anytime in Admin Portal).
-export const PORTFOLIO_ITEMS: PortfolioItem[] = [
-  {
-    id: 'sample-solo-aodai',
-    title: 'Nắng chiều Áo Dài bên tường vàng',
-    category: 'solo',
-    categoryLabel: 'Solo & Tết',
-    exif: '50mm · f/1.8 · 1/640s · ISO 160 · RAW',
-    location: 'Phố cổ & Hành lang trường, Long Xuyên',
-    imageUrl: '/assets/showcase/portfolio_solo_aodai.jpg',
-    aspect: 'portrait',
-  },
-  {
-    id: 'sample-duo-cafe',
-    title: 'Buổi chiều đôi bạn thân góc cửa sổ',
-    category: 'duo_squad',
-    categoryLabel: 'Duo & Cafe',
-    exif: '35mm · f/2.0 · 1/250s · ISO 400 · RAW',
-    location: 'Quán Cafe Gỗ, Châu Thành',
-    imageUrl: '/assets/showcase/portfolio_duo_cafe.jpg',
-    aspect: 'landscape',
-  },
-  {
-    id: 'sample-school-sport',
-    title: 'Tan học & Giải đấu sân trường hoàng hôn',
-    category: 'sport_action',
-    categoryLabel: 'Thể thao',
-    exif: '85mm · f/2.0 · 1/1250s · ISO 320 · RAW',
-    location: 'Sân thể thao THPT, An Giang',
-    imageUrl: '/assets/showcase/portfolio_school_sport.jpg',
-    aspect: 'landscape',
-  },
-  {
-    id: 'sample-school-courtyard',
-    title: 'Hành lang giờ tan trường nắng vàng',
-    category: 'school_yearbook',
-    categoryLabel: 'Trường lớp',
-    exif: '35mm · f/1.8 · 1/500s · ISO 200 · RAW',
-    location: 'Khuôn viên trường, Long Xuyên',
-    imageUrl: '/assets/showcase/hero_courtyard_portrait.jpg',
-    aspect: 'landscape',
-  },
-];
+// Portfolio works uploaded by Admin (starts clean with no AI placeholder images).
+export const PORTFOLIO_ITEMS: PortfolioItem[] = [];
 
 export const STUDIO_PROCESS_STEPS = [
   {
@@ -809,108 +768,6 @@ export const STUDIO_FAQ_ITEMS = [
   },
 ];
 
-export const SEED_BOOKINGS: BookingRecord[] = [
-  {
-    bookingCode: 'NS261201',
-    ownerUid: 'demo-user',
-    customerName: 'Nguyễn Minh Thư',
-    customerPhone: '0912345678',
-    location: 'Cafe Góc Phố, Long Xuyên',
-    date: '2026-12-13',
-    slotId: 'evening',
-    slotLabel: 'Ca Tối · 18:00 – 20:30',
-    packageId: 'solo-night',
-    packageName: 'Solo Night',
-    addonSummary: ['Full Color Preset cả bộ (+35k)'],
-    promoCode: 'NOEL2026',
-    discountAmount: 0,
-    seasonId: 'christmas',
-    peopleCount: 1,
-    notes: 'Chụp concept đèn Giáng sinh trước quán cafe.',
-    paymentMethod: 'vietqr',
-    bankRef: 'MB261201994',
-    totalAmount: 114000,
-    depositAmount: 20000,
-    paidAmount: 20000,
-    status: 'selecting',
-    allowPortfolio: true,
-    galleryPin: '1234',
-    retouchQuota: 6,
-    createdAtIso: '2026-12-11T09:30:00.000Z',
-    confirmedAtIso: '2026-12-11T09:36:00.000Z',
-  },
-  {
-    bookingCode: 'NS261202',
-    ownerUid: 'demo-user',
-    customerName: 'Trần Gia Huy & Nhóm 12A2',
-    customerPhone: '0987654321',
-    location: 'Sân trường THPT Long Xuyên',
-    date: '2026-12-19',
-    slotId: 'morning',
-    slotLabel: 'Ca Sáng · 07:30 – 10:30',
-    packageId: 'squad-max',
-    packageName: 'Squad Max (4 người)',
-    addonSummary: ['Extra Time (+20k)'],
-    promoCode: '',
-    discountAmount: 0,
-    seasonId: 'christmas',
-    peopleCount: 4,
-    notes: 'Chụp đồng phục trắng & áo khoác mùa đông.',
-    paymentMethod: 'vietqr',
-    bankRef: 'MB261202310',
-    totalAmount: 140000,
-    depositAmount: 42000,
-    paidAmount: 42000,
-    status: 'deposited',
-    allowPortfolio: true,
-    galleryPin: '4589',
-    retouchQuota: 16,
-    createdAtIso: '2026-12-12T08:15:00.000Z',
-    confirmedAtIso: '2026-12-12T08:22:00.000Z',
-  },
-  {
-    bookingCode: 'NS261203',
-    ownerUid: 'demo-user',
-    customerName: 'Lê Ngọc Khánh Vy',
-    customerPhone: '0939112233',
-    location: 'Đình Mỹ Phước, Long Xuyên',
-    date: '2026-12-20',
-    slotId: 'afternoon',
-    slotLabel: 'Ca Chiều · 14:30 – 17:30',
-    packageId: 'solo-plus',
-    packageName: 'Solo Plus',
-    addonSummary: [],
-    promoCode: '',
-    discountAmount: 0,
-    seasonId: 'christmas',
-    peopleCount: 1,
-    notes: 'Chụp sớm bộ Áo Dài đón Tết.',
-    paymentMethod: 'zalo_hold',
-    bankRef: '',
-    totalAmount: 69000,
-    depositAmount: 20000,
-    paidAmount: 0,
-    status: 'pending',
-    allowPortfolio: false,
-    galleryPin: '7721',
-    retouchQuota: 8,
-    createdAtIso: '2026-12-12T14:00:00.000Z',
-  },
-];
+export const SEED_BOOKINGS: BookingRecord[] = [];
 
-export const SEED_GALLERIES: GalleryRecord[] = [
-  {
-    bookingCode: 'NS261201',
-    ownerUid: 'demo-user',
-    customerName: 'Nguyễn Minh Thư',
-    packageName: 'Solo Night',
-    pin: '1234',
-    driveFolderUrl: 'https://drive.google.com/drive/folders/nostaldern-NS261201',
-    retouchQuota: 6,
-    selectionLocked: false,
-    balancePaid: false,
-    balanceAmount: 94000,
-    updatedAtIso: '2026-12-12T10:00:00.000Z',
-    photos: [],
-  },
-];
+export const SEED_GALLERIES: GalleryRecord[] = [];

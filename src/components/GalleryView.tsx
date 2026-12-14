@@ -1,4 +1,5 @@
 import { downloadZip } from 'client-zip';
+import { User } from 'firebase/auth';
 import {
   AlertTriangle,
   Check,
@@ -13,14 +14,18 @@ import {
   ImagePlus,
   Loader2,
   Lock,
+  LogIn,
+  LogOut,
   Maximize2,
   RefreshCw,
   ShieldAlert,
+  ShieldCheck,
   Sparkles,
   X,
 } from 'lucide-react';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { RETOUCH_TAGS } from '../data/catalog';
+import { ADMIN_EMAIL, RETOUCH_TAGS } from '../data/catalog';
+import { signInWithGoogle, signOutUser } from '../services/firebase';
 import {
   formatFileSize,
   isBridgeConfigured,
@@ -39,6 +44,8 @@ import {
   unwrapSignedCache,
   wrapSignedCache,
 } from '../utils/antiTamper';
+import { sanitizeExternalHref } from '../utils/mediaHelper';
+import { WatermarkedProofCanvas } from './WatermarkedProofCanvas';
 import {
   calculateGallerySelection,
   detectInAppBrowser,
@@ -68,6 +75,7 @@ function writePinLockState(state: PinLockoutState): void {
 }
 
 interface GalleryViewProps {
+  authUser: User | null;
   galleries: GalleryRecord[];
   bank: BankConfig;
   initialBookingCode?: string;
@@ -76,17 +84,18 @@ interface GalleryViewProps {
 }
 
 export function GalleryView({
+  authUser,
   galleries,
   bank,
   initialBookingCode = '',
   initialPin = '',
   onUpdateGallery,
 }: GalleryViewProps) {
-  const [codeInput, setCodeInput] = useState(initialBookingCode || 'NS261201');
+  const isVerifiedCustomer = Boolean(authUser && authUser.emailVerified);
+  const [signingInGoogle, setSigningInGoogle] = useState(false);
+  const [codeInput, setCodeInput] = useState(initialBookingCode || '');
   const [pinInput, setPinInput] = useState(initialPin || '');
-  const [unlockedCode, setUnlockedCode] = useState<string | null>(
-    initialBookingCode && initialPin ? initialBookingCode : null,
-  );
+  const [unlockedCode, setUnlockedCode] = useState<string | null>(null);
   const [unlockedPin, setUnlockedPin] = useState<string>(initialPin || '');
   const [remoteGallery, setRemoteGallery] = useState<GalleryRecord | null>(null);
   const [unlocking, setUnlocking] = useState(false);
@@ -114,16 +123,28 @@ export function GalleryView({
     [],
   );
 
+  // Immediately lock Gallery whenever Google session signs out
+  useEffect(() => {
+    if (!isVerifiedCustomer) {
+      setUnlockedCode(null);
+      setRemoteGallery(null);
+      setLightboxPhotoId(null);
+    }
+  }, [isVerifiedCustomer]);
+
   const localGallery = galleries.find(
     (g) => g.bookingCode.toUpperCase() === (unlockedCode || '').toUpperCase(),
   );
 
-  const activeGallery: GalleryRecord | undefined =
-    remoteGallery &&
-    unlockedCode &&
-    remoteGallery.bookingCode.toUpperCase() === unlockedCode.toUpperCase()
+  const activeGallery: GalleryRecord | undefined = !isVerifiedCustomer
+    ? undefined
+    : remoteGallery &&
+        unlockedCode &&
+        remoteGallery.bookingCode.toUpperCase() === unlockedCode.toUpperCase()
       ? remoteGallery
       : localGallery;
+
+  const safeDriveFolderUrl = sanitizeExternalHref(activeGallery?.driveFolderUrl);
 
   const bridgeActive = isBridgeConfigured();
 
@@ -313,9 +334,30 @@ export function GalleryView({
     writePinLockState(clean);
   }, []);
 
+  const handleGoogleSignIn = async () => {
+    setAuthError(null);
+    setSigningInGoogle(true);
+    try {
+      const user = await signInWithGoogle();
+      if (!user.emailVerified) {
+        setAuthError('Tài khoản Google của bạn chưa xác minh email. Vui lòng dùng Gmail đã xác minh.');
+      }
+    } catch {
+      setAuthError(
+        'Không thể mở cửa sổ đăng nhập Google. Vui lòng tắt chặn popup hoặc mở bằng Chrome / Safari.',
+      );
+    } finally {
+      setSigningInGoogle(false);
+    }
+  };
+
   const handleUnlock = async (e: React.FormEvent) => {
     e.preventDefault();
     setAuthError(null);
+    if (!isVerifiedCustomer || !authUser) {
+      setAuthError('Vui lòng đăng nhập tài khoản Google ở Bước 1 để mở khóa bộ ảnh riêng tư.');
+      return;
+    }
     const remaining = getPinLockRemainingSec(pinLockout);
     if (remaining > 0) {
       setLockRemainingSec(remaining);
@@ -331,7 +373,7 @@ export function GalleryView({
 
     setUnlocking(true);
     try {
-      // 1. Try live Firestore / Drive 5 TB Gallery via Cloudflare Worker first
+      // 1. Verify Google RS256 ID Token + PIN + Owner Binding via Cloudflare Worker
       if (bridgeActive) {
         try {
           const cloudGallery = await unlockGalleryViaWorker(cleanCode, cleanPin);
@@ -344,25 +386,25 @@ export function GalleryView({
             return;
           }
         } catch (err) {
-          // Wrong PIN on cloud should surface immediately unless matched locally
-          const localHit = galleries.find(
-            (g) => g.bookingCode.toUpperCase() === cleanCode && g.pin === cleanPin,
-          );
-          if (!localHit) {
-            registerPinFailure(
-              err instanceof Error ? err.message : 'Sai mã đơn hoặc mã PIN 4 số.',
-            );
-            return;
-          }
+          const msg = err instanceof Error ? err.message : 'Sai mã đơn hoặc mã PIN 4 số.';
+          registerPinFailure(msg);
+          return;
         }
       }
 
-      // 2. Fallback to local / demo galleries
+      // 2. Fallback to authorized local galleries (still enforcing owner check when bound)
       const matched = galleries.find(
         (g) => g.bookingCode.toUpperCase() === cleanCode && g.pin === cleanPin,
       );
       if (!matched) {
-        registerPinFailure('Sai mã đơn hoặc mã PIN 4 số. Thử bộ mẫu: NS261201 · PIN 1234.');
+        registerPinFailure('Sai mã đơn hoặc mã PIN 4 số. Vui lòng kiểm tra lại phiếu đặt lịch.');
+        return;
+      }
+      const isStudioAdmin = (authUser.email || '').toLowerCase() === ADMIN_EMAIL.toLowerCase();
+      const boundUid = (matched.ownerUid || '').trim();
+      const isUnbound = !boundUid || boundUid === 'guest-web' || boundUid === 'admin-upload';
+      if (!isUnbound && boundUid !== authUser.uid && !isStudioAdmin) {
+        setAuthError('Bộ ảnh này thuộc tài khoản Google khác. Vui lòng đăng nhập đúng Gmail đã đặt lịch.');
         return;
       }
       clearPinFailure();
@@ -498,21 +540,79 @@ export function GalleryView({
         </div>
       )}
 
-      {/* PIN Gate */}
+      {/* 2-Layer Security Gate: Mandatory Verified Google Sign-In + Order Code & PIN */}
       {!activeGallery ? (
         <div className="mx-auto max-w-lg rounded-2xl border border-hairline bg-surface p-8">
           <div className="flex items-center gap-2 font-mono-num text-xs text-season">
             <Lock className="h-4 w-4" />
-            <span>Gallery 2 Chiều · Google Drive 5 TB Nguyên Bản</span>
+            <span>Gallery 2 Lớp Bảo Mật · Google Drive 5 TB Nguyên Bản</span>
           </div>
           <h1 className="mt-2 font-editorial text-3xl font-semibold text-ink">
             Chọn ảnh Retouch &amp; Tải ảnh gốc
           </h1>
           <p className="mt-2 text-sm text-ink-secondary">
-            Nhập mã đơn và mã PIN 4 số ghi trên Phiếu Xác Nhận (PDF) hoặc mã QR Nostaldern gửi bạn.
+            Để chống đánh cắp ảnh và bảo vệ quyền riêng tư, bộ ảnh chỉ mở khi xác thực tài khoản
+            Google kèm Mã đơn và PIN 4 số.
           </p>
 
-          <form onSubmit={handleUnlock} className="mt-6 space-y-4">
+          {/* Step 1: Mandatory Google Account Verification */}
+          <div className="mt-6 rounded-xl border border-hairline bg-canvas p-4">
+            <div className="flex items-center justify-between gap-2">
+              <p className="font-mono-num text-[11px] font-bold uppercase text-season">
+                Bước 1 · Xác thực tài khoản Google
+              </p>
+              {isVerifiedCustomer && (
+                <span className="inline-flex items-center gap-1 text-[11px] font-semibold text-emerald-700">
+                  <ShieldCheck className="h-3.5 w-3.5" />
+                  Đã xác minh
+                </span>
+              )}
+            </div>
+
+            {!isVerifiedCustomer ? (
+              <div className="mt-3 space-y-3">
+                <p className="text-xs leading-relaxed text-ink-secondary">
+                  Lần mở đầu tiên sẽ gắn chặt quyền xem bộ ảnh với Gmail của bạn để người lạ dù có
+                  mã PIN cũng không thể mở ké.
+                </p>
+                <button
+                  type="button"
+                  onClick={() => void handleGoogleSignIn()}
+                  disabled={signingInGoogle}
+                  className="inline-flex w-full items-center justify-center gap-2 rounded-xl bg-season px-4 py-2.5 text-sm font-semibold transition-opacity hover:opacity-90 disabled:opacity-60"
+                >
+                  {signingInGoogle ? (
+                    <Loader2 className="h-4 w-4 animate-spin" />
+                  ) : (
+                    <LogIn className="h-4 w-4" />
+                  )}
+                  {signingInGoogle ? 'Đang mở đăng nhập Google...' : 'Đăng nhập bằng Google để mở Gallery'}
+                </button>
+              </div>
+            ) : (
+              <div className="mt-2.5 flex items-center justify-between gap-3">
+                <div className="min-w-0">
+                  <p className="truncate text-xs font-semibold text-ink">{authUser?.email}</p>
+                  <p className="text-[11px] text-ink-muted">
+                    Tài khoản đã xác minh, sẵn sàng mở khóa bộ ảnh của bạn.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => void signOutUser()}
+                  className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-hairline bg-surface px-2.5 py-1.5 text-[11px] font-medium text-ink-secondary hover:text-ink"
+                >
+                  <LogOut className="h-3 w-3" />
+                  Đổi Gmail
+                </button>
+              </div>
+            )}
+          </div>
+
+          <form onSubmit={handleUnlock} className="mt-5 space-y-4">
+            <p className="font-mono-num text-[11px] font-bold uppercase text-ink-muted">
+              Bước 2 · Nhập Mã đơn &amp; Mã PIN 4 số
+            </p>
             <div>
               <label
                 htmlFor="gallery-code"
@@ -524,10 +624,11 @@ export function GalleryView({
                 id="gallery-code"
                 type="text"
                 required
+                disabled={!isVerifiedCustomer}
                 value={codeInput}
                 onChange={(e) => setCodeInput(e.target.value.toUpperCase())}
                 placeholder="VD: NS261201"
-                className="font-mono-num mt-1.5 w-full rounded-xl border border-hairline bg-canvas px-3.5 py-2.5 text-sm font-bold uppercase text-ink"
+                className="font-mono-num mt-1.5 w-full rounded-xl border border-hairline bg-canvas px-3.5 py-2.5 text-sm font-bold uppercase text-ink disabled:opacity-55"
               />
             </div>
 
@@ -544,10 +645,11 @@ export function GalleryView({
                 inputMode="numeric"
                 maxLength={4}
                 required
+                disabled={!isVerifiedCustomer}
                 value={pinInput}
                 onChange={(e) => setPinInput(e.target.value)}
-                placeholder="Nhập 4 số (Demo: 1234)"
-                className="font-mono-num mt-1.5 w-full rounded-xl border border-hairline bg-canvas px-3.5 py-2.5 text-sm font-bold tracking-widest text-ink"
+                placeholder="Nhập mã PIN 4 số"
+                className="font-mono-num mt-1.5 w-full rounded-xl border border-hairline bg-canvas px-3.5 py-2.5 text-sm font-bold tracking-widest text-ink disabled:opacity-55"
               />
             </div>
 
@@ -559,32 +661,18 @@ export function GalleryView({
 
             <button
               type="submit"
-              disabled={unlocking || lockRemainingSec > 0}
-              className="inline-flex w-full items-center justify-center gap-2 rounded-xl bg-season px-5 py-3 text-sm font-semibold transition-opacity hover:opacity-90 disabled:opacity-60"
+              disabled={!isVerifiedCustomer || unlocking || lockRemainingSec > 0}
+              className="inline-flex w-full items-center justify-center gap-2 rounded-xl bg-season px-5 py-3 text-sm font-semibold transition-opacity hover:opacity-90 disabled:opacity-55"
             >
               {unlocking && <Loader2 className="h-4 w-4 animate-spin" />}
-              {lockRemainingSec > 0
-                ? `Tạm khóa kiểm tra PIN (${lockRemainingSec}s)`
-                : unlocking
-                  ? 'Đang tải thư viện từ Drive...'
-                  : 'Mở thư viện ảnh'}
+              {!isVerifiedCustomer
+                ? 'Hãy đăng nhập Google ở Bước 1 trước'
+                : lockRemainingSec > 0
+                  ? `Tạm khóa kiểm tra PIN (${lockRemainingSec}s)`
+                  : unlocking
+                    ? 'Đang xác thực & tải thư viện...'
+                    : 'Mở thư viện ảnh'}
             </button>
-
-            <div className="flex items-center justify-between border-t border-hairline pt-4 text-xs text-ink-muted">
-              <span>Chưa có mã đơn? Xem thử bộ mẫu:</span>
-              <button
-                type="button"
-                onClick={() => {
-                  setCodeInput('NS261201');
-                  setPinInput('1234');
-                  setUnlockedCode('NS261201');
-                  setUnlockedPin('1234');
-                }}
-                className="font-mono-num font-bold text-season underline underline-offset-4"
-              >
-                Mở Demo (NS261201 · 1234)
-              </button>
-            </div>
           </form>
         </div>
       ) : (
@@ -808,9 +896,9 @@ export function GalleryView({
                       <FolderArchive className="h-4 w-4" />
                       {zipProgress || 'Tải tất cả (.ZIP nguyên bản)'}
                     </button>
-                    {activeGallery.driveFolderUrl && (
+                    {safeDriveFolderUrl && (
                       <a
-                        href={activeGallery.driveFolderUrl}
+                        href={safeDriveFolderUrl}
                         target="_blank"
                         rel="noreferrer"
                         className="inline-flex items-center gap-1.5 whitespace-nowrap rounded-xl border border-hairline bg-canvas px-4 py-2.5 text-xs font-semibold text-ink hover:bg-subtle"
@@ -931,9 +1019,9 @@ export function GalleryView({
                   ? 'Sau buổi chụp, thợ sẽ lọc ảnh lỗi và đẩy thẳng từ Admin lên Google Drive 5 TB để bạn thả tim chọn ảnh Retouch và tải bản gốc nguyên bản tại đây.'
                   : 'Hãy chuyển sang tab Tất cả hoặc Ảnh gốc để xem các bức ảnh đã tải lên.'}
               </p>
-              {activeGallery.balancePaid && activeGallery.driveFolderUrl && (
+              {activeGallery.balancePaid && safeDriveFolderUrl && (
                 <a
-                  href={activeGallery.driveFolderUrl}
+                  href={safeDriveFolderUrl}
                   target="_blank"
                   rel="noreferrer"
                   className="mt-5 inline-flex items-center gap-1.5 rounded-xl border border-hairline bg-canvas px-4 py-2.5 text-xs font-semibold text-ink hover:bg-subtle"
@@ -990,21 +1078,33 @@ export function GalleryView({
                         }`}
                       >
                         {previewSrc && !isBroken ? (
-                          <img
-                            src={previewSrc}
-                            alt={photo.filename}
-                            referrerPolicy="no-referrer"
-                            loading="lazy"
-                            draggable={!isUnpaid}
-                            onError={() =>
-                              setBrokenPhotoIds((prev) => ({ ...prev, [photo.id]: true }))
-                            }
-                            className={`h-full w-full object-cover transition-transform duration-200 ${
-                              watermarkTampered && isUnpaid
-                                ? 'scale-105 blur-xl'
-                                : 'group-hover:scale-[1.02]'
-                            }`}
-                          />
+                          isUnpaid ? (
+                            <WatermarkedProofCanvas
+                              src={previewSrc}
+                              alt={photo.filename}
+                              bookingCode={activeGallery.bookingCode}
+                              driveFileId={photo.driveFileId}
+                              previewCryptoKey={activeGallery.previewCryptoKey}
+                              maxDimension={720}
+                              blurred={watermarkTampered}
+                              onError={() =>
+                                setBrokenPhotoIds((prev) => ({ ...prev, [photo.id]: true }))
+                              }
+                              className="h-full w-full object-cover transition-transform duration-200 group-hover:scale-[1.02]"
+                            />
+                          ) : (
+                            <img
+                              src={previewSrc}
+                              alt={photo.filename}
+                              referrerPolicy="no-referrer"
+                              loading="lazy"
+                              draggable
+                              onError={() =>
+                                setBrokenPhotoIds((prev) => ({ ...prev, [photo.id]: true }))
+                              }
+                              className="h-full w-full object-cover transition-transform duration-200 group-hover:scale-[1.02]"
+                            />
+                          )
                         ) : (
                           <div className="flex h-full flex-col items-center justify-center p-4 text-center text-xs text-ink-muted">
                             <ImagePlus className="h-7 w-7 opacity-45" />
@@ -1207,15 +1307,26 @@ export function GalleryView({
               </button>
             )}
 
-            <img
-              src={resolvePhotoPreviewUrl(lightboxPhoto)}
-              alt={lightboxPhoto.filename}
-              referrerPolicy="no-referrer"
-              draggable={activeGallery.balancePaid}
-              className={`max-h-[82vh] max-w-full rounded-xl object-contain ${
-                watermarkTampered && !activeGallery.balancePaid ? 'blur-xl' : ''
-              }`}
-            />
+            {!activeGallery.balancePaid ? (
+              <WatermarkedProofCanvas
+                src={resolvePhotoPreviewUrl(lightboxPhoto)}
+                alt={lightboxPhoto.filename}
+                bookingCode={activeGallery.bookingCode}
+                driveFileId={lightboxPhoto.driveFileId}
+                previewCryptoKey={activeGallery.previewCryptoKey}
+                maxDimension={760}
+                blurred={watermarkTampered}
+                className="max-h-[82vh] max-w-full rounded-xl object-contain"
+              />
+            ) : (
+              <img
+                src={resolvePhotoPreviewUrl(lightboxPhoto)}
+                alt={lightboxPhoto.filename}
+                referrerPolicy="no-referrer"
+                draggable
+                className="max-h-[82vh] max-w-full rounded-xl object-contain"
+              />
+            )}
 
             {!activeGallery.balancePaid && (
               <div

@@ -1,4 +1,5 @@
 import { DrivePhotoKind, GalleryPhoto, GalleryRecord } from '../types/studio';
+import { auth } from './firebase';
 
 export interface DriveFolderResult {
   bookingCode: string;
@@ -27,7 +28,9 @@ export interface BridgeConfigState {
   adminKey: string;
 }
 
-// Keep runtime overrides strictly in memory (never persist private admin keys to localStorage)
+const ADMIN_BRIDGE_STORAGE_KEY = 'nostaldern_admin_bridge_v1';
+
+// Runtime overrides in memory; persisted to localStorage only when explicitly saved in Admin mode
 let runtimeWorkerUrlOverride = '';
 let runtimeAdminKeyOverride = '';
 
@@ -50,6 +53,65 @@ export function normalizeWorkerBaseUrl(rawUrl: string | undefined | null): strin
   } catch {
     return '';
   }
+}
+
+export function loadSavedAdminBridgeConfig(): BridgeConfigState | null {
+  if (typeof window === 'undefined') return null;
+  try {
+    const raw = window.localStorage.getItem(ADMIN_BRIDGE_STORAGE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<BridgeConfigState>;
+    const workerUrl = normalizeWorkerBaseUrl(parsed.workerUrl);
+    const adminKey = typeof parsed.adminKey === 'string' ? parsed.adminKey.trim() : '';
+    if (!workerUrl && !adminKey) return null;
+    return { workerUrl, adminKey };
+  } catch {
+    return null;
+  }
+}
+
+export function hydrateAdminBridgeConfig(): BridgeConfigState {
+  const saved = loadSavedAdminBridgeConfig();
+  if (saved) {
+    if (saved.workerUrl) runtimeWorkerUrlOverride = saved.workerUrl;
+    if (saved.adminKey) runtimeAdminKeyOverride = saved.adminKey;
+  }
+  return getBridgeConfig();
+}
+
+export function saveAdminBridgeConfig(workerUrl: string, adminKey: string): BridgeConfigState {
+  const cleanUrl = normalizeWorkerBaseUrl(workerUrl);
+  const cleanKey = adminKey.trim();
+  runtimeWorkerUrlOverride = cleanUrl;
+  runtimeAdminKeyOverride = cleanKey;
+  if (typeof window !== 'undefined') {
+    try {
+      if (cleanUrl || cleanKey) {
+        window.localStorage.setItem(
+          ADMIN_BRIDGE_STORAGE_KEY,
+          JSON.stringify({ workerUrl: cleanUrl, adminKey: cleanKey }),
+        );
+      } else {
+        window.localStorage.removeItem(ADMIN_BRIDGE_STORAGE_KEY);
+      }
+    } catch {
+      // Ignore storage quota issues
+    }
+  }
+  return getBridgeConfig();
+}
+
+export function clearSavedAdminBridgeConfig(): BridgeConfigState {
+  runtimeWorkerUrlOverride = '';
+  runtimeAdminKeyOverride = '';
+  if (typeof window !== 'undefined') {
+    try {
+      window.localStorage.removeItem(ADMIN_BRIDGE_STORAGE_KEY);
+    } catch {
+      // Ignore storage quota issues
+    }
+  }
+  return getBridgeConfig();
 }
 
 export function getBridgeConfig(): BridgeConfigState {
@@ -98,7 +160,16 @@ export function buildDriveFileUrl(
   return `${url}?${params.toString()}`;
 }
 
+function isSignedWorkerMediaUrl(url: string | undefined): boolean {
+  if (!url) return false;
+  return url.includes('/api/drive/file/') && url.includes('sig=') && url.includes('exp=');
+}
+
 export function resolvePhotoPreviewUrl(photo: GalleryPhoto, workerBaseUrl?: string): string {
+  // Always prefer short-lived HMAC-signed URLs issued by the Worker
+  if (isSignedWorkerMediaUrl(photo.previewUrl)) {
+    return photo.previewUrl;
+  }
   const base = normalizeWorkerBaseUrl(workerBaseUrl) || getBridgeConfig().workerUrl;
   if (photo.driveFileId && base) {
     return buildDriveFileUrl(base, photo.driveFileId, { download: false });
@@ -107,14 +178,21 @@ export function resolvePhotoPreviewUrl(photo: GalleryPhoto, workerBaseUrl?: stri
 }
 
 export function resolvePhotoDownloadUrl(photo: GalleryPhoto, workerBaseUrl?: string): string {
+  // Always prefer signed download URLs issued by the Worker after balancePaid verification
+  if (isSignedWorkerMediaUrl(photo.finalUrl)) {
+    return photo.finalUrl;
+  }
+  if (photo.finalUrl && !photo.finalUrl.includes('/api/drive/file/')) {
+    return photo.finalUrl;
+  }
   const base = normalizeWorkerBaseUrl(workerBaseUrl) || getBridgeConfig().workerUrl;
-  if (photo.driveFileId && base) {
+  if (photo.driveFileId && base && photo.finalUrl) {
     return buildDriveFileUrl(base, photo.driveFileId, {
       download: true,
       name: photo.filename,
     });
   }
-  return photo.finalUrl || photo.previewUrl;
+  return photo.finalUrl || '';
 }
 
 export function formatFileSize(bytes?: number): string {
@@ -141,14 +219,20 @@ export async function initDriveFolderViaWorker(payload: {
   allowPortfolio?: boolean;
   ownerUid?: string;
 }): Promise<DriveFolderResult> {
-  const { workerUrl } = getBridgeConfig();
+  const { workerUrl, adminKey } = getBridgeConfig();
   if (!workerUrl) {
     throw new Error('Chưa cấu hình VITE_BRIDGE_WORKER_URL cho Cloudflare Worker.');
+  }
+  if (!adminKey) {
+    throw new Error('Chỉ Admin mới có quyền tạo thư mục Google Drive 5 TB (cần X-Admin-Key).');
   }
 
   const res = await fetch(`${workerUrl}/api/drive/init-folder`, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers: {
+      'Content-Type': 'application/json',
+      'X-Admin-Key': adminKey,
+    },
     body: JSON.stringify(payload),
   });
   const json = (await res.json().catch(() => ({}))) as {
@@ -294,23 +378,38 @@ export async function unlockGalleryViaWorker(
   const { workerUrl } = getBridgeConfig();
   if (!workerUrl) return null;
 
+  const idToken = await auth.currentUser?.getIdToken().catch(() => '');
+  if (!idToken) {
+    throw new Error('Vui lòng đăng nhập tài khoản Google trước khi mở khóa Gallery.');
+  }
+
   const res = await fetch(`${workerUrl}/api/gallery/unlock`, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${idToken}`,
+    },
     body: JSON.stringify({ bookingCode: bookingCode.trim().toUpperCase(), pin: pin.trim() }),
   });
 
-  if (res.status === 403) {
-    throw new Error('Sai mã PIN 4 số cho đơn hàng này.');
-  }
   if (res.status === 404) {
     return null;
   }
   const json = (await res.json().catch(() => ({}))) as {
     ok?: boolean;
     error?: string;
+    code?: string;
     gallery?: Partial<GalleryRecord>;
   };
+  if (res.status === 401) {
+    throw new Error(json.error || 'Vui lòng đăng nhập tài khoản Google đã xác minh email.');
+  }
+  if (res.status === 403) {
+    throw new Error(json.error || 'Sai mã PIN 4 số hoặc tài khoản Google không khớp chủ đơn.');
+  }
+  if (res.status === 429) {
+    throw new Error(json.error || 'Thao tác quá nhanh hoặc tạm khóa chống dò PIN.');
+  }
   if (!res.ok || !json.ok || !json.gallery) {
     throw new Error(json.error || 'Không thể tải thư viện ảnh từ máy chủ.');
   }
@@ -332,6 +431,7 @@ export async function unlockGalleryViaWorker(
     balanceAmount: typeof g.balanceAmount === 'number' ? g.balanceAmount : 0,
     photos: Array.isArray(g.photos) ? g.photos : [],
     updatedAtIso: g.updatedAtIso || new Date().toISOString(),
+    previewCryptoKey: typeof g.previewCryptoKey === 'string' ? g.previewCryptoKey : undefined,
   };
 }
 
@@ -344,9 +444,15 @@ export async function saveGallerySelectionViaWorker(
   const { workerUrl } = getBridgeConfig();
   if (!workerUrl) return false;
 
+  const idToken = await auth.currentUser?.getIdToken().catch(() => '');
+  if (!idToken) return false;
+
   const res = await fetch(`${workerUrl}/api/gallery/selection`, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${idToken}`,
+    },
     body: JSON.stringify({
       bookingCode: bookingCode.trim().toUpperCase(),
       pin: pin.trim(),

@@ -2,9 +2,9 @@ import { getFirestoreAccessToken } from './googleAuth';
 import { WorkerEnv } from './types';
 import { FirestoreValue, fromFirestoreDocument, toFirestoreValue } from './workerLogic';
 
-function firestoreBaseUrl(projectId: string): string {
-  // Uses the default Firestore database `(default)` on the nostaldern-drive project
-  return `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(projectId)}/databases/(default)/documents`;
+function firestoreBaseUrl(env: WorkerEnv): string {
+  const databaseId = (env.FIREBASE_DATABASE_ID || 'ai-studio-4cc93ca5-2afe-497e-89a4-9adb10aaf7fe').trim();
+  return `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(env.FIREBASE_PROJECT_ID)}/databases/${encodeURIComponent(databaseId)}/documents`;
 }
 
 export async function getFirestoreDoc(
@@ -13,7 +13,7 @@ export async function getFirestoreDoc(
   docId: string,
 ): Promise<Record<string, unknown> | null> {
   const token = await getFirestoreAccessToken(env);
-  const url = `${firestoreBaseUrl(env.FIREBASE_PROJECT_ID)}/${encodeURIComponent(collection)}/${encodeURIComponent(docId)}`;
+  const url = `${firestoreBaseUrl(env)}/${encodeURIComponent(collection)}/${encodeURIComponent(docId)}`;
 
   const res = await fetch(url, {
     headers: { Authorization: `Bearer ${token}` },
@@ -33,7 +33,7 @@ export async function listFirestoreDocs(
   pageSize = 100,
 ): Promise<Record<string, unknown>[]> {
   const token = await getFirestoreAccessToken(env);
-  const url = `${firestoreBaseUrl(env.FIREBASE_PROJECT_ID)}/${encodeURIComponent(collection)}?pageSize=${pageSize}`;
+  const url = `${firestoreBaseUrl(env)}/${encodeURIComponent(collection)}?pageSize=${pageSize}`;
   const res = await fetch(url, {
     headers: { Authorization: `Bearer ${token}` },
   });
@@ -67,7 +67,7 @@ export async function patchFirestoreDoc(
     }
   }
 
-  const url = `${firestoreBaseUrl(env.FIREBASE_PROJECT_ID)}/${encodeURIComponent(collection)}/${encodeURIComponent(docId)}?${maskParams.toString()}`;
+  const url = `${firestoreBaseUrl(env)}/${encodeURIComponent(collection)}/${encodeURIComponent(docId)}?${maskParams.toString()}`;
   const res = await fetch(url, {
     method: 'PATCH',
     headers: {

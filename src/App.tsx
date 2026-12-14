@@ -19,10 +19,10 @@ import { BRAND_LOGO_URL, PACKAGES } from './data/catalog';
 import { BookingPrefillPayload } from './types/ai';
 import { useOnlineStatus } from './hooks/usePWAInstall';
 import { saveAiPersona } from './services/aiApi';
-import { initDriveFolderViaWorker, isBridgeConfigured } from './services/bridgeApi';
 import { getSavedCustomerThreadId, subscribeSingleChatThread } from './services/chatStore';
 import { auth, testConnection } from './services/firebase';
 import {
+  deleteBookingFromCloud,
   deleteDateOverrideFromCloud,
   deletePackageFromCloud,
   deletePortfolioItemFromCloud,
@@ -66,6 +66,7 @@ import {
   installClientAntiTamperGuard,
   recomputeAuthoritativeBooking,
 } from './utils/antiTamper';
+import { sanitizeExternalHref, sanitizeImageSrc } from './utils/mediaHelper';
 import { resolveActiveSeason } from './utils/studioLogic';
 import {
   getUiUxFontScalePercent,
@@ -482,62 +483,8 @@ export default function App() {
       setActiveBookingModal(booking);
     }
     void syncBookingToCloud(booking).catch(() => {});
-
-    // Automatically create Studio_Bookings/<BookingCode> - <CustomerName> on Google Drive 5 TB via Cloudflare Worker
-    if (isBridgeConfigured()) {
-      void initDriveFolderViaWorker({
-        bookingCode: booking.bookingCode,
-        customerName: booking.customerName,
-        customerPhone: booking.customerPhone,
-        location: booking.location,
-        date: booking.date,
-        slotId: booking.slotId,
-        packageId: booking.packageId,
-        packageName: booking.packageName,
-        totalAmount: booking.totalAmount,
-        depositAmount: booking.depositAmount,
-        balanceAmount,
-        retouchQuota: booking.retouchQuota,
-        galleryPin: booking.galleryPin,
-        allowPortfolio: booking.allowPortfolio,
-        ownerUid: booking.ownerUid,
-      })
-        .then((folders) => {
-          setBookings((prev) => {
-            const updated = prev.map((b) =>
-              b.bookingCode === booking.bookingCode
-                ? {
-                    ...b,
-                    rootFolderId: folders.rootFolderId,
-                    rawFolderId: folders.rawFolderId,
-                    retouchFolderId: folders.retouchFolderId,
-                    driveFolderUrl: folders.driveFolderUrl,
-                  }
-                : b,
-            );
-            persistLocalState({ bookings: updated });
-            return updated;
-          });
-          setGalleries((prev) => {
-            const updated = prev.map((g) =>
-              g.bookingCode === booking.bookingCode
-                ? {
-                    ...g,
-                    rootFolderId: folders.rootFolderId,
-                    rawFolderId: folders.rawFolderId,
-                    retouchFolderId: folders.retouchFolderId,
-                    driveFolderUrl: folders.driveFolderUrl,
-                  }
-                : g,
-            );
-            persistLocalState({ galleries: updated });
-            return updated;
-          });
-        })
-        .catch(() => {
-          // Admin can always initialize fallback Drive folders manually from Admin -> Kho ảnh & Drive 5 TB
-        });
-    }
+    // Security policy: Drive 5 TB folder creation is strictly Admin-only (inside Admin -> Kho ảnh & Drive 5 TB)
+    // so automated bots can never spam-create folders on the studio Drive.
   };
 
   const handleCreateBooking = (booking: BookingRecord) => {
@@ -576,12 +523,24 @@ export default function App() {
   };
 
   const handleDeleteBooking = (bookingCode: string) => {
+    const cleanCode = bookingCode.trim().toUpperCase();
     setBookings((prev) => {
-      const next = prev.filter((b) => b.bookingCode !== bookingCode);
+      const next = prev.filter((b) => b.bookingCode.toUpperCase() !== cleanCode);
       persistLocalState({ bookings: next });
       return next;
     });
-    setCloudBookedSlots((prev) => prev.filter((s) => s.bookingCode !== bookingCode));
+    setGalleries((prev) => {
+      const next = prev.filter((g) => g.bookingCode.toUpperCase() !== cleanCode);
+      persistLocalState({ galleries: next });
+      return next;
+    });
+    setCloudBookedSlots((prev) =>
+      prev.filter((s) => s.bookingCode.toUpperCase() !== cleanCode),
+    );
+    if (activeBookingModal?.bookingCode.toUpperCase() === cleanCode) {
+      setActiveBookingModal(null);
+    }
+    void deleteBookingFromCloud(cleanCode).catch(() => {});
   };
 
   const handleImportFullBackup = (backup: Record<string, unknown>): boolean => {
@@ -699,7 +658,10 @@ export default function App() {
     handleNavigate('home', 'top');
   };
 
-  const heroPhotoUrl = activeCampaign.heroImage || siteContent.heroCoverUrl;
+  const heroPhotoUrl = sanitizeImageSrc(activeCampaign.heroImage || siteContent.heroCoverUrl);
+  const safeLogoUrl = sanitizeImageSrc(siteContent.logoUrl) || BRAND_LOGO_URL;
+  const safeZaloUrl = sanitizeExternalHref(siteContent.zaloUrl) || 'https://zalo.me';
+  const safeTiktokUrl = sanitizeExternalHref(siteContent.tiktokUrl) || 'https://www.tiktok.com';
   const showingDesktopAdmin = modeConfig.adminAllowed && route === 'admin';
   const heroSpacingClass =
     uiUx.spacingDensity === 'compact'
@@ -730,10 +692,10 @@ export default function App() {
         />
       ) : (
         <header className="sticky top-0 z-40 border-b border-hairline bg-surface/95 backdrop-blur-sm">
-          <div className="mx-auto flex max-w-7xl items-center justify-between gap-4 px-4 py-3 sm:px-6">
+          <div className="mx-auto flex max-w-[1440px] items-center justify-between gap-4 px-4 py-3 sm:px-6">
             <div className="flex min-w-0 items-center gap-2.5">
               <img
-                src={siteContent.logoUrl || BRAND_LOGO_URL}
+                src={safeLogoUrl}
                 alt={`Logo ${siteContent.brandName}`}
                 referrerPolicy="no-referrer"
                 className="h-7 w-7 shrink-0 rounded-full border border-hairline bg-white object-cover"
@@ -891,7 +853,7 @@ export default function App() {
 
                       <div className="my-auto flex flex-col items-center py-6 text-center">
                         <img
-                          src={siteContent.logoUrl || BRAND_LOGO_URL}
+                          src={safeLogoUrl}
                           alt={`Logo ${siteContent.brandName}`}
                           referrerPolicy="no-referrer"
                           className="h-32 w-32 rounded-full border border-hairline bg-white object-cover shadow-xs"
@@ -992,6 +954,7 @@ export default function App() {
             }
           >
             <LazyGalleryView
+              authUser={authUser}
               galleries={galleries}
               bank={settings.bank}
               initialBookingCode={galleryPreload.code}
@@ -1074,7 +1037,7 @@ export default function App() {
           <div className="mx-auto flex max-w-6xl flex-col justify-between gap-6 px-4 py-10 sm:px-6 md:flex-row md:items-center">
             <div className="flex items-center gap-3.5">
               <img
-                src={siteContent.logoUrl || BRAND_LOGO_URL}
+                src={safeLogoUrl}
                 alt={`Logo ${siteContent.brandName}`}
                 referrerPolicy="no-referrer"
                 className="h-11 w-11 rounded-full border border-hairline bg-white object-cover"
@@ -1089,7 +1052,7 @@ export default function App() {
 
             <div className="flex flex-wrap items-center gap-4 text-xs text-ink-secondary">
               <a
-                href={siteContent.zaloUrl}
+                href={safeZaloUrl}
                 target="_blank"
                 rel="noreferrer"
                 className="inline-flex items-center gap-1 hover:text-ink"
@@ -1101,7 +1064,7 @@ export default function App() {
                 ·
               </span>
               <a
-                href={siteContent.tiktokUrl}
+                href={safeTiktokUrl}
                 target="_blank"
                 rel="noreferrer"
                 className="inline-flex items-center gap-1 hover:text-ink"
@@ -1229,9 +1192,9 @@ export default function App() {
             {customerUnreadChat > 0 ? `Chat (${customerUnreadChat})` : 'Chat Studio'}
           </button>
           <a
-            href={siteContent.zaloUrl}
+            href={safeZaloUrl}
             target="_blank"
-            rel="noreferrer"
+            rel="noopener noreferrer"
             className="flex items-center justify-center gap-1.5 py-3 text-xs font-semibold text-ink"
           >
             <Phone className="h-3.5 w-3.5 text-season" />

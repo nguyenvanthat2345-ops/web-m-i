@@ -320,6 +320,8 @@ export interface GalleryRecord {
   balanceAmount: number;
   photos: GalleryPhoto[];
   updatedAtIso: string;
+  /** Ephemeral RAM-only AES-256-GCM session key for decrypting unpaid encrypted proofs (never persisted). */
+  previewCryptoKey?: string;
 }
 
 export interface PortfolioItem {

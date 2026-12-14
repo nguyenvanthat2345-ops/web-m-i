@@ -1,6 +1,7 @@
 import { ExternalLink, FileCheck2, ShieldCheck, X } from 'lucide-react';
 import { useEffect } from 'react';
 import { SiteContent } from '../types/studio';
+import { sanitizeExternalHref } from '../utils/mediaHelper';
 
 interface TermsModalProps {
   siteContent: SiteContent;
@@ -78,9 +79,9 @@ export function TermsModal({ siteContent, onClose }: TermsModalProps) {
                 <dt className="text-ink-muted">Zalo hỗ trợ trực tiếp</dt>
                 <dd className="text-right">
                   <a
-                    href={siteContent.zaloUrl}
+                    href={sanitizeExternalHref(siteContent.zaloUrl) || '#'}
                     target="_blank"
-                    rel="noreferrer"
+                    rel="noopener noreferrer"
                     className="inline-flex items-center gap-1 font-mono-num font-bold text-season hover:underline"
                   >
                     {siteContent.zaloPhone}

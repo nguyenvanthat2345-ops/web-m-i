@@ -59,7 +59,20 @@ const STORAGE_KEYS = {
 
 function stripDeletedAiPath(url?: string): string {
   if (!url) return '';
-  return url.startsWith('/src/assets/images/') ? '' : url;
+  if (url.startsWith('/src/assets/images/') || url.startsWith('/assets/showcase/')) {
+    return '';
+  }
+  return url;
+}
+
+const LEGACY_DEMO_CODES = new Set(['NS261201', 'NS261202', 'NS261203']);
+
+function isLegacyDemoRecord(record: { bookingCode?: string; ownerUid?: string }): boolean {
+  return (
+    record.ownerUid === 'demo-user' ||
+    (typeof record.bookingCode === 'string' &&
+      LEGACY_DEMO_CODES.has(record.bookingCode.trim().toUpperCase()))
+  );
 }
 
 function readLocal<T>(key: string, fallback: T): T {
@@ -192,18 +205,24 @@ export function loadLocalState(): LocalStudioState {
     DEFAULT_SEASONAL_CAMPAIGNS,
   ).map(sanitizeLegacyCampaign);
 
-  const galleries = readLocal<GalleryRecord[]>(STORAGE_KEYS.galleries, SEED_GALLERIES).map(
-    (g) => ({
+  const galleries = readLocal<GalleryRecord[]>(STORAGE_KEYS.galleries, SEED_GALLERIES)
+    .filter((g) => !isLegacyDemoRecord(g))
+    .map((g) => ({
       ...g,
-      photos: g.photos.filter((p) => !p.previewUrl.startsWith('/src/assets/images/')),
-    }),
-  );
+      photos: g.photos.filter(
+        (p) =>
+          !p.previewUrl.startsWith('/src/assets/images/') &&
+          !p.previewUrl.startsWith('/assets/showcase/'),
+      ),
+    }));
 
   const rawSite = readLocal<Partial<SiteContent>>(STORAGE_KEYS.siteContent, DEFAULT_SITE_CONTENT);
   const siteContent = sanitizeLegacySiteContent(rawSite);
 
   const portfolio = readLocal<PortfolioItem[]>(STORAGE_KEYS.portfolio, PORTFOLIO_ITEMS).filter(
-    (item) => !item.imageUrl.startsWith('/src/assets/images/'),
+    (item) =>
+      !item.imageUrl.startsWith('/src/assets/images/') &&
+      !item.imageUrl.startsWith('/assets/showcase/'),
   );
 
   const packages = readLocal<PhotoPackage[]>(STORAGE_KEYS.packages, PACKAGES).map((pkg) =>
@@ -228,11 +247,15 @@ export function loadLocalState(): LocalStudioState {
     aiPersona: sanitizeAiPersona(rawSettings.aiPersona),
   };
 
+  const bookings = readLocal<BookingRecord[]>(STORAGE_KEYS.bookings, SEED_BOOKINGS).filter(
+    (b) => !isLegacyDemoRecord(b),
+  );
+
   return {
     settings,
     campaigns,
     overrides: readLocal<DateOverride[]>(STORAGE_KEYS.overrides, DEFAULT_DATE_OVERRIDES),
-    bookings: readLocal<BookingRecord[]>(STORAGE_KEYS.bookings, SEED_BOOKINGS),
+    bookings,
     galleries,
     siteContent,
     portfolio,
@@ -1105,5 +1128,23 @@ export async function syncGalleryToCloud(gallery: GalleryRecord): Promise<boolea
     return true;
   } catch (error) {
     handleFirestoreError(error, OperationType.WRITE, path);
+  }
+}
+
+export async function deleteBookingFromCloud(bookingCode: string): Promise<boolean> {
+  const user = auth.currentUser;
+  const cleanCode = bookingCode.trim().toUpperCase();
+  if (!cleanCode || !user || !user.emailVerified || !isVerifiedAdminUser(user)) return false;
+
+  const path = `bookings/${cleanCode}`;
+  try {
+    await Promise.all([
+      deleteDoc(doc(db, 'bookings', cleanCode)),
+      deleteDoc(doc(db, 'booked_slots', cleanCode)),
+      deleteDoc(doc(db, 'galleries', cleanCode)),
+    ]);
+    return true;
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, path);
   }
 }

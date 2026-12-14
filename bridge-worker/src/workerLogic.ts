@@ -1,10 +1,13 @@
-import { ParsedPaymentWebhook } from './types';
+import { MediaTokenMode, ParsedPaymentWebhook, VerifiedFirebaseUser } from './types';
 
 const BOOKING_CODE_RE = /^[A-Z0-9_-]{3,32}$/;
 const DRIVE_FILE_ID_RE = /^[a-zA-Z0-9_-]{10,128}$/;
+const DANGEROUS_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+const GOOGLE_SECURETOKEN_JWK_URL =
+  'https://www.googleapis.com/service_accounts/v1/jwk/securetoken@system.gserviceaccount.com';
 
 /**
- * Constant-time string comparison to avoid timing leaks on API keys, PINs, and webhook secrets.
+ * Constant-time string comparison to avoid timing leaks on API keys, PINs, HMACs, and webhook secrets.
  */
 export function timingSafeEqualStr(a: string, b: string): boolean {
   const enc = new TextEncoder();
@@ -16,6 +19,24 @@ export function timingSafeEqualStr(a: string, b: string): boolean {
     diff |= (bufA[i] ?? 0) ^ (bufB[i] ?? 0);
   }
   return diff === 0 && bufA.length > 0;
+}
+
+/**
+ * Recursively removes prototype-pollution keys (__proto__, constructor, prototype) from untrusted JSON.
+ */
+export function stripDangerousKeys<T>(input: T, depth = 0): T {
+  if (depth > 16 || input === null || typeof input !== 'object') {
+    return input;
+  }
+  if (Array.isArray(input)) {
+    return input.map((item) => stripDangerousKeys(item, depth + 1)) as unknown as T;
+  }
+  const clean: Record<string, unknown> = Object.create(null);
+  for (const [key, value] of Object.entries(input as Record<string, unknown>)) {
+    if (DANGEROUS_KEYS.has(key)) continue;
+    clean[key] = stripDangerousKeys(value, depth + 1);
+  }
+  return { ...clean } as T;
 }
 
 export function normalizeBookingCode(raw: unknown): string {
@@ -41,7 +62,10 @@ export function formatBookingFolderName(bookingCode: string, customerName: strin
   return `${cleanCode} - ${cleanName || 'Khach Hang'}`;
 }
 
-export function sanitizeDownloadFilename(rawName: string | null | undefined, fallback = 'nostaldern-photo.jpg'): string {
+export function sanitizeDownloadFilename(
+  rawName: string | null | undefined,
+  fallback = 'nostaldern-photo.jpg',
+): string {
   const candidate = (rawName || '').trim();
   const stripped = candidate
     .replace(/[/\\:*?"<>|\r\n\t]+/g, '_')
@@ -58,13 +82,641 @@ export function buildRawFilename(filename: string): string {
   return `${base}.CR2`;
 }
 
+// ---------------------------------------------------------------------------
+// HMAC-SHA256 Signed Media Tokens for Google Drive Proxy
+// ---------------------------------------------------------------------------
+
+function bytesToBase64Url(bytes: Uint8Array): string {
+  let binary = '';
+  for (let i = 0; i < bytes.length; i += 1) {
+    binary += String.fromCharCode(bytes[i]);
+  }
+  return btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/g, '');
+}
+
+function base64UrlToBytes(str: string): Uint8Array {
+  const normalized = str.replace(/-/g, '+').replace(/_/g, '/');
+  const padded = normalized + '='.repeat((4 - (normalized.length % 4)) % 4);
+  const binary = atob(padded);
+  const out = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i += 1) {
+    out[i] = binary.charCodeAt(i);
+  }
+  return out;
+}
+
+export interface MediaTokenPayload {
+  fileId: string;
+  bookingCode: string;
+  mode: MediaTokenMode;
+  exp: number; // Unix seconds
+}
+
+export async function signMediaToken(
+  secret: string,
+  payload: MediaTokenPayload,
+): Promise<string> {
+  if (!secret || !isValidDriveFileId(payload.fileId) || !isValidBookingCode(payload.bookingCode)) {
+    throw new Error('Invalid media token signing parameters');
+  }
+  const canonical = `v1|${payload.fileId}|${payload.bookingCode}|${payload.mode}|${Math.floor(payload.exp)}`;
+  const enc = new TextEncoder();
+  const key = await crypto.subtle.importKey(
+    'raw',
+    enc.encode(secret),
+    { name: 'HMAC', hash: 'SHA-256' },
+    false,
+    ['sign'],
+  );
+  const sigBuf = await crypto.subtle.sign('HMAC', key, enc.encode(canonical));
+  return bytesToBase64Url(new Uint8Array(sigBuf));
+}
+
+export async function verifyMediaToken(
+  secret: string,
+  payload: MediaTokenPayload & { sig: string },
+  nowSec = Math.floor(Date.now() / 1000),
+): Promise<boolean> {
+  if (!secret || !payload.sig) return false;
+  if (!isValidDriveFileId(payload.fileId) || !isValidBookingCode(payload.bookingCode)) {
+    return false;
+  }
+  if (payload.mode !== 'preview' && payload.mode !== 'download') {
+    return false;
+  }
+  if (!Number.isFinite(payload.exp) || Math.floor(payload.exp) < nowSec) {
+    return false;
+  }
+  // Reject tokens claiming absurdly far expiry (> 48h from now) to limit blast radius
+  if (Math.floor(payload.exp) > nowSec + 48 * 3600) {
+    return false;
+  }
+  const expected = await signMediaToken(secret, {
+    fileId: payload.fileId,
+    bookingCode: payload.bookingCode,
+    mode: payload.mode,
+    exp: Math.floor(payload.exp),
+  });
+  return timingSafeEqualStr(payload.sig.trim(), expected);
+}
+
+export async function buildSignedMediaUrl(
+  workerOrigin: string,
+  fileId: string,
+  bookingCode: string,
+  mode: MediaTokenMode,
+  secret: string,
+  options?: { ttlSec?: number; filename?: string; nowSec?: number; expOverrideSec?: number; inlineDownloadMode?: boolean },
+): Promise<string> {
+  const nowSec = options?.nowSec ?? Math.floor(Date.now() / 1000);
+  const ttlSec = options?.ttlSec ?? (mode === 'download' ? 3600 : 7200);
+  const exp = options?.expOverrideSec ?? nowSec + ttlSec;
+  const sig = await signMediaToken(secret, { fileId, bookingCode, mode, exp });
+  const params = new URLSearchParams({
+    bc: bookingCode,
+    mode,
+    exp: String(exp),
+    sig,
+  });
+  if (mode === 'download' && !options?.inlineDownloadMode) {
+    params.set('download', '1');
+    if (options?.filename) {
+      params.set('name', sanitizeDownloadFilename(options.filename));
+    }
+  }
+  return `${workerOrigin.replace(/\/+$/, '')}/api/drive/file/${encodeURIComponent(fileId)}?${params.toString()}`;
+}
+
+// ---------------------------------------------------------------------------
+// End-to-End AES-256-GCM Encrypted Proof Transport (Blocks F12 Network Image Save)
+// ---------------------------------------------------------------------------
+
+const NSENC_MAGIC = new Uint8Array([0x4e, 0x53, 0x45, 0x4e, 0x43, 0x31]); // "NSENC1"
+
+export function encodeBase64Url(bytes: Uint8Array): string {
+  let bin = '';
+  for (let i = 0; i < bytes.length; i += 1) {
+    bin += String.fromCharCode(bytes[i]);
+  }
+  return btoa(bin).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
+
+export function decodeBase64Url(input: string): Uint8Array {
+  const padded = input.replace(/-/g, '+').replace(/_/g, '/');
+  const padLen = (4 - (padded.length % 4)) % 4;
+  const bin = atob(padded + '='.repeat(padLen));
+  const out = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i += 1) {
+    out[i] = bin.charCodeAt(i);
+  }
+  return out;
+}
+
+/**
+ * Derives an ephemeral 256-bit AES key scoped strictly to (bookingCode, expSec).
+ * Never written to Firestore or localStorage; expires automatically with the session token.
+ */
+export async function derivePreviewAesKeyBytes(
+  secret: string,
+  bookingCode: string,
+  expSec: number,
+): Promise<Uint8Array> {
+  const enc = new TextEncoder();
+  const hmacKey = await crypto.subtle.importKey(
+    'raw',
+    enc.encode(secret),
+    { name: 'HMAC', hash: 'SHA-256' },
+    false,
+    ['sign'],
+  );
+  const sig = await crypto.subtle.sign(
+    'HMAC',
+    hmacKey,
+    enc.encode(`ns-aes-preview:v1:${bookingCode.toUpperCase()}:${Math.floor(expSec)}`),
+  );
+  return new Uint8Array(sig);
+}
+
+export async function encryptPreviewPayload(
+  plainBytes: Uint8Array,
+  keyBytes: Uint8Array,
+  aadLabel: string,
+): Promise<Uint8Array> {
+  if (keyBytes.length !== 32) {
+    throw new Error('AES-256 key must be 32 bytes');
+  }
+  const iv = new Uint8Array(12);
+  crypto.getRandomValues(iv);
+  const aesKey = await crypto.subtle.importKey(
+    'raw',
+    keyBytes as BufferSource,
+    { name: 'AES-GCM' },
+    false,
+    ['encrypt'],
+  );
+  const cipherBuf = await crypto.subtle.encrypt(
+    {
+      name: 'AES-GCM',
+      iv: iv as BufferSource,
+      additionalData: new TextEncoder().encode(aadLabel) as BufferSource,
+    },
+    aesKey,
+    plainBytes as BufferSource,
+  );
+  const cipherBytes = new Uint8Array(cipherBuf);
+  const envelope = new Uint8Array(NSENC_MAGIC.length + iv.length + cipherBytes.length);
+  envelope.set(NSENC_MAGIC, 0);
+  envelope.set(iv, NSENC_MAGIC.length);
+  envelope.set(cipherBytes, NSENC_MAGIC.length + iv.length);
+  return envelope;
+}
+
+export async function decryptPreviewPayload(
+  envelopeBytes: Uint8Array,
+  keyBytes: Uint8Array,
+  aadLabel: string,
+): Promise<Uint8Array> {
+  if (keyBytes.length !== 32) {
+    throw new Error('AES-256 key must be 32 bytes');
+  }
+  if (envelopeBytes.length <= NSENC_MAGIC.length + 12 + 16) {
+    throw new Error('Encrypted preview envelope too short');
+  }
+  for (let i = 0; i < NSENC_MAGIC.length; i += 1) {
+    if (envelopeBytes[i] !== NSENC_MAGIC[i]) {
+      throw new Error('Invalid NSENC1 header');
+    }
+  }
+  const iv = envelopeBytes.subarray(NSENC_MAGIC.length, NSENC_MAGIC.length + 12);
+  const cipher = envelopeBytes.subarray(NSENC_MAGIC.length + 12);
+  const aesKey = await crypto.subtle.importKey(
+    'raw',
+    keyBytes as BufferSource,
+    { name: 'AES-GCM' },
+    false,
+    ['decrypt'],
+  );
+  const plainBuf = await crypto.subtle.decrypt(
+    {
+      name: 'AES-GCM',
+      iv: iv as BufferSource,
+      additionalData: new TextEncoder().encode(aadLabel) as BufferSource,
+    },
+    aesKey,
+    cipher as BufferSource,
+  );
+  return new Uint8Array(plainBuf);
+}
+
+/**
+ * Safely rewrites a Google Drive `thumbnailLink` to a capped low-resolution proof size
+ * (default 720px longest edge) so unpaid Gallery previews never expose full-resolution originals.
+ */
+export function buildResizedDriveThumbnailUrl(
+  thumbnailLink: string | null | undefined,
+  maxDimension = 720,
+): string | null {
+  const raw = (thumbnailLink || '').trim();
+  if (!raw) return null;
+  let parsed: URL;
+  try {
+    parsed = new URL(raw);
+  } catch {
+    return null;
+  }
+  if (parsed.protocol !== 'https:') return null;
+  const host = parsed.hostname.toLowerCase();
+  const isGoogleThumbHost =
+    host === 'googleusercontent.com' ||
+    host.endsWith('.googleusercontent.com') ||
+    host === 'drive.google.com';
+  if (!isGoogleThumbHost) return null;
+
+  const clamped = Math.max(240, Math.min(900, Math.round(maxDimension)));
+  if (/=[swh]\d+[^/]*$/i.test(parsed.pathname)) {
+    parsed.pathname = parsed.pathname.replace(/=[swh]\d+[^/]*$/i, `=s${clamped}`);
+    return parsed.toString();
+  }
+  if (parsed.searchParams.has('sz')) {
+    parsed.searchParams.set('sz', `s${clamped}`);
+    return parsed.toString();
+  }
+  parsed.pathname = `${parsed.pathname}=s${clamped}`;
+  return parsed.toString();
+}
+
+// ---------------------------------------------------------------------------
+// Binary Magic-Byte Upload Inspection (Blocks SVG / HTML / JS / EXE Spoofing)
+// ---------------------------------------------------------------------------
+
+const ALLOWED_IMAGE_RAW_EXT = /\.(jpe?g|png|webp|heic|heif|avif|gif|tiff?|cr2|cr3|nef|arw|dng|raf)$/i;
+const DISALLOWED_MIME_RE = /(svg|html|xml|javascript|ecmascript|x-msdownload|x-sh|x-php)/i;
+
+function asciiSlice(bytes: Uint8Array, start: number, end: number): string {
+  const slice = bytes.subarray(start, Math.min(end, bytes.length));
+  let out = '';
+  for (let i = 0; i < slice.length; i += 1) {
+    out += String.fromCharCode(slice[i]);
+  }
+  return out;
+}
+
+export function validateImageOrRawMagicBytes(
+  bytes: Uint8Array,
+  filename: string,
+  mimeType: string,
+): { ok: true; detectedKind: string } | { ok: false; reason: string } {
+  if (!bytes || bytes.length < 12) {
+    return { ok: false, reason: 'File too small or corrupted' };
+  }
+  if (!ALLOWED_IMAGE_RAW_EXT.test(filename)) {
+    return { ok: false, reason: 'File extension not permitted' };
+  }
+  if (mimeType && DISALLOWED_MIME_RE.test(mimeType)) {
+    return { ok: false, reason: 'Blocked potentially active content MIME type' };
+  }
+
+  // Actively block XML / SVG / HTML / script / executable signatures even if renamed to .jpg
+  const headText = asciiSlice(bytes, 0, 96).trimStart().toLowerCase();
+  if (
+    headText.startsWith('<svg') ||
+    headText.startsWith('<?xml') ||
+    headText.startsWith('<!doctype') ||
+    headText.startsWith('<html') ||
+    headText.startsWith('<script') ||
+    headText.startsWith('#!') ||
+    headText.startsWith('%pdf-')
+  ) {
+    return { ok: false, reason: 'Rejected active/document payload disguised as image' };
+  }
+  // Block PE/MZ (Windows EXE) and ELF (Linux binary)
+  if ((bytes[0] === 0x4d && bytes[1] === 0x5a) || (bytes[0] === 0x7f && asciiSlice(bytes, 1, 4) === 'ELF')) {
+    return { ok: false, reason: 'Executable binary rejected' };
+  }
+
+  // 1. JPEG: FF D8 FF
+  if (bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) {
+    return { ok: true, detectedKind: 'jpeg' };
+  }
+  // 2. PNG: 89 50 4E 47 0D 0A 1A 0A
+  if (
+    bytes[0] === 0x89 &&
+    bytes[1] === 0x50 &&
+    bytes[2] === 0x4e &&
+    bytes[3] === 0x47 &&
+    bytes[4] === 0x0d &&
+    bytes[5] === 0x0a &&
+    bytes[6] === 0x1a &&
+    bytes[7] === 0x0a
+  ) {
+    return { ok: true, detectedKind: 'png' };
+  }
+  // 3. WebP: RIFF....WEBP
+  if (asciiSlice(bytes, 0, 4) === 'RIFF' && asciiSlice(bytes, 8, 12) === 'WEBP') {
+    return { ok: true, detectedKind: 'webp' };
+  }
+  // 4. GIF87a / GIF89a
+  const gifSig = asciiSlice(bytes, 0, 6);
+  if (gifSig === 'GIF87a' || gifSig === 'GIF89a') {
+    return { ok: true, detectedKind: 'gif' };
+  }
+  // 5. ISO BMFF (HEIC / HEIF / AVIF / Canon CR3): offset 4..8 == 'ftyp'
+  if (asciiSlice(bytes, 4, 8) === 'ftyp') {
+    const brand = asciiSlice(bytes, 8, 12);
+    const allowedBrands = new Set([
+      'heic',
+      'heix',
+      'hevc',
+      'hevx',
+      'heim',
+      'heis',
+      'mif1',
+      'msf1',
+      'avif',
+      'avis',
+      'crx ',
+    ]);
+    if (allowedBrands.has(brand)) {
+      return { ok: true, detectedKind: brand === 'crx ' ? 'cr3' : 'isobmff-image' };
+    }
+  }
+  // 6. TIFF / Canon CR2 / Nikon NEF / Sony ARW / Adobe DNG: II*\0 or MM\0*
+  const isTiffLE = bytes[0] === 0x49 && bytes[1] === 0x49 && bytes[2] === 0x2a && bytes[3] === 0x00;
+  const isTiffBE = bytes[0] === 0x4d && bytes[1] === 0x4d && bytes[2] === 0x00 && bytes[3] === 0x2a;
+  if (isTiffLE || isTiffBE) {
+    if (isTiffLE && asciiSlice(bytes, 8, 10) === 'CR') {
+      return { ok: true, detectedKind: 'cr2' };
+    }
+    return { ok: true, detectedKind: 'tiff-raw' };
+  }
+  // 7. Fujifilm RAF
+  if (asciiSlice(bytes, 0, 15) === 'FUJIFILMCCD-RAW') {
+    return { ok: true, detectedKind: 'raf' };
+  }
+
+  return { ok: false, reason: 'Unrecognized image or RAW camera binary header' };
+}
+
+// ---------------------------------------------------------------------------
+// Firebase RS256 ID Token Verification (Web Crypto, zero external deps)
+// ---------------------------------------------------------------------------
+
+interface CachedJwkSet {
+  keys: Record<string, JsonWebKey>;
+  expiresAtMs: number;
+}
+
+let cachedGoogleJwks: CachedJwkSet | null = null;
+
+async function fetchGoogleSecureTokenJwks(forceRefresh = false): Promise<Record<string, JsonWebKey>> {
+  const nowMs = Date.now();
+  if (!forceRefresh && cachedGoogleJwks && cachedGoogleJwks.expiresAtMs > nowMs) {
+    return cachedGoogleJwks.keys;
+  }
+
+  const res = await fetch(GOOGLE_SECURETOKEN_JWK_URL);
+  if (!res.ok) {
+    throw new Error(`Failed to fetch Google JWKs (${res.status})`);
+  }
+
+  const cacheControl = res.headers.get('cache-control') || '';
+  const maxAgeMatch = cacheControl.match(/max-age=(\d+)/i);
+  const ttlSec = maxAgeMatch ? Math.min(Math.max(Number(maxAgeMatch[1]), 300), 21600) : 3600;
+
+  const data = (await res.json()) as { keys?: Array<JsonWebKey & { kid?: string }> };
+  const map: Record<string, JsonWebKey> = {};
+  for (const key of data.keys ?? []) {
+    if (key.kid) {
+      map[key.kid] = key;
+    }
+  }
+  cachedGoogleJwks = { keys: map, expiresAtMs: nowMs + ttlSec * 1000 };
+  return map;
+}
+
+export async function verifyFirebaseIdToken(
+  token: string,
+  expectedProjectId: string,
+  options?: { jwksOverride?: Record<string, JsonWebKey>; nowSec?: number },
+): Promise<VerifiedFirebaseUser | null> {
+  if (!token || !expectedProjectId) return null;
+  const parts = token.trim().split('.');
+  if (parts.length !== 3) return null;
+
+  let header: { alg?: string; kid?: string };
+  let payload: Record<string, unknown>;
+  let signatureBytes: Uint8Array;
+  try {
+    const dec = new TextDecoder();
+    header = JSON.parse(dec.decode(base64UrlToBytes(parts[0]))) as { alg?: string; kid?: string };
+    payload = JSON.parse(dec.decode(base64UrlToBytes(parts[1]))) as Record<string, unknown>;
+    signatureBytes = base64UrlToBytes(parts[2]);
+  } catch {
+    return null;
+  }
+
+  if (header.alg !== 'RS256' || typeof header.kid !== 'string' || !header.kid) {
+    return null;
+  }
+
+  const nowSec = options?.nowSec ?? Math.floor(Date.now() / 1000);
+  const exp = Number(payload.exp ?? 0);
+  const iat = Number(payload.iat ?? 0);
+  const sub = typeof payload.sub === 'string' ? payload.sub.trim() : '';
+  const email = typeof payload.email === 'string' ? payload.email.trim().toLowerCase() : '';
+  const emailVerified = payload.email_verified === true;
+  const expectedIssuer = `https://securetoken.google.com/${expectedProjectId}`;
+
+  if (
+    payload.aud !== expectedProjectId ||
+    payload.iss !== expectedIssuer ||
+    !sub ||
+    sub.length > 128 ||
+    !email ||
+    !emailVerified ||
+    !Number.isFinite(exp) ||
+    exp <= nowSec ||
+    !Number.isFinite(iat) ||
+    iat > nowSec + 300
+  ) {
+    return null;
+  }
+
+  let jwk: JsonWebKey | undefined;
+  if (options?.jwksOverride) {
+    jwk = options.jwksOverride[header.kid];
+  } else {
+    let jwks = await fetchGoogleSecureTokenJwks(false);
+    jwk = jwks[header.kid];
+    if (!jwk) {
+      jwks = await fetchGoogleSecureTokenJwks(true);
+      jwk = jwks[header.kid];
+    }
+  }
+  if (!jwk) return null;
+
+  try {
+    const cryptoKey = await crypto.subtle.importKey(
+      'jwk',
+      jwk,
+      { name: 'RSASSA-PKCS1-v1_5', hash: 'SHA-256' },
+      false,
+      ['verify'],
+    );
+    const signingInput = new TextEncoder().encode(`${parts[0]}.${parts[1]}`);
+    const valid = await crypto.subtle.verify(
+      'RSASSA-PKCS1-v1_5',
+      cryptoKey,
+      signatureBytes as BufferSource,
+      signingInput as BufferSource,
+    );
+    if (!valid) return null;
+    return { uid: sub, email, emailVerified: true };
+  } catch {
+    return null;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Webhook Replay Guard (Idempotency by Bank Reference)
+// ---------------------------------------------------------------------------
+
+export function isDuplicateBankRef(
+  incomingRef: string,
+  processedRefs: unknown,
+  lastBankRef?: unknown,
+): boolean {
+  const normalized = (incomingRef || '').trim().toUpperCase();
+  if (!normalized) return false;
+  if (typeof lastBankRef === 'string' && lastBankRef.trim().toUpperCase() === normalized) {
+    return true;
+  }
+  if (Array.isArray(processedRefs)) {
+    return processedRefs.some(
+      (item) => typeof item === 'string' && item.trim().toUpperCase() === normalized,
+    );
+  }
+  return false;
+}
+
+export function appendProcessedBankRef(
+  incomingRef: string,
+  processedRefs: unknown,
+  maxEntries = 20,
+): string[] {
+  const normalized = (incomingRef || '').trim().slice(0, 80);
+  const existing = Array.isArray(processedRefs)
+    ? processedRefs.filter((r): r is string => typeof r === 'string' && r.trim().length > 0)
+    : [];
+  if (!normalized) return existing.slice(-maxEntries);
+  const deduped = existing.filter((r) => r.trim().toUpperCase() !== normalized.toUpperCase());
+  deduped.push(normalized);
+  return deduped.slice(-maxEntries);
+}
+
+// ---------------------------------------------------------------------------
+// Edge Sliding-Window Rate Limiter & Escalating Brute-Force Lockout
+// ---------------------------------------------------------------------------
+
+interface RateBucket {
+  count: number;
+  resetAtMs: number;
+}
+
+interface FailureBucket {
+  failures: number;
+  lockedUntilMs: number;
+  lastFailureAtMs: number;
+}
+
+export class EdgeSecurityLimiter {
+  private readonly rates = new Map<string, RateBucket>();
+  private readonly failures = new Map<string, FailureBucket>();
+  private readonly maxBuckets: number;
+
+  constructor(maxBuckets = 2000) {
+    this.maxBuckets = maxBuckets;
+  }
+
+  checkRate(key: string, maxHits: number, windowMs: number, nowMs = Date.now()): {
+    allowed: boolean;
+    retryAfterSec: number;
+  } {
+    if (this.rates.size > this.maxBuckets) {
+      this.prune(nowMs);
+    }
+    const existing = this.rates.get(key);
+    if (!existing || existing.resetAtMs <= nowMs) {
+      this.rates.set(key, { count: 1, resetAtMs: nowMs + windowMs });
+      return { allowed: true, retryAfterSec: 0 };
+    }
+    if (existing.count >= maxHits) {
+      return {
+        allowed: false,
+        retryAfterSec: Math.max(1, Math.ceil((existing.resetAtMs - nowMs) / 1000)),
+      };
+    }
+    existing.count += 1;
+    return { allowed: true, retryAfterSec: 0 };
+  }
+
+  getLockoutRemainingSec(key: string, nowMs = Date.now()): number {
+    const entry = this.failures.get(key);
+    if (!entry) return 0;
+    if (entry.lockedUntilMs <= nowMs) return 0;
+    return Math.max(1, Math.ceil((entry.lockedUntilMs - nowMs) / 1000));
+  }
+
+  recordFailure(
+    key: string,
+    thresholds: Array<{ attempts: number; lockMs: number }>,
+    nowMs = Date.now(),
+  ): { failures: number; lockedForSec: number } {
+    if (this.failures.size > this.maxBuckets) {
+      this.prune(nowMs);
+    }
+    const prev = this.failures.get(key);
+    // Decay old failure counts after 60 minutes of quiet
+    const baseFailures = prev && nowMs - prev.lastFailureAtMs < 60 * 60_000 ? prev.failures : 0;
+    const nextFailures = baseFailures + 1;
+
+    let lockMs = 0;
+    for (const tier of thresholds) {
+      if (nextFailures >= tier.attempts) {
+        lockMs = Math.max(lockMs, tier.lockMs);
+      }
+    }
+
+    const lockedUntilMs = lockMs > 0 ? nowMs + lockMs : prev?.lockedUntilMs ?? 0;
+    this.failures.set(key, {
+      failures: nextFailures,
+      lockedUntilMs,
+      lastFailureAtMs: nowMs,
+    });
+    return {
+      failures: nextFailures,
+      lockedForSec: lockMs > 0 ? Math.ceil(lockMs / 1000) : 0,
+    };
+  }
+
+  clearFailures(key: string): void {
+    this.failures.delete(key);
+  }
+
+  private prune(nowMs: number): void {
+    for (const [k, v] of this.rates.entries()) {
+      if (v.resetAtMs <= nowMs) this.rates.delete(k);
+    }
+    for (const [k, v] of this.failures.entries()) {
+      if (v.lockedUntilMs <= nowMs && nowMs - v.lastFailureAtMs > 60 * 60_000) {
+        this.failures.delete(k);
+      }
+    }
+  }
+}
+
 /**
  * Verifies SePay / PayOS / generic webhook authentication header against WEBHOOK_SECRET.
- * Accepts:
- * - Authorization: Apikey <secret>   (SePay standard)
- * - Authorization: Bearer <secret>
- * - X-Webhook-Secret: <secret>       (PayOS / custom proxy)
- * - X-Api-Key: <secret>
  */
 export function verifyWebhookSecretHeader(
   headers: Headers | Record<string, string | undefined>,
@@ -103,7 +755,8 @@ export async function verifyPayOsSignature(
   checksumKey: string,
 ): Promise<boolean> {
   if (!checksumKey) return false;
-  const signature = typeof payload.signature === 'string' ? payload.signature.trim().toLowerCase() : '';
+  const signature =
+    typeof payload.signature === 'string' ? payload.signature.trim().toLowerCase() : '';
   const data = payload.data;
   if (!signature || !data || typeof data !== 'object' || Array.isArray(data)) return false;
 
@@ -141,8 +794,9 @@ export function extractBookingFromTransferText(text: string): {
   const upper = (text || '').toUpperCase();
   if (!upper) return null;
 
-  // Match explicit prefixes like "TT NS261201", "COC NS261201", or standalone "NS261201"
-  const prefixedBalance = upper.match(/\b(?:TT|THANH\s*TOAN|FINAL)\s*[-:_ ]*\s*(NS[A-Z0-9]{4,16})\b/);
+  const prefixedBalance = upper.match(
+    /\b(?:TT|THANH\s*TOAN|FINAL)\s*[-:_ ]*\s*(NS[A-Z0-9]{4,16})\b/,
+  );
   if (prefixedBalance) {
     return { bookingCode: prefixedBalance[1], kind: 'balance' };
   }
@@ -168,7 +822,6 @@ export function parsePaymentWebhook(payload: unknown): ParsedPaymentWebhook | nu
   if (!payload || typeof payload !== 'object' || Array.isArray(payload)) return null;
   const body = payload as Record<string, unknown>;
 
-  // 1. PayOS format: { code: "00", success: true, data: { amount, description, reference, orderCode, ... } }
   if (body.data && typeof body.data === 'object' && !Array.isArray(body.data)) {
     const data = body.data as Record<string, unknown>;
     const amount = Number(data.amount ?? 0);
@@ -188,7 +841,6 @@ export function parsePaymentWebhook(payload: unknown): ParsedPaymentWebhook | nu
     };
   }
 
-  // 2. SePay format: { transferType: "in", transferAmount: 20000, content: "COC NS261201", referenceCode: "FT..." }
   if ('transferAmount' in body || 'gateway' in body || 'accountNumber' in body) {
     const transferType = String(body.transferType ?? 'in').toLowerCase();
     if (transferType !== 'in') return null;
@@ -196,10 +848,9 @@ export function parsePaymentWebhook(payload: unknown): ParsedPaymentWebhook | nu
     const content = String(body.content ?? body.description ?? '');
     const parsed = extractBookingFromTransferText(content);
     if (!parsed || !Number.isFinite(amount) || amount <= 0) return null;
-    const bankRef = String(body.referenceCode ?? body.code ?? body.id ?? `SEPAY-${Date.now()}`).slice(
-      0,
-      80,
-    );
+    const bankRef = String(
+      body.referenceCode ?? body.code ?? body.id ?? `SEPAY-${Date.now()}`,
+    ).slice(0, 80);
     return {
       provider: 'sepay',
       bookingCode: parsed.bookingCode,
@@ -210,7 +861,6 @@ export function parsePaymentWebhook(payload: unknown): ParsedPaymentWebhook | nu
     };
   }
 
-  // 3. Generic fallback: { bookingCode, amount, bankRef, kind }
   const code = normalizeBookingCode(body.bookingCode);
   const amount = Number(body.amount ?? 0);
   if (!isValidBookingCode(code) || !Number.isFinite(amount) || amount <= 0) return null;

@@ -1,7 +1,7 @@
 @echo off
-setlocal EnableExtensions
+setlocal EnableExtensions EnableDelayedExpansion
 
-title Cap nhat nhanh Nostaldern tu GitHub (Giu nguyen .env & node_modules)
+title Cap nhat nhanh Nostaldern tu GitHub
 
 set "SCRIPT_DIR=%~dp0"
 if "%SCRIPT_DIR:~-1%"=="\" set "SCRIPT_DIR=%SCRIPT_DIR:~0,-1%"
@@ -23,17 +23,7 @@ if errorlevel 1 (
     exit /b 1
 )
 
-if not exist "%ROOT_DIR%\.git" (
-    echo [THONG BAO] Thu muc nay chua lien ket kho GitHub ^(.git^).
-    echo Hay clone du an tu GitHub 1 lan bang lenh:
-    echo   git clone https://github.com/TEN-CUA-BAN/nostaldern.git D:\nostaldern
-    echo Sau do chay lai file nay bat cu luc nao de cap nhat trong 2 giay!
-    echo.
-    pause
-    exit /b 1
-)
-
-echo [1/4] Dang kiem tra khoa API (.env)...
+echo [1/4] Dang kiem tra khoa API ^(.env^)...
 if exist "%ROOT_DIR%\.env" (
     echo   [OK] Da phat hien file .env - he thong se GIU NGUYEN 100%% khoa API cua ban.
 ) else (
@@ -42,16 +32,56 @@ if exist "%ROOT_DIR%\.env" (
 
 for /f "usebackq delims=" %%H in (`powershell -NoProfile -Command "(Get-FileHash -Algorithm SHA256 '%ROOT_DIR%\package.json').Hash"`) do set "HASH_BEFORE=%%H"
 
-echo.
-echo [2/4] Dang keo code moi nhat tu GitHub...
-pushd "%ROOT_DIR%"
-git pull --ff-only
-set "GIT_ERR=%ERRORLEVEL%"
-popd
-
-if not "%GIT_ERR%"=="0" (
+set "GIT_ERR=0"
+if not exist "%ROOT_DIR%\.git" (
     echo.
-    echo [LOI] Khong the cap nhat tu dong tu GitHub ^(ma loi %GIT_ERR%^).
+    echo [LIEN KET LAN DAU] Thu muc nay duoc tai dang ZIP nen chua noi voi GitHub.
+    echo Dan link kho GitHub cua ban vao day de tu dong lien ket ^(giu nguyen .env va node_modules^):
+    echo Vi du: https://github.com/ten-cua-ban/nostaldern.git
+    echo.
+    set "REPO_URL="
+    set /p "REPO_URL=Link GitHub: "
+    if "!REPO_URL!"=="" (
+        echo [HUY] Ban chua nhap link GitHub.
+        pause
+        exit /b 1
+    )
+    echo.
+    echo [2/4] Dang lien ket va keo ban moi nhat tu GitHub...
+    pushd "%ROOT_DIR%"
+    git init
+    git remote remove origin >nul 2>&1
+    git remote add origin "!REPO_URL!"
+    git fetch origin
+    if errorlevel 1 (
+        popd
+        echo.
+        echo [LOI] Khong ket noi duoc kho GitHub. Hay kiem tra lai link hoac quyen truy cap repo.
+        pause
+        exit /b 1
+    )
+    git show-ref --verify --quiet refs/remotes/origin/main
+    if not errorlevel 1 (
+        git checkout -f -B main origin/main
+        set "GIT_ERR=!ERRORLEVEL!"
+    ) else (
+        git checkout -f -B master origin/master
+        set "GIT_ERR=!ERRORLEVEL!"
+    )
+    popd
+) else (
+    echo.
+    echo [2/4] Dang keo code moi nhat tu GitHub...
+    pushd "%ROOT_DIR%"
+    git fetch origin
+    git pull --ff-only
+    set "GIT_ERR=!ERRORLEVEL!"
+    popd
+)
+
+if not "!GIT_ERR!"=="0" (
+    echo.
+    echo [LOI] Khong the cap nhat tu dong tu GitHub ^(ma loi !GIT_ERR!^).
     echo Co the ban da sua file thu cong tren may. Hay kiem tra bang lenh: git status
     echo.
     pause

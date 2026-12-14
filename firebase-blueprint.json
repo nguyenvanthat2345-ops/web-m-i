@@ -9,7 +9,7 @@
         "bankName": { "type": "string", "maxLength": 80 },
         "bankAccount": { "type": "string", "maxLength": 40 },
         "bankAccountName": { "type": "string", "maxLength": 80 },
-        "qrImageUrl": { "type": "string", "maxLength": 500 },
+        "qrImageUrl": { "type": "string", "maxLength": 500, "pattern": "^(|https://.+|/assets/.+)$" },
         "seasonMode": { "type": "string", "enum": ["auto", "manual"] },
         "manualSeasonId": { "type": "string", "maxLength": 40 },
         "activeProfileId": { "type": "string", "maxLength": 64 },
@@ -26,22 +26,22 @@
       "properties": {
         "brandName": { "type": "string", "maxLength": 80 },
         "brandSubtitle": { "type": "string", "maxLength": 120 },
-        "logoUrl": { "type": "string", "maxLength": 500 },
+        "logoUrl": { "type": "string", "maxLength": 500, "pattern": "^(|https://.+|/assets/.+)$" },
         "zaloPhone": { "type": "string", "maxLength": 32 },
-        "zaloUrl": { "type": "string", "maxLength": 300 },
+        "zaloUrl": { "type": "string", "maxLength": 300, "pattern": "^(|https://.+)$" },
         "tiktokHandle": { "type": "string", "maxLength": 64 },
-        "tiktokUrl": { "type": "string", "maxLength": 300 },
+        "tiktokUrl": { "type": "string", "maxLength": 300, "pattern": "^(|https://.+)$" },
         "region": { "type": "string", "maxLength": 160 },
         "cameraGear": { "type": "string", "maxLength": 160 },
-        "heroCoverUrl": { "type": "string", "maxLength": 500 },
+        "heroCoverUrl": { "type": "string", "maxLength": 500, "pattern": "^(|https://.+|/assets/.+)$" },
         "heroCaption": { "type": "string", "maxLength": 160 },
         "portfolioHeading": { "type": "string", "maxLength": 140 },
         "portfolioSubheading": { "type": "string", "maxLength": 300 },
         "beforeAfterTitle": { "type": "string", "maxLength": 140 },
         "beforeAfterSubtitle": { "type": "string", "maxLength": 300 },
         "beforeAfterExif": { "type": "string", "maxLength": 120 },
-        "beforeAfterRawUrl": { "type": "string", "maxLength": 500 },
-        "beforeAfterRetouchUrl": { "type": "string", "maxLength": 500 },
+        "beforeAfterRawUrl": { "type": "string", "maxLength": 500, "pattern": "^(|https://.+|/assets/.+)$" },
+        "beforeAfterRetouchUrl": { "type": "string", "maxLength": 500, "pattern": "^(|https://.+|/assets/.+)$" },
         "aboutKicker": { "type": "string", "maxLength": 80 },
         "aboutTitle": { "type": "string", "maxLength": 160 },
         "aboutBody": { "type": "string", "maxLength": 800 },
@@ -74,7 +74,7 @@
         "categoryLabel": { "type": "string", "maxLength": 80 },
         "exif": { "type": "string", "maxLength": 120 },
         "location": { "type": "string", "maxLength": 140 },
-        "imageUrl": { "type": "string", "maxLength": 500 },
+        "imageUrl": { "type": "string", "maxLength": 500, "pattern": "^(https://.+|/assets/.+)$" },
         "aspect": { "type": "string", "enum": ["portrait", "landscape"] },
         "updatedAt": { "type": "string", "format": "date-time" }
       },
@@ -140,7 +140,7 @@
         "discountType": { "type": "string", "enum": ["percent", "fixed", "free_addon"] },
         "discountValue": { "type": "number" },
         "minOrder": { "type": "number" },
-        "heroImage": { "type": "string", "maxLength": 500 },
+        "heroImage": { "type": "string", "maxLength": 500, "pattern": "^(|https://.+|/assets/.+)$" },
         "accentSeason": { "type": "string", "maxLength": 32 },
         "updatedAt": { "type": "string", "format": "date-time" }
       },
@@ -175,7 +175,7 @@
     },
     "Booking": {
       "title": "Booking",
-      "description": "Full studio booking order including customer contact info, quote breakdown, payment status, and frozen PDF agreement.",
+      "description": "Full studio booking order including customer contact info, quote breakdown, payment status, bank ref replay log, and Drive folder links.",
       "type": "object",
       "properties": {
         "bookingCode": { "type": "string", "maxLength": 32, "pattern": "^[a-zA-Z0-9_\\-]+$" },
@@ -187,12 +187,15 @@
         "slotId": { "type": "string", "maxLength": 32 },
         "packageId": { "type": "string", "maxLength": 64 },
         "packageName": { "type": "string", "maxLength": 100 },
+        "bankRef": { "type": "string", "maxLength": 80 },
+        "processedBankRefs": { "type": "array" },
+        "driveFolderUrl": { "type": "string", "maxLength": 300, "pattern": "^(|https://.+)$" },
         "totalAmount": { "type": "number" },
         "depositAmount": { "type": "number" },
         "paidAmount": { "type": "number" },
         "status": { "type": "string", "enum": ["pending", "deposited", "shot", "selecting", "retouching", "delivered", "cancelled"] },
         "allowPortfolio": { "type": "boolean" },
-        "galleryPin": { "type": "string", "maxLength": 8 },
+        "galleryPin": { "type": "string", "maxLength": 4, "pattern": "^[0-9]{4}$" },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
       },
@@ -205,8 +208,8 @@
       "properties": {
         "bookingCode": { "type": "string", "maxLength": 32, "pattern": "^[a-zA-Z0-9_\\-]+$" },
         "ownerUid": { "type": "string", "maxLength": 128 },
-        "pin": { "type": "string", "maxLength": 8 },
-        "driveFolderUrl": { "type": "string", "maxLength": 300 },
+        "pin": { "type": "string", "maxLength": 4, "pattern": "^[0-9]{4}$" },
+        "driveFolderUrl": { "type": "string", "maxLength": 300, "pattern": "^(|https://.+)$" },
         "retouchQuota": { "type": "number" },
         "selectionLocked": { "type": "boolean" },
         "balancePaid": { "type": "boolean" },
@@ -214,6 +217,40 @@
         "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["bookingCode", "ownerUid", "pin", "driveFolderUrl", "retouchQuota", "selectionLocked", "balancePaid", "photos", "updatedAt"]
+    },
+    "ChatThread": {
+      "title": "ChatThread",
+      "description": "Customer-to-Admin direct live chat thread keyed by an unguessable 128-bit threadId.",
+      "type": "object",
+      "properties": {
+        "threadId": { "type": "string", "maxLength": 42, "pattern": "^chat_[a-f0-9]{16,36}$" },
+        "customerName": { "type": "string", "maxLength": 80 },
+        "customerPhone": { "type": "string", "maxLength": 24 },
+        "bookingCode": { "type": "string", "maxLength": 32 },
+        "status": { "type": "string", "enum": ["open", "resolved"] },
+        "lastMessage": { "type": "string", "maxLength": 1500 },
+        "lastMessageAtIso": { "type": "string", "maxLength": 40 },
+        "unreadByAdmin": { "type": "number" },
+        "unreadByCustomer": { "type": "number" },
+        "createdAtIso": { "type": "string", "maxLength": 40 },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["threadId", "customerName", "customerPhone", "bookingCode", "status", "lastMessage", "lastMessageAtIso", "unreadByAdmin", "unreadByCustomer", "createdAtIso", "updatedAt"]
+    },
+    "ChatMessage": {
+      "title": "ChatMessage",
+      "description": "Individual live chat message inside a customer chat thread.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "threadId": { "type": "string", "maxLength": 42, "pattern": "^chat_[a-f0-9]{16,36}$" },
+        "sender": { "type": "string", "enum": ["customer", "admin"] },
+        "senderName": { "type": "string", "maxLength": 80 },
+        "text": { "type": "string", "maxLength": 1500 },
+        "createdAtIso": { "type": "string", "maxLength": 40 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "threadId", "sender", "senderName", "text", "createdAtIso", "createdAt"]
     }
   },
   "firestore": {
@@ -256,6 +293,14 @@
     "/galleries/{bookingCode}": {
       "schema": { "$ref": "#/entities/Gallery" },
       "description": "2-way client galleries for photo selection and final delivery."
+    },
+    "/chat_threads/{threadId}": {
+      "schema": { "$ref": "#/entities/ChatThread" },
+      "description": "Live chat threads with unguessable thread IDs and Admin-only listing."
+    },
+    "/chat_threads/{threadId}/messages/{messageId}": {
+      "schema": { "$ref": "#/entities/ChatMessage" },
+      "description": "Live chat messages gated by parent thread existence."
     }
   }
 }

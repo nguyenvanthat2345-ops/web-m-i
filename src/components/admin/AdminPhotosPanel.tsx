@@ -1,6 +1,7 @@
 import {
   ArrowDown,
   ArrowUp,
+  Camera,
   Check,
   CheckCircle2,
   CloudUpload,
@@ -19,18 +20,21 @@ import {
   Sparkles,
   Trash2,
   Upload,
+  X,
 } from 'lucide-react';
 import { DragEvent, useMemo, useState } from 'react';
 import {
+  clearSavedAdminBridgeConfig,
   deletePhotoFromDriveViaWorker,
   fetchAdminGalleriesViaWorker,
   formatFileSize,
-  getBridgeConfig,
   hasReadyDriveFolders,
+  hydrateAdminBridgeConfig,
   initDriveFolderViaWorker,
+  loadSavedAdminBridgeConfig,
   resolvePhotoDownloadUrl,
   resolvePhotoPreviewUrl,
-  setRuntimeBridgeConfig,
+  saveAdminBridgeConfig,
   uploadPhotoToDriveViaWorker,
 } from '../../services/bridgeApi';
 import {
@@ -42,7 +46,12 @@ import {
   PortfolioItem,
   SiteContent,
 } from '../../types/studio';
-import { compressImageFile, normalizeImageUrl } from '../../utils/mediaHelper';
+import {
+  compressImageFile,
+  normalizeImageUrl,
+  sanitizeExternalHref,
+  sanitizeImageSrc,
+} from '../../utils/mediaHelper';
 import { formatDateVi } from '../../utils/studioLogic';
 
 interface AdminPhotosPanelProps {
@@ -56,8 +65,10 @@ interface AdminPhotosPanelProps {
   onDeletePortfolioItem: (id: string) => void;
   onReorderPortfolio: (nextList: PortfolioItem[]) => void;
   onUpdateBooking: (updated: BookingRecord) => void;
+  onDeleteBooking: (bookingCode: string) => void;
   onUpdateGallery: (updated: GalleryRecord) => void;
   onMergeCloudGalleries?: (incoming: GalleryRecord[]) => void;
+  onOpenDppForCode?: (bookingCode: string) => void;
 }
 
 interface UploadQueueItem {
@@ -87,15 +98,20 @@ export function AdminPhotosPanel({
   onDeletePortfolioItem,
   onReorderPortfolio,
   onUpdateBooking,
+  onDeleteBooking,
   onUpdateGallery,
   onMergeCloudGalleries,
+  onOpenDppForCode,
 }: AdminPhotosPanelProps) {
   const [subTab, setSubTab] = useState<'drive_clients' | 'portfolio'>('drive_clients');
 
-  // Bridge Worker runtime config state (kept in memory, initialized from Vite env)
-  const initialBridge = useMemo(() => getBridgeConfig(), []);
+  // Bridge Worker config persisted locally on Admin PC (with explicit clear option)
+  const initialBridge = useMemo(() => hydrateAdminBridgeConfig(), []);
   const [workerUrlInput, setWorkerUrlInput] = useState(initialBridge.workerUrl);
   const [adminKeyInput, setAdminKeyInput] = useState(initialBridge.adminKey);
+  const [hasSavedCredentials, setHasSavedCredentials] = useState(() =>
+    Boolean(loadSavedAdminBridgeConfig()),
+  );
   const [showBridgeConfig, setShowBridgeConfig] = useState(!initialBridge.workerUrl);
   const [bridgeFeedback, setBridgeFeedback] = useState<string | null>(null);
   const [bridgeError, setBridgeError] = useState<string | null>(null);
@@ -108,6 +124,7 @@ export function AdminPhotosPanel({
     bookings[0]?.bookingCode || galleries[0]?.bookingCode || '',
   );
   const [initializingCode, setInitializingCode] = useState<string | null>(null);
+  const [confirmDeleteCode, setConfirmDeleteCode] = useState<string | null>(null);
 
   // Drag & Drop state for the two Drive zones
   const [dragOverZone, setDragOverZone] = useState<DrivePhotoKind | null>(null);
@@ -128,9 +145,39 @@ export function AdminPhotosPanel({
   const [formError, setFormError] = useState<string | null>(null);
 
   const activeBridge = useMemo(
-    () => setRuntimeBridgeConfig(workerUrlInput, adminKeyInput),
+    () => saveAdminBridgeConfig(workerUrlInput, adminKeyInput),
     [workerUrlInput, adminKeyInput],
   );
+
+  const handleWorkerUrlChange = (val: string) => {
+    setWorkerUrlInput(val);
+    setHasSavedCredentials(Boolean(val.trim() || adminKeyInput.trim()));
+  };
+
+  const handleAdminKeyChange = (val: string) => {
+    setAdminKeyInput(val);
+    setHasSavedCredentials(Boolean(workerUrlInput.trim() || val.trim()));
+  };
+
+  const handleClearSavedBridge = () => {
+    const cleared = clearSavedAdminBridgeConfig();
+    setWorkerUrlInput(cleared.workerUrl);
+    setAdminKeyInput(cleared.adminKey);
+    setHasSavedCredentials(false);
+    setBridgeFeedback('Đã xóa URL Worker & X-Admin-Key lưu trên trình duyệt này.');
+  };
+
+  const handleConfirmDeleteOrder = (bookingCode: string) => {
+    onDeleteBooking(bookingCode);
+    setConfirmDeleteCode(null);
+    if (selectedCode.toUpperCase() === bookingCode.toUpperCase()) {
+      const nextRemaining = bookings.find(
+        (b) => b.bookingCode.toUpperCase() !== bookingCode.toUpperCase(),
+      );
+      setSelectedCode(nextRemaining?.bookingCode || '');
+    }
+    setBridgeFeedback(`Đã xóa đơn ${bookingCode} khỏi danh sách và đồng bộ xóa trên Firestore.`);
+  };
 
   // Build unified customer list merging bookings + any gallery-only entries
   const customerRows = useMemo(() => {
@@ -283,10 +330,10 @@ export function AdminPhotosPanel({
   const handleInitDriveFolder = async (row: (typeof customerRows)[number]) => {
     setBridgeError(null);
     setBridgeFeedback(null);
-    if (!activeBridge.workerUrl) {
+    if (!activeBridge.workerUrl || !activeBridge.adminKey) {
       setShowBridgeConfig(true);
       setBridgeError(
-        'Chưa có URL Cloudflare Worker. Hãy deploy bridge-worker rồi dán link Worker vào ô Kết nối phía trên.',
+        'Vui lòng nhập đủ URL Cloudflare Worker và X-Admin-Key phía trên để khởi tạo thư mục Google Drive 5 TB (chỉ dành cho Admin).',
       );
       return;
     }
@@ -569,8 +616,8 @@ export function AdminPhotosPanel({
 
   return (
     <div className="space-y-6">
-      {/* Sub-workspace Segmented Switcher */}
-      <div className="flex flex-col justify-between gap-3 border-b border-hairline pb-4 sm:flex-row sm:items-center">
+      {/* Sub-workspace Segmented Switcher & Non-Clipping Action Bar */}
+      <div className="flex flex-wrap items-center justify-between gap-3 border-b border-hairline pb-4">
         <div
           role="tablist"
           aria-label="Khu vực quản lý ảnh"
@@ -606,26 +653,26 @@ export function AdminPhotosPanel({
 
         {subTab === 'drive_clients' && (
           <div className="flex flex-wrap items-center gap-2 text-xs">
-            <span className="font-mono-num text-ink-muted">
-              Drive 5 TB · {readyCount}/{customerRows.length} đơn đã tạo thư mục
+            <span className="font-mono-num whitespace-nowrap text-ink-muted">
+              {readyCount}/{customerRows.length} đơn có Drive
             </span>
             <button
               type="button"
               onClick={() => setShowBridgeConfig((v) => !v)}
-              className="inline-flex items-center gap-1.5 whitespace-nowrap rounded-lg border border-hairline bg-surface px-3 py-1.5 font-semibold text-ink hover:bg-subtle"
+              className="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg border border-hairline bg-surface px-3 py-1.5 font-semibold text-ink hover:bg-subtle"
             >
               <KeyRound className="h-3.5 w-3.5 text-season" />
-              {showBridgeConfig ? 'Ẩn kết nối Worker' : 'Kết nối Worker'}
+              {showBridgeConfig ? 'Ẩn Worker' : 'Kết nối Worker'}
             </button>
             {activeBridge.workerUrl && activeBridge.adminKey && (
               <button
                 type="button"
                 onClick={handleSyncCloudGalleries}
                 disabled={syncingCloud}
-                className="inline-flex items-center gap-1.5 whitespace-nowrap rounded-lg border border-hairline bg-surface px-3 py-1.5 font-semibold text-ink hover:bg-subtle disabled:opacity-50"
+                className="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg border border-hairline bg-surface px-3 py-1.5 font-semibold text-ink hover:bg-subtle disabled:opacity-50"
               >
                 <RefreshCw className={`h-3.5 w-3.5 ${syncingCloud ? 'animate-spin' : ''}`} />
-                Đồng bộ Firestore
+                Đồng bộ Cloud
               </button>
             )}
           </div>
@@ -636,29 +683,44 @@ export function AdminPhotosPanel({
       {/* TAB 1: GOOGLE DRIVE 5 TB CLIENT DELIVERY MANAGER                  */}
       {/* ================================================================= */}
       {subTab === 'drive_clients' && (
-        <div className="space-y-6">
-          {/* Worker Bridge Connection Panel (Collapsible) */}
+        <div className="space-y-5">
+          {/* Worker Bridge Connection Panel (Persisted on Admin PC) */}
           {showBridgeConfig && (
             <div className="rounded-2xl border border-hairline bg-surface p-5">
-              <div className="flex flex-wrap items-baseline justify-between gap-2">
+              <div className="flex flex-wrap items-center justify-between gap-2">
                 <div>
                   <h2 className="text-sm font-semibold text-ink">
                     Cầu nối Cloudflare Worker &amp; Kho Google Drive 5 TB
                   </h2>
                   <p className="mt-0.5 text-xs text-ink-secondary">
-                    Điền tự động từ <span className="font-mono-num">.env</span> (
-                    <span className="font-mono-num">VITE_BRIDGE_WORKER_URL</span> &amp;{' '}
-                    <span className="font-mono-num">VITE_ADMIN_UPLOAD_KEY</span>) hoặc nhập nhanh cho
-                    phiên hiện tại.
+                    Tự động lưu trên máy Admin này để lần sau mở lên không cần nhập lại.
                   </p>
                 </div>
-                <span
-                  className={`font-mono-num text-xs font-semibold ${
-                    activeBridge.workerUrl ? 'text-emerald-700' : 'text-amber-700'
-                  }`}
-                >
-                  {activeBridge.workerUrl ? 'Đã gắn URL Worker' : 'Chưa gắn URL Worker'}
-                </span>
+                <div className="flex flex-wrap items-center gap-2.5">
+                  <span
+                    className={`font-mono-num text-xs font-semibold ${
+                      activeBridge.workerUrl && activeBridge.adminKey
+                        ? 'text-emerald-700'
+                        : 'text-amber-700'
+                    }`}
+                  >
+                    {activeBridge.workerUrl && activeBridge.adminKey
+                      ? 'Đã lưu trên máy'
+                      : activeBridge.workerUrl
+                        ? 'Thiếu X-Admin-Key'
+                        : 'Chưa gắn URL Worker'}
+                  </span>
+                  {hasSavedCredentials && (
+                    <button
+                      type="button"
+                      onClick={handleClearSavedBridge}
+                      className="inline-flex items-center gap-1 whitespace-nowrap rounded-lg border border-hairline bg-canvas px-2.5 py-1 text-[11px] font-semibold text-red-700 hover:bg-red-50"
+                    >
+                      <X className="h-3 w-3" />
+                      Xóa khóa đã lưu
+                    </button>
+                  )}
+                </div>
               </div>
 
               <div className="mt-4 grid grid-cols-1 gap-3 md:grid-cols-2">
@@ -673,7 +735,7 @@ export function AdminPhotosPanel({
                     id="bridge-worker-url"
                     type="url"
                     value={workerUrlInput}
-                    onChange={(e) => setWorkerUrlInput(e.target.value)}
+                    onChange={(e) => handleWorkerUrlChange(e.target.value)}
                     placeholder="https://nostaldern-bridge-worker.<subdomain>.workers.dev"
                     className="font-mono-num mt-1 w-full rounded-xl border border-hairline bg-canvas px-3 py-2 text-xs text-ink"
                   />
@@ -683,13 +745,13 @@ export function AdminPhotosPanel({
                     htmlFor="bridge-admin-key"
                     className="block text-xs font-medium text-ink-secondary"
                   >
-                    Header X-Admin-Key (chỉ giữ trong phiên RAM)
+                    Header X-Admin-Key (lưu riêng trên máy Admin này)
                   </label>
                   <input
                     id="bridge-admin-key"
                     type="password"
                     value={adminKeyInput}
-                    onChange={(e) => setAdminKeyInput(e.target.value)}
+                    onChange={(e) => handleAdminKeyChange(e.target.value)}
                     placeholder="Nhập khóa trùng ADMIN_UPLOAD_KEY trên Cloudflare"
                     className="font-mono-num mt-1 w-full rounded-xl border border-hairline bg-canvas px-3 py-2 text-xs text-ink"
                   />
@@ -848,22 +910,53 @@ export function AdminPhotosPanel({
                             </div>
                           </button>
 
-                          {!row.driveReady && (
-                            <button
-                              type="button"
-                              disabled={isInitBusy}
-                              onClick={() => void handleInitDriveFolder(row)}
-                              aria-label={`Tạo thư mục Drive cho đơn ${row.bookingCode}`}
-                              className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-lg border border-hairline bg-surface px-2.5 py-1.5 text-[11px] font-semibold text-ink hover:bg-subtle disabled:opacity-50"
-                            >
-                              {isInitBusy ? (
-                                <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                              ) : (
-                                <FolderPlus className="h-3.5 w-3.5 text-season" />
-                              )}
-                              Tạo thư mục
-                            </button>
-                          )}
+                          <div className="flex shrink-0 items-center gap-1.5">
+                            {!row.driveReady && (
+                              <button
+                                type="button"
+                                disabled={isInitBusy}
+                                onClick={() => void handleInitDriveFolder(row)}
+                                aria-label={`Tạo thư mục Drive cho đơn ${row.bookingCode}`}
+                                className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-lg border border-hairline bg-surface px-2.5 py-1.5 text-[11px] font-semibold text-ink hover:bg-subtle disabled:opacity-50"
+                              >
+                                {isInitBusy ? (
+                                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                                ) : (
+                                  <FolderPlus className="h-3.5 w-3.5 text-season" />
+                                )}
+                                Tạo Drive
+                              </button>
+                            )}
+
+                            {confirmDeleteCode === row.bookingCode ? (
+                              <div className="flex items-center gap-1">
+                                <button
+                                  type="button"
+                                  onClick={() => handleConfirmDeleteOrder(row.bookingCode)}
+                                  className="rounded-lg bg-red-600 px-2 py-1.5 text-[11px] font-semibold text-white hover:bg-red-700"
+                                >
+                                  Xóa
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => setConfirmDeleteCode(null)}
+                                  className="rounded-lg border border-hairline bg-surface px-2 py-1.5 text-[11px] font-medium text-ink hover:bg-subtle"
+                                >
+                                  Hủy
+                                </button>
+                              </div>
+                            ) : (
+                              <button
+                                type="button"
+                                onClick={() => setConfirmDeleteCode(row.bookingCode)}
+                                aria-label={`Xóa đơn ${row.bookingCode}`}
+                                title={`Xóa đơn ${row.bookingCode}`}
+                                className="rounded-lg border border-hairline bg-surface p-1.5 text-ink-muted hover:border-red-300 hover:text-red-700"
+                              >
+                                <Trash2 className="h-3.5 w-3.5" />
+                              </button>
+                            )}
+                          </div>
                         </div>
                       </div>
                     );
@@ -873,7 +966,7 @@ export function AdminPhotosPanel({
             </div>
 
             {/* RIGHT: Dual Drag-and-Drop Zones + Thumbnail Preview Grid */}
-            <div className="space-y-6 xl:col-span-7">
+            <div className="space-y-5 xl:col-span-7">
               {!selectedCustomer ? (
                 <div className="rounded-2xl border border-hairline bg-surface p-10 text-center">
                   <p className="text-sm font-semibold text-ink">Chưa có đơn khách hàng nào</p>
@@ -886,12 +979,12 @@ export function AdminPhotosPanel({
                   {/* Selected Customer Header & Drive Folder Actions */}
                   <div className="rounded-2xl border border-hairline bg-surface p-5">
                     <div className="flex flex-col justify-between gap-4 sm:flex-row sm:items-start">
-                      <div>
+                      <div className="min-w-0">
                         <p className="font-mono-num text-xs text-season">
-                          {selectedCustomer.bookingCode} · PIN Gallery {selectedCustomer.pin} · Định
-                          mức {selectedCustomer.retouchQuota} retouch
+                          {selectedCustomer.bookingCode} · PIN {selectedCustomer.pin} · Định mức{' '}
+                          {selectedCustomer.retouchQuota} retouch
                         </p>
-                        <h3 className="mt-1 text-lg font-semibold text-ink">
+                        <h3 className="mt-1 truncate text-lg font-semibold text-ink">
                           {selectedCustomer.customerName}
                         </h3>
                         <p className="mt-0.5 text-xs text-ink-secondary">
@@ -904,20 +997,32 @@ export function AdminPhotosPanel({
                               </span>
                             </>
                           ) : (
-                            'Đơn cũ chưa khởi tạo cây thư mục trên kho Google Drive 5 TB.'
+                            'Đơn chưa khởi tạo cây thư mục trên kho Google Drive 5 TB.'
                           )}
                         </p>
                       </div>
 
-                      <div className="flex flex-wrap items-center gap-2">
-                        {selectedCustomer.driveReady && selectedCustomer.driveFolderUrl ? (
-                          <a
-                            href={selectedCustomer.driveFolderUrl}
-                            target="_blank"
-                            rel="noreferrer"
-                            className="inline-flex items-center gap-1.5 whitespace-nowrap rounded-xl border border-hairline bg-canvas px-3.5 py-2 text-xs font-semibold text-ink hover:bg-subtle"
+                      <div className="flex shrink-0 flex-wrap items-center gap-2">
+                        {onOpenDppForCode && (
+                          <button
+                            type="button"
+                            onClick={() => onOpenDppForCode(selectedCustomer.bookingCode)}
+                            className="inline-flex items-center gap-1.5 whitespace-nowrap rounded-xl border border-hairline bg-canvas px-3 py-2 text-xs font-semibold text-ink hover:bg-subtle"
                           >
-                            Mở trên Drive
+                            <Camera className="h-3.5 w-3.5 text-season" />
+                            Chỉnh RAW (DPP 4)
+                          </button>
+                        )}
+
+                        {selectedCustomer.driveReady &&
+                        sanitizeExternalHref(selectedCustomer.driveFolderUrl) ? (
+                          <a
+                            href={sanitizeExternalHref(selectedCustomer.driveFolderUrl)}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="inline-flex items-center gap-1.5 whitespace-nowrap rounded-xl border border-hairline bg-canvas px-3 py-2 text-xs font-semibold text-ink hover:bg-subtle"
+                          >
+                            Mở Drive
                             <ExternalLink className="h-3.5 w-3.5" />
                           </a>
                         ) : (
@@ -925,14 +1030,47 @@ export function AdminPhotosPanel({
                             type="button"
                             disabled={initializingCode === selectedCustomer.bookingCode}
                             onClick={() => void handleInitDriveFolder(selectedCustomer)}
-                            className="inline-flex items-center gap-1.5 whitespace-nowrap rounded-xl bg-season px-4 py-2 text-xs font-semibold transition-opacity hover:opacity-90 disabled:opacity-50"
+                            className="inline-flex items-center gap-1.5 whitespace-nowrap rounded-xl bg-season px-3.5 py-2 text-xs font-semibold transition-opacity hover:opacity-90 disabled:opacity-50"
                           >
                             {initializingCode === selectedCustomer.bookingCode ? (
-                              <Loader2 className="h-4 w-4 animate-spin" />
+                              <Loader2 className="h-3.5 w-3.5 animate-spin" />
                             ) : (
-                              <FolderPlus className="h-4 w-4" />
+                              <FolderPlus className="h-3.5 w-3.5" />
                             )}
-                            Tạo thư mục Drive dự phòng
+                            Tạo thư mục Drive
+                          </button>
+                        )}
+
+                        {confirmDeleteCode === `header-${selectedCustomer.bookingCode}` ? (
+                          <div className="flex items-center gap-1">
+                            <button
+                              type="button"
+                              onClick={() =>
+                                handleConfirmDeleteOrder(selectedCustomer.bookingCode)
+                              }
+                              className="rounded-xl bg-red-600 px-3 py-2 text-xs font-semibold text-white hover:bg-red-700"
+                            >
+                              Xác nhận xóa
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setConfirmDeleteCode(null)}
+                              className="rounded-xl border border-hairline bg-canvas px-2.5 py-2 text-xs font-medium text-ink hover:bg-subtle"
+                            >
+                              Hủy
+                            </button>
+                          </div>
+                        ) : (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setConfirmDeleteCode(`header-${selectedCustomer.bookingCode}`)
+                            }
+                            aria-label={`Xóa đơn ${selectedCustomer.bookingCode}`}
+                            className="inline-flex items-center gap-1 whitespace-nowrap rounded-xl border border-hairline bg-canvas px-2.5 py-2 text-xs font-semibold text-ink-muted hover:border-red-300 hover:text-red-700"
+                          >
+                            <Trash2 className="h-3.5 w-3.5" />
+                            Xóa đơn
                           </button>
                         )}
                       </div>
@@ -1286,7 +1424,7 @@ export function AdminPhotosPanel({
                 <div className="relative aspect-[4/3] w-full overflow-hidden rounded-xl border border-hairline bg-canvas">
                   {siteContent.heroCoverUrl ? (
                     <img
-                      src={siteContent.heroCoverUrl}
+                      src={sanitizeImageSrc(siteContent.heroCoverUrl)}
                       alt="Xem trước ảnh bìa Trang chủ"
                       referrerPolicy="no-referrer"
                       className="h-full w-full object-cover"
@@ -1555,7 +1693,7 @@ export function AdminPhotosPanel({
                     >
                       <div className="aspect-[4/3] w-full overflow-hidden bg-subtle">
                         <img
-                          src={item.imageUrl}
+                          src={sanitizeImageSrc(item.imageUrl)}
                           alt={item.title}
                           referrerPolicy="no-referrer"
                           className="h-full w-full object-cover"

@@ -1,10 +1,13 @@
 /**
  * Converts common Google Drive sharing links into direct embeddable image URLs
  * so the photographer can paste links straight from their 5TB Google Drive.
+ * Rejects dangerous URI schemes (javascript:, vbscript:, data:text/html, data:image/svg).
  */
 export function normalizeImageUrl(raw: string): string {
   const trimmed = raw.trim();
   if (!trimmed) return '';
+  if (/^(?:javascript|vbscript|file):/i.test(trimmed)) return '';
+  if (/^data:(?!image\/(?:jpeg|jpg|png|webp|gif);base64,)/i.test(trimmed)) return '';
 
   // Match https://drive.google.com/file/d/<FILE_ID>/view...
   const fileMatch = trimmed.match(/drive\.google\.com\/file\/d\/([a-zA-Z0-9_-]+)/i);
@@ -21,10 +24,53 @@ export function normalizeImageUrl(raw: string): string {
   return trimmed;
 }
 
+/**
+ * Validates external anchor hrefs to allow ONLY https:// URLs (blocks javascript:, data:, vbscript:).
+ */
+export function sanitizeExternalHref(raw: string | undefined | null): string {
+  const trimmed = (raw || '').trim();
+  if (!trimmed) return '';
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== 'https:') return '';
+    return parsed.toString();
+  } catch {
+    return '';
+  }
+}
+
+/**
+ * Validates image src URLs for <img> sinks: allows https://, local /assets/, blob:, loopback http://,
+ * and safe raster data:image/(jpeg|png|webp|gif);base64 — explicitly blocks SVG/HTML/JS URIs.
+ */
+export function sanitizeImageSrc(raw: string | undefined | null): string {
+  const trimmed = (raw || '').trim();
+  if (!trimmed) return '';
+  if (trimmed.startsWith('/assets/')) return trimmed;
+  if (trimmed.startsWith('blob:')) return trimmed;
+  if (/^data:image\/(?:jpeg|jpg|png|webp|gif);base64,[A-Za-z0-9+/=]+$/i.test(trimmed)) {
+    return trimmed;
+  }
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol === 'https:') return parsed.toString();
+    if (
+      parsed.protocol === 'http:' &&
+      (parsed.hostname === 'localhost' || parsed.hostname === '127.0.0.1')
+    ) {
+      return parsed.toString();
+    }
+    return '';
+  } catch {
+    return '';
+  }
+}
+
 export function isCloudSyncableUrl(url: string): boolean {
   const trimmed = url.trim();
   if (!trimmed) return true;
   if (trimmed.startsWith('data:')) return false;
+  if (!/^(?:https:\/\/|\/assets\/)/i.test(trimmed)) return false;
   return trimmed.length <= 500;
 }
 
@@ -64,7 +110,10 @@ export function compressImageFile(
         }
         ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
         const mime = file.type === 'image/png' && width <= 512 ? 'image/png' : 'image/jpeg';
-        const dataUrl = mime === 'image/png' ? canvas.toDataURL('image/png') : canvas.toDataURL('image/jpeg', quality);
+        const dataUrl =
+          mime === 'image/png'
+            ? canvas.toDataURL('image/png')
+            : canvas.toDataURL('image/jpeg', quality);
         resolve(dataUrl);
       };
       img.src = String(reader.result || '');

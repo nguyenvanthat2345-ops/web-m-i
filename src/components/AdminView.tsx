@@ -12,10 +12,13 @@ import {
   ImagePlus,
   Kanban,
   LayoutDashboard,
+  Lock,
   LogIn,
   LogOut,
   MessageSquare,
   Palette,
+  PanelLeftClose,
+  PanelLeftOpen,
   Plus,
   QrCode,
   RotateCcw,
@@ -27,8 +30,8 @@ import {
   Upload,
   X,
 } from 'lucide-react';
-import { useEffect, useState } from 'react';
-import { ADMIN_EMAIL, DEFAULT_SEASONAL_CAMPAIGNS, TIME_SLOTS } from '../data/catalog';
+import { useEffect, useRef, useState } from 'react';
+import { DEFAULT_SEASONAL_CAMPAIGNS, TIME_SLOTS } from '../data/catalog';
 import { subscribeAllChatThreadsForAdmin } from '../services/chatStore';
 import { isVerifiedAdminUser, signInWithGoogle, signOutUser } from '../services/firebase';
 import {
@@ -61,6 +64,7 @@ import {
   generatePin,
   generateRawFilterScripts,
 } from '../utils/studioLogic';
+import { loadAdminPrefs, saveAdminPrefs } from '../utils/adminPrefs';
 import { isLocalhostHostname } from '../utils/uiUxHelpers';
 import { AdminAiStudioPanel } from './admin/AdminAiStudioPanel';
 import { AdminChatPanel } from './admin/AdminChatPanel';
@@ -69,6 +73,7 @@ import { AdminPhotosPanel } from './admin/AdminPhotosPanel';
 import { AdminPricingPanel } from './admin/AdminPricingPanel';
 import { AdminPromosPanel } from './admin/AdminPromosPanel';
 import { AdminSitePanel } from './admin/AdminSitePanel';
+import { CanonDppCard } from './admin/CanonDppCard';
 import { PWAInstallButton } from './PWAInstallButton';
 import { QrStudioPanel } from './QrStudioPanel';
 
@@ -181,8 +186,30 @@ export function AdminView({
     return window.sessionStorage.getItem('nostaldern_admin_session') === '1';
   });
   const [authError, setAuthError] = useState<string | null>(null);
-  const [activeTab, setActiveTab] = useState<AdminSectionId>('overview');
+  const [screenLocked, setScreenLocked] = useState(false);
+  const [lockReason, setLockReason] = useState<'idle' | 'manual' | null>(null);
+  const lastActivityRef = useRef<number>(Date.now());
+  const [activeTab, setActiveTabState] = useState<AdminSectionId>(
+    () => loadAdminPrefs().activeTab,
+  );
+  const [sidebarCollapsed, setSidebarCollapsed] = useState<boolean>(
+    () => loadAdminPrefs().sidebarCollapsed,
+  );
   const [chatThreads, setChatThreads] = useState<ChatThread[]>([]);
+  const [confirmDeleteBookingCode, setConfirmDeleteBookingCode] = useState<string | null>(null);
+
+  const setActiveTab = (nextTab: AdminSectionId) => {
+    setActiveTabState(nextTab);
+    saveAdminPrefs({ activeTab: nextTab });
+  };
+
+  const toggleSidebarCollapsed = () => {
+    setSidebarCollapsed((prev) => {
+      const next = !prev;
+      saveAdminPrefs({ sidebarCollapsed: next });
+      return next;
+    });
+  };
 
   // Booking search, filter & manual Zalo booking creation state
   const [bookingSearch, setBookingSearch] = useState('');
@@ -211,7 +238,7 @@ export function AdminView({
 
   // RAW script & Gallery photo upload state
   const [selectedGalleryCode, setSelectedGalleryCode] = useState(
-    galleries[0]?.bookingCode || 'NS261201',
+    galleries[0]?.bookingCode || bookings[0]?.bookingCode || '',
   );
   const [galleryPhotoUrl, setGalleryPhotoUrl] = useState('');
   const [galleryFilename, setGalleryFilename] = useState('');
@@ -221,10 +248,41 @@ export function AdminView({
   const isRealAdmin = isVerifiedAdminUser(authUser);
   const hasAccess = isRealAdmin || (canUseLocalBypass && demoAccess);
 
+  // 15-minute idle Auto-Lock to protect customer PII, bank settings, and Drive keys if left unattended
   useEffect(() => {
-    if (!hasAccess) return;
+    if (!hasAccess || screenLocked || typeof window === 'undefined') return;
+    const IDLE_LOCK_MS = 15 * 60 * 1000;
+    lastActivityRef.current = Date.now();
+
+    const bumpActivity = () => {
+      lastActivityRef.current = Date.now();
+    };
+    const events: Array<keyof WindowEventMap> = [
+      'mousemove',
+      'mousedown',
+      'keydown',
+      'touchstart',
+      'scroll',
+    ];
+    events.forEach((ev) => window.addEventListener(ev, bumpActivity, { passive: true }));
+
+    const timer = window.setInterval(() => {
+      if (Date.now() - lastActivityRef.current >= IDLE_LOCK_MS) {
+        setLockReason('idle');
+        setScreenLocked(true);
+      }
+    }, 15_000);
+
+    return () => {
+      events.forEach((ev) => window.removeEventListener(ev, bumpActivity));
+      window.clearInterval(timer);
+    };
+  }, [hasAccess, screenLocked]);
+
+  useEffect(() => {
+    if (!hasAccess || screenLocked) return;
     return subscribeAllChatThreadsForAdmin(isRealAdmin, setChatThreads);
-  }, [hasAccess, isRealAdmin]);
+  }, [hasAccess, isRealAdmin, screenLocked]);
 
   const unreadChatCount = countTotalUnreadForAdmin(chatThreads);
 
@@ -234,7 +292,7 @@ export function AdminView({
       const user = await signInWithGoogle();
       if (!isVerifiedAdminUser(user)) {
         setAuthError(
-          `Tài khoản ${user.email} không nằm trong danh sách Admin (${ADMIN_EMAIL}). Vui lòng đăng nhập đúng Gmail chủ studio.`,
+          'Tài khoản Google này không có quyền quản trị Nostaldern Studio. Vui lòng đăng nhập đúng Gmail chủ studio.',
         );
       }
     } catch {
@@ -265,8 +323,7 @@ export function AdminView({
           {!canUseLocalBypass && (
             <div className="mt-4 rounded-xl border border-hairline bg-canvas px-4 py-3 text-xs leading-relaxed text-ink-secondary">
               <strong className="text-ink">Bảo mật Online đang bật:</strong> Chỉ tài khoản Google
-              chủ studio (<span className="font-mono-num font-semibold text-ink">{ADMIN_EMAIL}</span>)
-              mới có quyền mở Admin trên mạng công khai.
+              chủ studio đã được xác minh mới có quyền mở trang Quản trị trên mạng công khai.
             </div>
           )}
 
@@ -303,6 +360,94 @@ export function AdminView({
                 Mở giao diện Quản trị ngay (Local)
               </button>
             )}
+          </div>
+        </div>
+      </section>
+    );
+  }
+
+  if (screenLocked) {
+    return (
+      <section className="mx-auto max-w-md px-4 py-20 sm:px-6">
+        <div className="rounded-2xl border border-hairline bg-surface p-8 text-center">
+          <div className="mx-auto flex h-12 w-12 items-center justify-center rounded-2xl bg-season-soft text-season">
+            <Lock className="h-6 w-6" />
+          </div>
+          <p className="mt-4 font-mono-num text-xs text-season">Nostaldern Admin · Chế độ khóa an toàn</p>
+          <h1 className="mt-1.5 font-editorial text-2xl font-semibold text-ink">
+            Phiên quản trị đang tạm khóa
+          </h1>
+          <p className="mt-2 text-xs leading-relaxed text-ink-secondary">
+            {lockReason === 'idle'
+              ? 'Hệ thống tự động khóa sau 15 phút không thao tác để bảo vệ dữ liệu khách hàng và kho Google Drive 5 TB.'
+              : 'Bạn đã khóa thủ công màn hình quản trị. Xác nhận lại để tiếp tục làm việc.'}
+          </p>
+
+          {authError && (
+            <div
+              role="alert"
+              className="mt-4 rounded-xl border border-amber-300 bg-amber-50 px-3.5 py-2.5 text-left text-xs text-amber-900"
+            >
+              {authError}
+            </div>
+          )}
+
+          <div className="mt-6 space-y-2.5">
+            {isRealAdmin || !canUseLocalBypass ? (
+              <button
+                type="button"
+                onClick={async () => {
+                  setAuthError(null);
+                  try {
+                    const user = await signInWithGoogle();
+                    if (!isVerifiedAdminUser(user)) {
+                      setAuthError('Tài khoản này không có quyền mở khóa phiên quản trị Studio.');
+                      return;
+                    }
+                    lastActivityRef.current = Date.now();
+                    setScreenLocked(false);
+                    setLockReason(null);
+                  } catch {
+                    setAuthError('Không thể xác thực lại Google. Vui lòng thử lại.');
+                  }
+                }}
+                className="inline-flex w-full items-center justify-center gap-2 rounded-xl bg-season px-5 py-3 text-sm font-semibold transition-opacity hover:opacity-90"
+              >
+                <ShieldCheck className="h-4 w-4" />
+                Xác thực lại Gmail chủ để mở khóa
+              </button>
+            ) : (
+              <button
+                type="button"
+                onClick={() => {
+                  lastActivityRef.current = Date.now();
+                  setScreenLocked(false);
+                  setLockReason(null);
+                }}
+                className="inline-flex w-full items-center justify-center gap-2 rounded-xl bg-season px-5 py-3 text-sm font-semibold transition-opacity hover:opacity-90"
+              >
+                <ShieldCheck className="h-4 w-4" />
+                Mở khóa phiên Admin Local
+              </button>
+            )}
+
+            <button
+              type="button"
+              onClick={() => {
+                setScreenLocked(false);
+                setLockReason(null);
+                setDemoAccess(false);
+                if (typeof window !== 'undefined') {
+                  window.sessionStorage.removeItem('nostaldern_admin_session');
+                }
+                void signOutUser().catch(() => {});
+                onGoHome();
+              }}
+              className="inline-flex w-full items-center justify-center gap-2 rounded-xl border border-hairline bg-canvas px-4 py-2.5 text-xs font-semibold text-ink-secondary hover:text-ink"
+            >
+              <LogOut className="h-3.5 w-3.5" />
+              Đăng xuất hoàn toàn
+            </button>
           </div>
         </div>
       </section>
@@ -531,7 +676,7 @@ export function AdminView({
       items: [
         { id: 'schedule', label: 'Lịch năm học & Khóa ca', icon: CalendarCog },
         { id: 'kanban', label: 'Đơn đặt lịch', count: bookings.length, icon: Kanban },
-        { id: 'gallery_raw', label: 'Gallery & Script .CR2', icon: FolderCode },
+        { id: 'gallery_raw', label: 'Gallery & Canon DPP 4', icon: FolderCode },
         { id: 'qr_bank', label: 'QR Studio & Ngân hàng', icon: QrCode },
       ],
     },
@@ -541,19 +686,32 @@ export function AdminView({
   const currentTabMeta = allNavItems.find((i) => i.id === activeTab) ?? allNavItems[0];
 
   return (
-    <section className="mx-auto max-w-7xl px-4 py-8 sm:px-6 sm:py-10">
+    <section className="mx-auto max-w-[1440px] px-4 py-6 sm:px-6 sm:py-8">
       {/* Top Admin Breadcrumb & Action Bar */}
-      <div className="flex flex-col justify-between gap-4 border-b border-hairline pb-5 sm:flex-row sm:items-center">
-        <div>
-          <p className="font-mono-num text-xs text-season">
+      <div className="flex flex-col justify-between gap-4 border-b border-hairline pb-4 sm:flex-row sm:items-center">
+        <div className="min-w-0">
+          <p className="font-mono-num truncate text-xs text-season">
             {isDesktopShell ? 'Desktop Admin' : 'Admin Studio'} / {currentTabMeta.label} ·{' '}
-            {isRealAdmin ? `Cloud Sync (${authUser?.email})` : 'Đang lưu Local (tức thì)'}
+            {isRealAdmin ? `Cloud Sync (${authUser?.email})` : 'Đang lưu Local'}
           </p>
-          <h1 className="mt-1 font-editorial text-2xl font-semibold text-ink sm:text-3xl">
+          <h1 className="mt-0.5 font-editorial text-2xl font-semibold text-ink sm:text-[1.75rem]">
             Quản trị {siteContent.brandName}
           </h1>
         </div>
         <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            onClick={toggleSidebarCollapsed}
+            title={sidebarCollapsed ? 'Mở rộng thanh điều hướng' : 'Thu gọn thanh điều hướng'}
+            className="hidden shrink-0 items-center gap-1.5 whitespace-nowrap rounded-xl border border-hairline bg-surface px-3 py-2 text-xs font-semibold text-ink hover:bg-subtle lg:inline-flex"
+          >
+            {sidebarCollapsed ? (
+              <PanelLeftOpen className="h-3.5 w-3.5 text-season" />
+            ) : (
+              <PanelLeftClose className="h-3.5 w-3.5 text-season" />
+            )}
+            {sidebarCollapsed ? 'Mở thanh bên' : 'Thu gọn'}
+          </button>
           <PWAInstallButton label="Cài vào Windows" />
           <button
             type="button"
@@ -562,6 +720,19 @@ export function AdminView({
           >
             <ExternalLink className="h-3.5 w-3.5" />
             Xem Web khách
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              setAuthError(null);
+              setLockReason('manual');
+              setScreenLocked(true);
+            }}
+            title="Khóa ngay màn hình Admin (tự động khóa sau 15 phút rảnh)"
+            className="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-xl border border-hairline bg-surface px-3 py-2 text-xs font-semibold text-ink hover:bg-subtle"
+          >
+            <Lock className="h-3.5 w-3.5 text-season" />
+            Khóa ngay
           </button>
           {!isRealAdmin ? (
             <button
@@ -586,7 +757,7 @@ export function AdminView({
       </div>
 
       {/* Mobile Compact Section Picker */}
-      <div className="mt-5 lg:hidden">
+      <div className="mt-4 lg:hidden">
         <label htmlFor="mobile-admin-tab" className="block text-xs font-medium text-ink-muted">
           Chọn mục cần chỉnh sửa:
         </label>
@@ -609,18 +780,22 @@ export function AdminView({
         </select>
       </div>
 
-      {/* Desktop Sidebar + Main Workspace Canvas */}
-      <div className="mt-6 grid grid-cols-1 items-start gap-8 lg:grid-cols-12">
+      {/* Desktop Collapsible Sidebar + Wide Workspace Canvas */}
+      <div className="mt-5 lg:flex lg:items-start lg:gap-6">
         <aside
           aria-label="Danh mục quản trị"
-          className="hidden space-y-6 rounded-2xl border border-hairline bg-surface p-4 lg:sticky lg:top-20 lg:col-span-3 lg:block"
+          className={`hidden shrink-0 rounded-2xl border border-hairline bg-surface transition-all lg:sticky lg:top-20 lg:block ${
+            sidebarCollapsed ? 'w-[68px] space-y-4 p-2.5' : 'w-60 space-y-5 p-3.5'
+          }`}
         >
           {NAV_GROUPS.map((group) => (
             <div key={group.groupLabel}>
-              <p className="px-3 text-[11px] font-semibold tracking-wide text-ink-muted">
-                {group.groupLabel}
-              </p>
-              <nav className="mt-2 space-y-1">
+              {!sidebarCollapsed && (
+                <p className="px-2.5 text-[11px] font-semibold tracking-wide text-ink-muted">
+                  {group.groupLabel}
+                </p>
+              )}
+              <nav className={sidebarCollapsed ? 'space-y-1' : 'mt-1.5 space-y-0.5'}>
                 {group.items.map((item) => {
                   const Icon = item.icon;
                   const active = activeTab === item.id;
@@ -629,8 +804,18 @@ export function AdminView({
                       key={item.id}
                       type="button"
                       onClick={() => setActiveTab(item.id)}
+                      title={
+                        sidebarCollapsed
+                          ? `${item.label}${item.count !== undefined ? ` (${item.count})` : ''}`
+                          : undefined
+                      }
+                      aria-label={item.label}
                       aria-current={active ? 'page' : undefined}
-                      className={`flex w-full items-center justify-between gap-2 rounded-xl px-3 py-2.5 text-left text-xs font-semibold transition-colors ${
+                      className={`flex w-full items-center rounded-xl text-xs font-semibold transition-colors ${
+                        sidebarCollapsed
+                          ? 'justify-center p-2.5'
+                          : 'justify-between gap-2 px-2.5 py-2 text-left'
+                      } ${
                         active
                           ? 'bg-season'
                           : 'text-ink-secondary hover:bg-subtle hover:text-ink'
@@ -638,9 +823,9 @@ export function AdminView({
                     >
                       <span className="flex min-w-0 items-center gap-2.5">
                         <Icon className="h-4 w-4 shrink-0" />
-                        <span className="truncate">{item.label}</span>
+                        {!sidebarCollapsed && <span className="truncate">{item.label}</span>}
                       </span>
-                      {item.count !== undefined && (
+                      {!sidebarCollapsed && item.count !== undefined && (
                         <span className="font-mono-num shrink-0 text-[11px] opacity-80">
                           {item.count}
                         </span>
@@ -654,7 +839,7 @@ export function AdminView({
         </aside>
 
         {/* Main Workspace Panel */}
-        <div className="min-w-0 lg:col-span-9">
+        <div className="min-w-0 flex-1">
           {activeTab === 'overview' && (
             <AdminOverviewPanel
               settings={settings}
@@ -738,8 +923,13 @@ export function AdminView({
               onDeletePortfolioItem={onDeletePortfolioItem}
               onReorderPortfolio={onReorderPortfolio}
               onUpdateBooking={onUpdateBooking}
+              onDeleteBooking={onDeleteBooking}
               onUpdateGallery={onUpdateGallery}
               onMergeCloudGalleries={onMergeCloudGalleries}
+              onOpenDppForCode={(code) => {
+                setSelectedGalleryCode(code);
+                setActiveTab('gallery_raw');
+              }}
             />
           )}
 
@@ -1879,14 +2069,36 @@ export function AdminView({
                                     <Download className="h-3.5 w-3.5" />
                                   </button>
 
-                                  <button
-                                    type="button"
-                                    onClick={() => onDeleteBooking(b.bookingCode)}
-                                    aria-label={`Xóa đơn ${b.bookingCode}`}
-                                    className="rounded-lg border border-hairline bg-surface p-1.5 text-ink-muted hover:text-red-700"
-                                  >
-                                    <Trash2 className="h-3.5 w-3.5" />
-                                  </button>
+                                  {confirmDeleteBookingCode === b.bookingCode ? (
+                                    <div className="flex items-center gap-1">
+                                      <button
+                                        type="button"
+                                        onClick={() => {
+                                          onDeleteBooking(b.bookingCode);
+                                          setConfirmDeleteBookingCode(null);
+                                        }}
+                                        className="rounded-lg bg-red-600 px-2 py-1.5 text-[11px] font-semibold text-white hover:bg-red-700"
+                                      >
+                                        Xóa hẳn
+                                      </button>
+                                      <button
+                                        type="button"
+                                        onClick={() => setConfirmDeleteBookingCode(null)}
+                                        className="rounded-lg border border-hairline bg-surface px-2 py-1.5 text-[11px] font-medium text-ink hover:bg-subtle"
+                                      >
+                                        Hủy
+                                      </button>
+                                    </div>
+                                  ) : (
+                                    <button
+                                      type="button"
+                                      onClick={() => setConfirmDeleteBookingCode(b.bookingCode)}
+                                      aria-label={`Xóa đơn ${b.bookingCode}`}
+                                      className="rounded-lg border border-hairline bg-surface p-1.5 text-ink-muted hover:border-red-300 hover:text-red-700"
+                                    >
+                                      <Trash2 className="h-3.5 w-3.5" />
+                                    </button>
+                                  )}
                                 </div>
                               </div>
                             ))
@@ -1900,9 +2112,40 @@ export function AdminView({
             );
           })()}
 
-          {/* TAB: GALLERY UPLOADER, DRIVE BRIDGE & RAW .CR2 SCRIPT */}
+          {/* TAB: GALLERY UPLOADER, CANON DPP 4 & RAW .CR2/.CR3 SCRIPT */}
+          {activeTab === 'gallery_raw' && !selectedGallery && (
+            <div className="rounded-2xl border border-hairline bg-surface p-10 text-center">
+              <h2 className="text-base font-semibold text-ink">
+                Chưa có đơn hàng nào để mở Gallery &amp; Canon DPP 4
+              </h2>
+              <p className="mt-1.5 text-xs text-ink-secondary">
+                Khi có khách đặt lịch hoặc bạn tạo đơn thủ công, thư viện ảnh và công cụ lọc file
+                RAW mở Canon DPP 4 sẽ tự động hiện sẵn tại đây.
+              </p>
+              <button
+                type="button"
+                onClick={() => {
+                  setActiveTab('kanban');
+                  setShowManualForm(true);
+                }}
+                className="mt-4 inline-flex items-center gap-1.5 rounded-xl bg-season px-4 py-2 text-xs font-semibold"
+              >
+                <Plus className="h-3.5 w-3.5" />
+                Tạo đơn chụp mới
+              </button>
+            </div>
+          )}
+
           {activeTab === 'gallery_raw' && selectedGallery && (
             <div className="space-y-6">
+              {/* Canon DPP 4 RAW Studio Integration */}
+              <CanonDppCard
+                bookingCode={selectedGallery.bookingCode}
+                customerName={selectedGallery.customerName}
+                photos={selectedGallery.photos}
+                retouchQuota={selectedGallery.retouchQuota}
+              />
+
               {/* Upload real preview photos into Client Gallery */}
               <div className="rounded-2xl border border-hairline bg-surface p-6">
                 <div className="flex flex-wrap items-center justify-between gap-3 border-b border-hairline pb-4">

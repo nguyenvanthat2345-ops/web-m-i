@@ -15,7 +15,7 @@ export function QrStudioPanel({ bookings, activeCampaign }: QrStudioPanelProps) 
   const [mode, setMode] = useState<QrMode>('home');
   const [selectedPkgId, setSelectedPkgId] = useState(PACKAGES[0].id);
   const [selectedBookingCode, setSelectedBookingCode] = useState(
-    bookings[0]?.bookingCode || 'NS261201',
+    bookings[0]?.bookingCode || '',
   );
   const [copied, setCopied] = useState(false);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);

@@ -1,6 +1,10 @@
 import { getDriveAccessToken } from './googleAuth';
 import { DriveFolderTree, WorkerEnv } from './types';
-import { formatBookingFolderName, isValidDriveFileId } from './workerLogic';
+import {
+  buildResizedDriveThumbnailUrl,
+  formatBookingFolderName,
+  isValidDriveFileId,
+} from './workerLogic';
 
 const DRIVE_API = 'https://www.googleapis.com/drive/v3';
 const DRIVE_UPLOAD_API = 'https://www.googleapis.com/upload/drive/v3';
@@ -213,4 +217,60 @@ export async function streamFileFromDrive(
   }
 
   return { response: mediaRes, name, mimeType };
+}
+
+/**
+ * Streams a Google-generated low-resolution proof thumbnail (max 720px) for unpaid Gallery previews.
+ * Never falls back to `alt=media` so F12 / Network inspection cannot steal full-res originals before payment.
+ */
+export async function streamPreviewThumbnailFromDrive(
+  env: WorkerEnv,
+  fileId: string,
+  maxDimension = 720,
+): Promise<{
+  response: Response;
+  name: string;
+  mimeType: string;
+}> {
+  if (!isValidDriveFileId(fileId)) {
+    throw new Error('Invalid Drive file ID');
+  }
+  const token = await getDriveAccessToken(env);
+
+  const metaRes = await fetch(
+    `${DRIVE_API}/files/${encodeURIComponent(fileId)}?fields=name,mimeType,thumbnailLink&supportsAllDrives=true`,
+    { headers: { Authorization: `Bearer ${token}` } },
+  );
+  if (!metaRes.ok) {
+    throw new Error(`Drive metadata fetch failed (${metaRes.status})`);
+  }
+
+  const meta = (await metaRes.json()) as {
+    name?: string;
+    mimeType?: string;
+    thumbnailLink?: string;
+  };
+  const resizedThumbUrl = buildResizedDriveThumbnailUrl(meta.thumbnailLink, maxDimension);
+  if (!resizedThumbUrl) {
+    throw new Error('THUMBNAIL_PENDING');
+  }
+
+  let thumbRes = await fetch(resizedThumbUrl, {
+    headers: { Authorization: `Bearer ${token}` },
+  });
+  // Some signed googleusercontent thumbnail links reject an Authorization header
+  if (thumbRes.status === 401 || thumbRes.status === 403) {
+    thumbRes = await fetch(resizedThumbUrl);
+  }
+  if (!thumbRes.ok) {
+    throw new Error(`Drive thumbnail fetch failed (${thumbRes.status})`);
+  }
+
+  const baseName = (meta.name || `${fileId}.jpg`).replace(/\.[^.]+$/, '');
+  const mimeType = thumbRes.headers.get('content-type') || 'image/jpeg';
+  return {
+    response: thumbRes,
+    name: `${baseName}_preview.jpg`,
+    mimeType,
+  };
 }
