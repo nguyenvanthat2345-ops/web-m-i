@@ -57,9 +57,12 @@ const STORAGE_KEYS = {
   addons: 'nostaldern_addons_v2',
 };
 
+const DELETED_AI_IMAGE_RE =
+  /(\/src\/assets\/images\/|\/assets\/showcase\/|hero_courtyard_portrait|portfolio_duo_cafe|portfolio_school_sport|portfolio_solo_aodai)/i;
+
 function stripDeletedAiPath(url?: string): string {
   if (!url) return '';
-  if (url.startsWith('/src/assets/images/') || url.startsWith('/assets/showcase/')) {
+  if (DELETED_AI_IMAGE_RE.test(url)) {
     return '';
   }
   return url;
@@ -209,20 +212,14 @@ export function loadLocalState(): LocalStudioState {
     .filter((g) => !isLegacyDemoRecord(g))
     .map((g) => ({
       ...g,
-      photos: g.photos.filter(
-        (p) =>
-          !p.previewUrl.startsWith('/src/assets/images/') &&
-          !p.previewUrl.startsWith('/assets/showcase/'),
-      ),
+      photos: g.photos.filter((p) => !DELETED_AI_IMAGE_RE.test(p.previewUrl || '')),
     }));
 
   const rawSite = readLocal<Partial<SiteContent>>(STORAGE_KEYS.siteContent, DEFAULT_SITE_CONTENT);
   const siteContent = sanitizeLegacySiteContent(rawSite);
 
   const portfolio = readLocal<PortfolioItem[]>(STORAGE_KEYS.portfolio, PORTFOLIO_ITEMS).filter(
-    (item) =>
-      !item.imageUrl.startsWith('/src/assets/images/') &&
-      !item.imageUrl.startsWith('/assets/showcase/'),
+    (item) => !DELETED_AI_IMAGE_RE.test(item.imageUrl || ''),
   );
 
   const packages = readLocal<PhotoPackage[]>(STORAGE_KEYS.packages, PACKAGES).map((pkg) =>

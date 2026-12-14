@@ -11,4 +11,5 @@ coverage/
 .wrangler/
 desktop-admin/NostaldernAdmin.exe
 desktop-admin/NostaldernAdminLauncher.cs
+.aistudio/
 

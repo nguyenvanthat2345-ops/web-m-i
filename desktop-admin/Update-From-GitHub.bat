@@ -55,8 +55,24 @@ echo.
 echo [2/4] Dang keo code moi nhat tu GitHub...
 pushd "%ROOT_DIR%"
 git fetch origin
+if errorlevel 1 (
+    set "GIT_ERR=1"
+    popd
+    goto :after_git
+)
 git pull --ff-only
 set "GIT_ERR=%ERRORLEVEL%"
+if not "!GIT_ERR!"=="0" (
+    echo   [TU DONG XU LY] Phat hien file trung lap nhu README.md - dang dong bo sach theo GitHub [giu nguyen .env va node_modules]...
+    git show-ref --verify --quiet refs/remotes/origin/main
+    if not errorlevel 1 (
+        git reset --hard origin/main
+        set "GIT_ERR=!ERRORLEVEL!"
+    ) else (
+        git reset --hard origin/master
+        set "GIT_ERR=!ERRORLEVEL!"
+    )
+)
 popd
 goto :after_git
 
