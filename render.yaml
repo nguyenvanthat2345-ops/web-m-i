@@ -1,0 +1,19 @@
+services:
+  - type: web
+    name: nostaldern-studio
+    runtime: node
+    plan: free
+    region: singapore
+    autoDeploy: true
+    buildCommand: npm install && npm run build
+    startCommand: npm start
+    healthCheckPath: /api/health
+    envVars:
+      - key: NODE_VERSION
+        value: 22.14.0
+      - key: NODE_ENV
+        value: production
+      - key: VITE_APP_MODE
+        value: hybrid
+      - key: GEMINI_API_KEY
+        sync: false

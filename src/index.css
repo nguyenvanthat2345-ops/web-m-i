@@ -1,0 +1,165 @@
+@import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
+
+:root {
+  --bg-canvas: #F5F4F0;
+  --bg-surface: #FAF9F6;
+  --bg-subtle: #ECEAE3;
+  --ink-primary: #111111;
+  --ink-secondary: #4B4A45;
+  --ink-muted: #6E6D67;
+  --border-hairline: rgba(17, 17, 17, 0.12);
+  --border-strong: rgba(17, 17, 17, 0.85);
+  --accent-season: #111111;
+  --accent-season-soft: rgba(17, 17, 17, 0.06);
+  --accent-on: #FFFFFF;
+  --ui-radius-card: 16px;
+  --ui-radius-control: 12px;
+  --ui-radius-btn: 12px;
+}
+
+html.dark {
+  color-scheme: dark;
+  --border-hairline: rgba(245, 244, 240, 0.14);
+  --border-strong: rgba(245, 244, 240, 0.86);
+}
+
+@layer base {
+  html {
+    scroll-behavior: smooth;
+    background-color: var(--bg-canvas);
+    color: var(--ink-primary);
+    font-family: 'Plus Jakarta Sans', -apple-system, BlinkMacSystemFont, sans-serif;
+  }
+
+  body {
+    background-color: var(--bg-canvas);
+    color: var(--ink-primary);
+    transition: background-color 200ms cubic-bezier(0.16, 1, 0.3, 1),
+      color 200ms cubic-bezier(0.16, 1, 0.3, 1);
+    overflow-x: hidden;
+  }
+
+  h1, h2, h3 {
+    text-wrap: balance;
+  }
+}
+
+.font-editorial {
+  font-family: 'Playfair Display', Georgia, serif;
+}
+
+.font-mono-num {
+  font-family: 'Space Mono', ui-monospace, SFMono-Regular, monospace;
+  font-variant-numeric: tabular-nums;
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+.bg-canvas {
+  background-color: var(--bg-canvas);
+}
+
+.bg-surface {
+  background-color: var(--bg-surface);
+}
+
+.bg-subtle {
+  background-color: var(--bg-subtle);
+}
+
+.text-ink {
+  color: var(--ink-primary);
+}
+
+.text-ink-secondary {
+  color: var(--ink-secondary);
+}
+
+.text-ink-muted {
+  color: var(--ink-muted);
+}
+
+.border-hairline {
+  border-color: var(--border-hairline);
+}
+
+.border-strong {
+  border-color: var(--border-strong);
+}
+
+.bg-season {
+  background-color: var(--accent-season);
+  color: var(--accent-on);
+}
+
+.bg-season-soft {
+  background-color: var(--accent-season-soft);
+}
+
+.text-season {
+  color: var(--accent-season);
+}
+
+.border-season {
+  border-color: var(--accent-season);
+}
+
+.ui-card {
+  border-radius: var(--ui-radius-card);
+}
+
+.ui-control {
+  border-radius: var(--ui-radius-control);
+}
+
+.ui-btn-primary {
+  border-radius: var(--ui-radius-btn);
+  background-color: var(--accent-season);
+  color: var(--accent-on);
+  border: 1px solid var(--accent-season);
+}
+
+.ui-btn-primary[data-btn-style="outline"] {
+  background-color: transparent;
+  color: var(--accent-season);
+  border: 2px solid var(--accent-season);
+}
+
+.ui-btn-primary[data-btn-style="outline"]:hover {
+  background-color: var(--accent-season);
+  color: var(--accent-on);
+}
+
+.ui-btn-primary[data-btn-style="pill"] {
+  border-radius: 9999px;
+}
+
+.ui-btn-secondary {
+  border-radius: var(--ui-radius-btn);
+}
+
+.ui-btn-secondary[data-btn-style="pill"] {
+  border-radius: 9999px;
+}
+
+html[data-reduced-motion="true"],
+html[data-reduced-motion="true"] *,
+html[data-reduced-motion="true"] *::before,
+html[data-reduced-motion="true"] *::after {
+  animation-duration: 0.01ms !important;
+  animation-iteration-count: 1 !important;
+  transition-duration: 0.01ms !important;
+  scroll-behavior: auto !important;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}

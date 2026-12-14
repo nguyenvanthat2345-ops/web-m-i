@@ -1,0 +1,216 @@
+import { getDriveAccessToken } from './googleAuth';
+import { DriveFolderTree, WorkerEnv } from './types';
+import { formatBookingFolderName, isValidDriveFileId } from './workerLogic';
+
+const DRIVE_API = 'https://www.googleapis.com/drive/v3';
+const DRIVE_UPLOAD_API = 'https://www.googleapis.com/upload/drive/v3';
+const FOLDER_MIME = 'application/vnd.google-apps.folder';
+
+function escapeDriveQueryValue(value: string): string {
+  return value.replace(/\\/g, '\\\\').replace(/'/g, "\\'");
+}
+
+async function findFolderByName(
+  token: string,
+  name: string,
+  parentId?: string,
+): Promise<string | null> {
+  const parts = [
+    `mimeType = '${FOLDER_MIME}'`,
+    `name = '${escapeDriveQueryValue(name)}'`,
+    'trashed = false',
+  ];
+  if (parentId) {
+    parts.push(`'${escapeDriveQueryValue(parentId)}' in parents`);
+  } else {
+    parts.push(`'root' in parents`);
+  }
+
+  const params = new URLSearchParams({
+    q: parts.join(' and '),
+    fields: 'files(id, name)',
+    pageSize: '1',
+    supportsAllDrives: 'true',
+    includeItemsFromAllDrives: 'true',
+  });
+
+  const res = await fetch(`${DRIVE_API}/files?${params.toString()}`, {
+    headers: { Authorization: `Bearer ${token}` },
+  });
+  if (!res.ok) {
+    const text = await res.text();
+    throw new Error(`Drive folder search failed (${res.status}): ${text.slice(0, 200)}`);
+  }
+  const data = (await res.json()) as { files?: { id: string; name: string }[] };
+  return data.files?.[0]?.id ?? null;
+}
+
+async function createFolder(token: string, name: string, parentId?: string): Promise<string> {
+  const metadata: Record<string, unknown> = {
+    name,
+    mimeType: FOLDER_MIME,
+  };
+  if (parentId) {
+    metadata.parents = [parentId];
+  }
+
+  const res = await fetch(`${DRIVE_API}/files?fields=id&supportsAllDrives=true`, {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${token}`,
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify(metadata),
+  });
+
+  if (!res.ok) {
+    const text = await res.text();
+    throw new Error(`Drive folder creation failed (${res.status}): ${text.slice(0, 200)}`);
+  }
+  const created = (await res.json()) as { id: string };
+  return created.id;
+}
+
+async function ensureFolder(token: string, name: string, parentId?: string): Promise<string> {
+  const existing = await findFolderByName(token, name, parentId);
+  if (existing) return existing;
+  return createFolder(token, name, parentId);
+}
+
+/**
+ * Ensures `Studio_Bookings/<BookingCode> - <CustomerName>` with `01_Anh_Goc` & `02_Retouch`.
+ */
+export async function initBookingFolderTree(
+  env: WorkerEnv,
+  bookingCode: string,
+  customerName: string,
+): Promise<DriveFolderTree> {
+  const token = await getDriveAccessToken(env);
+  const studioRootName = (env.DRIVE_ROOT_FOLDER_NAME || 'Studio_Bookings').trim();
+  const folderName = formatBookingFolderName(bookingCode, customerName);
+
+  const studioRootId = await ensureFolder(token, studioRootName);
+  const rootFolderId = await ensureFolder(token, folderName, studioRootId);
+
+  const [rawFolderId, retouchFolderId] = await Promise.all([
+    ensureFolder(token, '01_Anh_Goc', rootFolderId),
+    ensureFolder(token, '02_Retouch', rootFolderId),
+  ]);
+
+  return {
+    rootFolderId,
+    rawFolderId,
+    retouchFolderId,
+    driveFolderUrl: `https://drive.google.com/drive/folders/${rootFolderId}`,
+    folderName,
+  };
+}
+
+export interface UploadedDriveFile {
+  id: string;
+  name: string;
+  mimeType: string;
+  size: number;
+}
+
+/**
+ * Uploads an uncompressed original image file directly to a target Drive folder via multipart upload.
+ */
+export async function uploadFileToDrive(
+  env: WorkerEnv,
+  folderId: string,
+  filename: string,
+  mimeType: string,
+  fileBytes: Uint8Array,
+): Promise<UploadedDriveFile> {
+  const token = await getDriveAccessToken(env);
+  const boundary = `nostaldern_${crypto.randomUUID().replace(/-/g, '')}`;
+  const metadataJson = JSON.stringify({
+    name: filename,
+    parents: [folderId],
+  });
+
+  const enc = new TextEncoder();
+  const part1 = enc.encode(
+    `--${boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n${metadataJson}\r\n` +
+      `--${boundary}\r\nContent-Type: ${mimeType || 'application/octet-stream'}\r\n\r\n`,
+  );
+  const part3 = enc.encode(`\r\n--${boundary}--`);
+
+  const body = new Uint8Array(part1.length + fileBytes.length + part3.length);
+  body.set(part1, 0);
+  body.set(fileBytes, part1.length);
+  body.set(part3, part1.length + fileBytes.length);
+
+  const res = await fetch(
+    `${DRIVE_UPLOAD_API}/files?uploadType=multipart&fields=id,name,mimeType,size&supportsAllDrives=true`,
+    {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${token}`,
+        'Content-Type': `multipart/related; boundary=${boundary}`,
+      },
+      body,
+    },
+  );
+
+  if (!res.ok) {
+    const errText = await res.text();
+    throw new Error(`Drive upload failed (${res.status}): ${errText.slice(0, 200)}`);
+  }
+
+  const uploaded = (await res.json()) as {
+    id: string;
+    name: string;
+    mimeType?: string;
+    size?: string | number;
+  };
+  return {
+    id: uploaded.id,
+    name: uploaded.name,
+    mimeType: uploaded.mimeType || mimeType || 'image/jpeg',
+    size: Number(uploaded.size ?? fileBytes.length) || fileBytes.length,
+  };
+}
+
+/**
+ * Streams an uncompressed file straight from Google Drive v3.
+ */
+export async function streamFileFromDrive(
+  env: WorkerEnv,
+  fileId: string,
+): Promise<{
+  response: Response;
+  name: string;
+  mimeType: string;
+}> {
+  if (!isValidDriveFileId(fileId)) {
+    throw new Error('Invalid Drive file ID');
+  }
+  const token = await getDriveAccessToken(env);
+
+  const [metaRes, mediaRes] = await Promise.all([
+    fetch(
+      `${DRIVE_API}/files/${encodeURIComponent(fileId)}?fields=name,mimeType,size&supportsAllDrives=true`,
+      { headers: { Authorization: `Bearer ${token}` } },
+    ),
+    fetch(
+      `${DRIVE_API}/files/${encodeURIComponent(fileId)}?alt=media&supportsAllDrives=true`,
+      { headers: { Authorization: `Bearer ${token}` } },
+    ),
+  ]);
+
+  if (!mediaRes.ok) {
+    throw new Error(`Drive file fetch failed (${mediaRes.status})`);
+  }
+
+  let name = `${fileId}.jpg`;
+  let mimeType = mediaRes.headers.get('content-type') || 'application/octet-stream';
+  if (metaRes.ok) {
+    const meta = (await metaRes.json()) as { name?: string; mimeType?: string };
+    if (meta.name) name = meta.name;
+    if (meta.mimeType) mimeType = meta.mimeType;
+  }
+
+  return { response: mediaRes, name, mimeType };
+}

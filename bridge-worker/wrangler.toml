@@ -1,0 +1,11 @@
+name = "nostaldern-bridge-worker"
+main = "src/index.ts"
+compatibility_date = "2026-01-15"
+
+# Non-secret configuration variables
+# All secrets (OAuth Secret, Refresh Token, Firebase Private Key, Admin Key, Webhook Secret)
+# MUST be added via `npx wrangler secret put <KEY>` — never commit them here.
+[vars]
+FIREBASE_PROJECT_ID = "nostaldern-drive"
+DRIVE_ROOT_FOLDER_NAME = "Studio_Bookings"
+ALLOWED_ORIGINS = "http://localhost:3000,http://127.0.0.1:3100,http://localhost:3100,https://nostaldern-drive.web.app,https://nostaldern-drive.firebaseapp.com"

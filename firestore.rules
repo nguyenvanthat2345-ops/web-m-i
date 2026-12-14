@@ -1,0 +1,544 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Pillar 0: Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // Core primitives
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isBootstrappedAdmin() {
+      return isVerifiedUser() && request.auth.token.email == 'nguyenvanthat2345@gmail.com';
+    }
+
+    function isAdmin() {
+      return isBootstrappedAdmin() || (
+        isVerifiedUser() &&
+        exists(/databases/$(database)/documents/admins/$(request.auth.uid))
+      );
+    }
+
+    // Validation Blueprints
+    function isValidStudioSettings(data) {
+      return data.keys().hasAll([
+        'bankId', 'bankAccount', 'bankAccountName',
+        'seasonMode', 'manualSeasonId', 'activeProfileId', 'scheduleProfiles', 'updatedAt'
+      ]) &&
+      data.keys().hasOnly([
+        'bankId', 'bankName', 'bankAccount', 'bankAccountName', 'qrImageUrl',
+        'seasonMode', 'manualSeasonId', 'activeProfileId', 'scheduleProfiles', 'aiPersona', 'updatedAt'
+      ]) &&
+      data.bankId is string && data.bankId.size() >= 2 && data.bankId.size() <= 32 &&
+      (!('bankName' in data) || (data.bankName is string && data.bankName.size() <= 80)) &&
+      data.bankAccount is string && data.bankAccount.size() >= 4 && data.bankAccount.size() <= 40 &&
+      data.bankAccountName is string && data.bankAccountName.size() >= 2 && data.bankAccountName.size() <= 80 &&
+      (!('qrImageUrl' in data) || (data.qrImageUrl is string && data.qrImageUrl.size() <= 500)) &&
+      data.seasonMode in ['auto', 'manual'] &&
+      data.manualSeasonId is string && data.manualSeasonId.size() >= 1 && data.manualSeasonId.size() <= 40 &&
+      data.activeProfileId is string && data.activeProfileId.size() >= 1 && data.activeProfileId.size() <= 64 &&
+      data.scheduleProfiles is list && data.scheduleProfiles.size() >= 1 && data.scheduleProfiles.size() <= 12 &&
+      (!('aiPersona' in data) || (
+        data.aiPersona is map &&
+        data.aiPersona.keys().hasOnly(['assistantName', 'customInstructions', 'autoReplyInLiveChat']) &&
+        data.aiPersona.assistantName is string && data.aiPersona.assistantName.size() >= 1 && data.aiPersona.assistantName.size() <= 60 &&
+        data.aiPersona.customInstructions is string && data.aiPersona.customInstructions.size() <= 2000 &&
+        data.aiPersona.autoReplyInLiveChat is bool
+      )) &&
+      data.updatedAt == request.time;
+    }
+
+    function isValidSiteContent(data) {
+      return data.keys().hasAll([
+        'brandName', 'brandSubtitle', 'logoUrl', 'zaloPhone', 'zaloUrl',
+        'tiktokHandle', 'tiktokUrl', 'region', 'cameraGear',
+        'heroCoverUrl', 'heroCaption', 'portfolioHeading', 'portfolioSubheading',
+        'beforeAfterTitle', 'beforeAfterSubtitle', 'beforeAfterExif',
+        'beforeAfterRawUrl', 'beforeAfterRetouchUrl',
+        'aboutKicker', 'aboutTitle', 'aboutBody', 'bookingTermsNote', 'highlights', 'updatedAt'
+      ]) &&
+      data.keys().hasOnly([
+        'brandName', 'brandSubtitle', 'logoUrl', 'zaloPhone', 'zaloUrl',
+        'tiktokHandle', 'tiktokUrl', 'region', 'cameraGear',
+        'heroCoverUrl', 'heroCaption', 'portfolioHeading', 'portfolioSubheading',
+        'beforeAfterTitle', 'beforeAfterSubtitle', 'beforeAfterExif',
+        'beforeAfterRawUrl', 'beforeAfterRetouchUrl',
+        'aboutKicker', 'aboutTitle', 'aboutBody', 'bookingTermsNote', 'highlights',
+        'showSeasonalBanner', 'showPortfolio', 'bookingPaused', 'bookingPausedMessage',
+        'heroHeadingFont', 'heroHeadingSize', 'heroPrimaryCta', 'heroSecondaryCta',
+        'heroPlateTopRight', 'heroPlateBottomLeft', 'pricingHeading', 'uiUx', 'updatedAt'
+      ]) &&
+      data.brandName is string && data.brandName.size() >= 1 && data.brandName.size() <= 80 &&
+      data.brandSubtitle is string && data.brandSubtitle.size() <= 120 &&
+      data.logoUrl is string && data.logoUrl.size() <= 500 &&
+      data.zaloPhone is string && data.zaloPhone.size() <= 32 &&
+      data.zaloUrl is string && data.zaloUrl.size() <= 300 &&
+      data.tiktokHandle is string && data.tiktokHandle.size() <= 64 &&
+      data.tiktokUrl is string && data.tiktokUrl.size() <= 300 &&
+      data.region is string && data.region.size() <= 160 &&
+      data.cameraGear is string && data.cameraGear.size() <= 160 &&
+      data.heroCoverUrl is string && data.heroCoverUrl.size() <= 500 &&
+      data.heroCaption is string && data.heroCaption.size() <= 160 &&
+      data.portfolioHeading is string && data.portfolioHeading.size() <= 140 &&
+      data.portfolioSubheading is string && data.portfolioSubheading.size() <= 300 &&
+      data.beforeAfterTitle is string && data.beforeAfterTitle.size() <= 140 &&
+      data.beforeAfterSubtitle is string && data.beforeAfterSubtitle.size() <= 300 &&
+      data.beforeAfterExif is string && data.beforeAfterExif.size() <= 120 &&
+      data.beforeAfterRawUrl is string && data.beforeAfterRawUrl.size() <= 500 &&
+      data.beforeAfterRetouchUrl is string && data.beforeAfterRetouchUrl.size() <= 500 &&
+      data.aboutKicker is string && data.aboutKicker.size() <= 80 &&
+      data.aboutTitle is string && data.aboutTitle.size() <= 160 &&
+      data.aboutBody is string && data.aboutBody.size() <= 800 &&
+      data.bookingTermsNote is string && data.bookingTermsNote.size() <= 600 &&
+      data.highlights is list && data.highlights.size() <= 6 &&
+      (!('showSeasonalBanner' in data) || data.showSeasonalBanner is bool) &&
+      (!('showPortfolio' in data) || data.showPortfolio is bool) &&
+      (!('bookingPaused' in data) || data.bookingPaused is bool) &&
+      (!('bookingPausedMessage' in data) || (data.bookingPausedMessage is string && data.bookingPausedMessage.size() <= 300)) &&
+      (!('heroHeadingFont' in data) || data.heroHeadingFont in ['editorial', 'sans']) &&
+      (!('heroHeadingSize' in data) || data.heroHeadingSize in ['compact', 'default', 'large']) &&
+      (!('heroPrimaryCta' in data) || (data.heroPrimaryCta is string && data.heroPrimaryCta.size() <= 80)) &&
+      (!('heroSecondaryCta' in data) || (data.heroSecondaryCta is string && data.heroSecondaryCta.size() <= 80)) &&
+      (!('heroPlateTopRight' in data) || (data.heroPlateTopRight is string && data.heroPlateTopRight.size() <= 80)) &&
+      (!('heroPlateBottomLeft' in data) || (data.heroPlateBottomLeft is string && data.heroPlateBottomLeft.size() <= 80)) &&
+      (!('pricingHeading' in data) || (data.pricingHeading is string && data.pricingHeading.size() <= 140)) &&
+      (!('uiUx' in data) || (
+        data.uiUx is map &&
+        data.uiUx.keys().hasOnly([
+          'themeMode', 'borderRadius', 'spacingDensity', 'heroLayout', 'buttonStyle', 'fontScale',
+          'accentOverride', 'stickyNavbar', 'showHighlightsStrip', 'showProcessFaq',
+          'showMobileQuickBar', 'showAiWidget', 'aiWidgetPosition', 'aiGreetingOverride',
+          'aiQuickPrompts', 'announcementEnabled', 'announcementText', 'reducedMotion'
+        ]) &&
+        (!('themeMode' in data.uiUx) || data.uiUx.themeMode in ['light', 'dark']) &&
+        (!('showProcessFaq' in data.uiUx) || data.uiUx.showProcessFaq is bool) &&
+        (!('aiQuickPrompts' in data.uiUx) || (data.uiUx.aiQuickPrompts is list && data.uiUx.aiQuickPrompts.size() <= 6))
+      )) &&
+      data.updatedAt == request.time;
+    }
+
+    function isValidPortfolioItem(data) {
+      return data.keys().hasAll([
+        'id', 'title', 'category', 'categoryLabel', 'exif', 'location', 'imageUrl', 'aspect', 'updatedAt'
+      ]) &&
+      data.keys().hasOnly([
+        'id', 'title', 'category', 'categoryLabel', 'exif', 'location', 'imageUrl', 'aspect', 'updatedAt'
+      ]) &&
+      isValidId(data.id) &&
+      data.title is string && data.title.size() >= 1 && data.title.size() <= 140 &&
+      data.category in ['solo', 'duo_squad', 'school_yearbook', 'sport_action', 'photo_reels'] &&
+      data.categoryLabel is string && data.categoryLabel.size() <= 80 &&
+      data.exif is string && data.exif.size() <= 120 &&
+      data.location is string && data.location.size() <= 140 &&
+      data.imageUrl is string && data.imageUrl.size() >= 1 && data.imageUrl.size() <= 500 &&
+      data.aspect in ['portrait', 'landscape'] &&
+      data.updatedAt == request.time;
+    }
+
+    function isValidCustomPromoCode(data) {
+      return data.keys().hasAll([
+        'id', 'code', 'label', 'discountType', 'discountValue', 'minOrder', 'enabled', 'updatedAt'
+      ]) &&
+      data.keys().hasOnly([
+        'id', 'code', 'label', 'discountType', 'discountValue', 'freeAddonId',
+        'minOrder', 'enabled', 'expiresAt', 'note', 'updatedAt'
+      ]) &&
+      isValidId(data.id) &&
+      data.code is string && data.code.size() >= 2 && data.code.size() <= 32 &&
+      data.label is string && data.label.size() >= 1 && data.label.size() <= 160 &&
+      data.discountType in ['percent', 'fixed', 'free_addon'] &&
+      data.discountValue is number && data.discountValue >= 0 && data.discountValue <= 10000000 &&
+      (!('freeAddonId' in data) || (data.freeAddonId is string && data.freeAddonId.size() <= 64)) &&
+      data.minOrder is number && data.minOrder >= 0 && data.minOrder <= 10000000 &&
+      data.enabled is bool &&
+      (!('expiresAt' in data) || (data.expiresAt is string && data.expiresAt.size() <= 10)) &&
+      (!('note' in data) || (data.note is string && data.note.size() <= 200)) &&
+      data.updatedAt == request.time;
+    }
+
+    function isValidPhotoPackage(data) {
+      return data.keys().hasAll([
+        'id', 'category', 'categoryLabel', 'name', 'duration', 'retouchCount', 'price', 'description', 'updatedAt'
+      ]) &&
+      data.keys().hasOnly([
+        'id', 'category', 'categoryLabel', 'name', 'badge', 'duration', 'retouchCount',
+        'price', 'isPerStudent', 'minTotal', 'minStudents', 'maxStudents',
+        'includesReels', 'includesFlash', 'description', 'enabled', 'updatedAt'
+      ]) &&
+      isValidId(data.id) &&
+      data.category in ['solo', 'duo_squad', 'school_yearbook', 'sport_action', 'photo_reels'] &&
+      data.categoryLabel is string && data.categoryLabel.size() <= 80 &&
+      data.name is string && data.name.size() >= 1 && data.name.size() <= 100 &&
+      (!('badge' in data) || (data.badge is string && data.badge.size() <= 40)) &&
+      data.duration is string && data.duration.size() >= 1 && data.duration.size() <= 60 &&
+      data.retouchCount is number && data.retouchCount >= 0 && data.retouchCount <= 200 &&
+      data.price is number && data.price >= 0 && data.price <= 50000000 &&
+      (!('isPerStudent' in data) || data.isPerStudent is bool) &&
+      (!('minTotal' in data) || (data.minTotal is number && data.minTotal >= 0 && data.minTotal <= 50000000)) &&
+      (!('minStudents' in data) || (data.minStudents is number && data.minStudents >= 1 && data.minStudents <= 200)) &&
+      (!('maxStudents' in data) || (data.maxStudents is number && data.maxStudents >= 1 && data.maxStudents <= 200)) &&
+      (!('includesReels' in data) || data.includesReels is bool) &&
+      (!('includesFlash' in data) || data.includesFlash is bool) &&
+      data.description is string && data.description.size() <= 300 &&
+      (!('enabled' in data) || data.enabled is bool) &&
+      data.updatedAt == request.time;
+    }
+
+    function isValidSeasonalCampaign(data) {
+      return data.keys().hasAll([
+        'id', 'name', 'enabled', 'startMonthDay', 'endMonthDay',
+        'headline', 'bannerText', 'promoCode', 'discountType', 'discountValue', 'minOrder', 'updatedAt'
+      ]) &&
+      data.keys().hasOnly([
+        'id', 'name', 'enabled', 'startMonthDay', 'endMonthDay',
+        'headline', 'bannerText', 'promoCode', 'discountType', 'discountValue', 'minOrder',
+        'freeAddonId', 'featuredPackageIds', 'heroImage', 'accentSeason', 'updatedAt'
+      ]) &&
+      isValidId(data.id) &&
+      data.name is string && data.name.size() >= 1 && data.name.size() <= 80 &&
+      data.enabled is bool &&
+      data.startMonthDay is string && data.startMonthDay.size() == 5 &&
+      data.endMonthDay is string && data.endMonthDay.size() == 5 &&
+      data.headline is string && data.headline.size() >= 1 && data.headline.size() <= 160 &&
+      data.bannerText is string && data.bannerText.size() >= 1 && data.bannerText.size() <= 200 &&
+      data.promoCode is string && data.promoCode.size() <= 32 &&
+      data.discountType in ['percent', 'fixed', 'free_addon'] &&
+      data.discountValue is number && data.discountValue >= 0 && data.discountValue <= 10000000 &&
+      data.minOrder is number && data.minOrder >= 0 && data.minOrder <= 10000000 &&
+      (!('freeAddonId' in data) || (data.freeAddonId is string && data.freeAddonId.size() <= 64)) &&
+      (!('featuredPackageIds' in data) || (data.featuredPackageIds is list && data.featuredPackageIds.size() <= 10)) &&
+      (!('heroImage' in data) || (data.heroImage is string && data.heroImage.size() <= 500)) &&
+      (!('accentSeason' in data) || (data.accentSeason is string && data.accentSeason.size() <= 32)) &&
+      data.updatedAt == request.time;
+    }
+
+    function isValidDateOverride(data) {
+      return data.keys().hasAll(['date', 'mode', 'reason', 'enabledSlots', 'updatedAt']) &&
+      data.keys().hasOnly(['date', 'mode', 'reason', 'enabledSlots', 'updatedAt']) &&
+      data.date is string && data.date.size() == 10 && data.date.matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}$') &&
+      data.mode in ['closed', 'custom', 'open_all'] &&
+      data.reason is string && data.reason.size() <= 120 &&
+      data.enabledSlots is list && data.enabledSlots.size() <= 10 &&
+      (data.enabledSlots.size() == 0 || data.enabledSlots[0] is string) &&
+      data.updatedAt == request.time;
+    }
+
+    function isValidBookedSlot(data) {
+      return data.keys().hasAll(['bookingCode', 'date', 'slotId', 'status', 'ownerUid', 'createdAt']) &&
+      data.keys().hasOnly(['bookingCode', 'date', 'slotId', 'status', 'ownerUid', 'createdAt']) &&
+      isValidId(data.bookingCode) &&
+      data.date is string && data.date.size() == 10 && data.date.matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}$') &&
+      data.slotId in ['morning', 'afternoon', 'evening'] &&
+      data.status in ['pending', 'deposited', 'shot', 'selecting', 'retouching', 'delivered', 'cancelled'] &&
+      data.ownerUid is string && data.ownerUid.size() >= 1 && data.ownerUid.size() <= 128 &&
+      data.createdAt is timestamp;
+    }
+
+    function isValidBooking(data) {
+      return data.keys().hasAll([
+        'bookingCode', 'ownerUid', 'customerName', 'customerPhone', 'location',
+        'date', 'slotId', 'packageId', 'packageName',
+        'totalAmount', 'depositAmount', 'paidAmount', 'status',
+        'allowPortfolio', 'galleryPin', 'createdAt', 'updatedAt'
+      ]) &&
+      data.keys().hasOnly([
+        'bookingCode', 'ownerUid', 'customerName', 'customerPhone', 'location',
+        'date', 'slotId', 'packageId', 'packageName', 'addonIds', 'promoCode', 'discountAmount',
+        'seasonId', 'peopleCount', 'notes', 'paymentMethod', 'bankRef',
+        'totalAmount', 'depositAmount', 'paidAmount', 'status',
+        'allowPortfolio', 'galleryPin', 'retouchQuota', 'confirmedAtIso',
+        'rootFolderId', 'rawFolderId', 'retouchFolderId', 'driveFolderUrl',
+        'createdAt', 'updatedAt'
+      ]) &&
+      isValidId(data.bookingCode) &&
+      data.ownerUid is string && data.ownerUid.size() >= 1 && data.ownerUid.size() <= 128 &&
+      data.customerName is string && data.customerName.size() >= 1 && data.customerName.size() <= 100 &&
+      data.customerPhone is string && data.customerPhone.size() >= 8 && data.customerPhone.size() <= 24 &&
+      data.location is string && data.location.size() >= 1 && data.location.size() <= 200 &&
+      data.date is string && data.date.size() == 10 && data.date.matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}$') &&
+      data.slotId in ['morning', 'afternoon', 'evening'] &&
+      data.packageId is string && data.packageId.size() >= 1 && data.packageId.size() <= 64 &&
+      data.packageName is string && data.packageName.size() >= 1 && data.packageName.size() <= 100 &&
+      (!('addonIds' in data) || (data.addonIds is list && data.addonIds.size() <= 20)) &&
+      (!('promoCode' in data) || (data.promoCode is string && data.promoCode.size() <= 32)) &&
+      (!('discountAmount' in data) || (data.discountAmount is number && data.discountAmount >= 0 && data.discountAmount <= 10000000)) &&
+      (!('seasonId' in data) || (data.seasonId is string && data.seasonId.size() <= 40)) &&
+      (!('peopleCount' in data) || (data.peopleCount is number && data.peopleCount >= 1 && data.peopleCount <= 100)) &&
+      (!('notes' in data) || (data.notes is string && data.notes.size() <= 500)) &&
+      (!('paymentMethod' in data) || (data.paymentMethod in ['vietqr', 'zalo_hold'])) &&
+      (!('bankRef' in data) || (data.bankRef is string && data.bankRef.size() <= 80)) &&
+      (!('retouchQuota' in data) || (data.retouchQuota is number && data.retouchQuota >= 0 && data.retouchQuota <= 200)) &&
+      (!('confirmedAtIso' in data) || (data.confirmedAtIso is string && data.confirmedAtIso.size() <= 40)) &&
+      (!('rootFolderId' in data) || (data.rootFolderId is string && data.rootFolderId.size() <= 128)) &&
+      (!('rawFolderId' in data) || (data.rawFolderId is string && data.rawFolderId.size() <= 128)) &&
+      (!('retouchFolderId' in data) || (data.retouchFolderId is string && data.retouchFolderId.size() <= 128)) &&
+      (!('driveFolderUrl' in data) || (data.driveFolderUrl is string && data.driveFolderUrl.size() <= 300)) &&
+      data.totalAmount is number && data.totalAmount >= 0 && data.totalAmount <= 50000000 &&
+      data.depositAmount is number && data.depositAmount >= 0 && data.depositAmount <= 50000000 &&
+      data.paidAmount is number && data.paidAmount >= 0 && data.paidAmount <= 50000000 &&
+      data.status in ['pending', 'deposited', 'shot', 'selecting', 'retouching', 'delivered', 'cancelled'] &&
+      data.allowPortfolio is bool &&
+      data.galleryPin is string && data.galleryPin.size() == 4 && data.galleryPin.matches('^[0-9]{4}$') &&
+      data.createdAt is timestamp &&
+      data.updatedAt == request.time;
+    }
+
+    function isValidGallery(data) {
+      return data.keys().hasAll([
+        'bookingCode', 'ownerUid', 'pin', 'driveFolderUrl',
+        'retouchQuota', 'selectionLocked', 'balancePaid', 'photos', 'updatedAt'
+      ]) &&
+      data.keys().hasOnly([
+        'bookingCode', 'ownerUid', 'customerName', 'packageName', 'pin', 'driveFolderUrl',
+        'rootFolderId', 'rawFolderId', 'retouchFolderId',
+        'retouchQuota', 'selectionLocked', 'balancePaid', 'balanceAmount', 'photos',
+        'updatedAtIso', 'updatedAt'
+      ]) &&
+      isValidId(data.bookingCode) &&
+      data.ownerUid is string && data.ownerUid.size() >= 1 && data.ownerUid.size() <= 128 &&
+      (!('customerName' in data) || (data.customerName is string && data.customerName.size() <= 100)) &&
+      (!('packageName' in data) || (data.packageName is string && data.packageName.size() <= 100)) &&
+      data.pin is string && data.pin.size() == 4 && data.pin.matches('^[0-9]{4}$') &&
+      data.driveFolderUrl is string && data.driveFolderUrl.size() <= 300 &&
+      (!('rootFolderId' in data) || (data.rootFolderId is string && data.rootFolderId.size() <= 128)) &&
+      (!('rawFolderId' in data) || (data.rawFolderId is string && data.rawFolderId.size() <= 128)) &&
+      (!('retouchFolderId' in data) || (data.retouchFolderId is string && data.retouchFolderId.size() <= 128)) &&
+      data.retouchQuota is number && data.retouchQuota >= 0 && data.retouchQuota <= 200 &&
+      data.selectionLocked is bool &&
+      data.balancePaid is bool &&
+      (!('balanceAmount' in data) || (data.balanceAmount is number && data.balanceAmount >= 0 && data.balanceAmount <= 50000000)) &&
+      data.photos is list && data.photos.size() <= 500 &&
+      (!('updatedAtIso' in data) || (data.updatedAtIso is string && data.updatedAtIso.size() <= 40)) &&
+      data.updatedAt == request.time;
+    }
+
+    // Admins lookup collection
+    match /admins/{uid} {
+      allow get: if isVerifiedUser() && isValidId(uid) && request.auth.uid == uid;
+      allow list, create, update, delete: if false;
+    }
+
+    // Public studio configuration (no PII)
+    match /studio_settings/{settingId} {
+      allow get: if isValidId(settingId);
+      allow list: if isAdmin();
+      allow create, update: if isVerifiedUser() && isValidId(settingId) && isValidStudioSettings(incoming()) && isAdmin();
+      allow delete: if false;
+    }
+
+    // Public website content & cover URLs (no PII)
+    match /site_content/{docId} {
+      allow get: if isValidId(docId);
+      allow list: if isAdmin();
+      allow create, update: if isVerifiedUser() && isValidId(docId) && isValidSiteContent(incoming()) && isAdmin();
+      allow delete: if false;
+    }
+
+    // Public photography portfolio (no PII)
+    match /portfolio_items/{itemId} {
+      allow get: if isValidId(itemId);
+      allow list: if request.query.limit <= 100;
+      allow create, update: if isVerifiedUser() && isValidId(itemId) && isValidPortfolioItem(incoming()) && incoming().id == itemId && isAdmin();
+      allow delete: if isAdmin() && isValidId(itemId);
+    }
+
+    // Public custom promo codes (no PII)
+    match /promo_codes/{promoId} {
+      allow get: if isValidId(promoId);
+      allow list: if request.query.limit <= 100;
+      allow create, update: if isVerifiedUser() && isValidId(promoId) && isValidCustomPromoCode(incoming()) && incoming().id == promoId && isAdmin();
+      allow delete: if isAdmin() && isValidId(promoId);
+    }
+
+    // Public pricing packages (no PII)
+    match /packages/{packageId} {
+      allow get: if isValidId(packageId);
+      allow list: if request.query.limit <= 50;
+      allow create, update: if isVerifiedUser() && isValidId(packageId) && isValidPhotoPackage(incoming()) && incoming().id == packageId && isAdmin();
+      allow delete: if isAdmin() && isValidId(packageId);
+    }
+
+    // Public seasonal themes & promos catalog (no PII)
+    match /seasonal_campaigns/{seasonId} {
+      allow get: if isValidId(seasonId);
+      allow list: if request.query.limit <= 50;
+      allow create, update: if isVerifiedUser() && isValidId(seasonId) && isValidSeasonalCampaign(incoming()) && incoming().id == seasonId && isAdmin();
+      allow delete: if isAdmin() && isValidId(seasonId);
+    }
+
+    // Public calendar date overrides (no PII)
+    match /date_overrides/{dateStr} {
+      allow get: if isValidId(dateStr);
+      allow list: if request.query.limit <= 200;
+      allow create, update: if isVerifiedUser() && isValidId(dateStr) && isValidDateOverride(incoming()) && incoming().date == dateStr && isAdmin();
+      allow delete: if isAdmin() && isValidId(dateStr);
+    }
+
+    // PII-free booked slot index for public calendar collision checking
+    match /booked_slots/{bookingCode} {
+      allow get: if isValidId(bookingCode);
+      allow list: if request.query.limit <= 200;
+      allow create: if isVerifiedUser() && isValidId(bookingCode) && isValidBookedSlot(incoming()) &&
+        incoming().bookingCode == bookingCode &&
+        incoming().createdAt == request.time &&
+        (isAdmin() || (incoming().ownerUid == request.auth.uid && incoming().status == 'pending'));
+      allow update: if isVerifiedUser() && isValidId(bookingCode) && isValidBookedSlot(incoming()) &&
+        incoming().bookingCode == existing().bookingCode &&
+        incoming().ownerUid == existing().ownerUid &&
+        incoming().createdAt == existing().createdAt &&
+        isAdmin();
+      allow delete: if isAdmin() && isValidId(bookingCode);
+    }
+
+    // Customer bookings (strict PII isolation)
+    match /bookings/{bookingCode} {
+      allow get: if isVerifiedUser() && isValidId(bookingCode) && (isAdmin() || existing().ownerUid == request.auth.uid);
+      allow list: if isVerifiedUser() && (isAdmin() || resource.data.ownerUid == request.auth.uid);
+      allow create: if isVerifiedUser() && isValidId(bookingCode) && isValidBooking(incoming()) &&
+        incoming().bookingCode == bookingCode &&
+        incoming().createdAt == request.time &&
+        (
+          isAdmin() || (
+            incoming().ownerUid == request.auth.uid &&
+            incoming().status == 'pending' &&
+            incoming().paidAmount == 0 &&
+            incoming().totalAmount >= 30000 &&
+            incoming().depositAmount >= 20000 &&
+            incoming().depositAmount <= incoming().totalAmount &&
+            (!('bankRef' in incoming()) || incoming().bankRef == '') &&
+            (!('discountAmount' in incoming()) || incoming().discountAmount <= incoming().totalAmount * 4)
+          )
+        );
+      allow update: if isVerifiedUser() && isValidId(bookingCode) && isValidBooking(incoming()) &&
+        incoming().bookingCode == existing().bookingCode &&
+        incoming().ownerUid == existing().ownerUid &&
+        incoming().createdAt == existing().createdAt &&
+        (
+          isAdmin() || (
+            existing().ownerUid == request.auth.uid &&
+            !(existing().status in ['delivered', 'cancelled']) &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['notes', 'allowPortfolio', 'updatedAt'])
+          )
+        );
+      allow delete: if isAdmin() && isValidId(bookingCode);
+    }
+
+    // 2-Way Client Galleries
+    match /galleries/{bookingCode} {
+      allow get: if isVerifiedUser() && isValidId(bookingCode) && (isAdmin() || existing().ownerUid == request.auth.uid);
+      allow list: if isVerifiedUser() && (isAdmin() || resource.data.ownerUid == request.auth.uid);
+      allow create: if isVerifiedUser() && isValidId(bookingCode) && isValidGallery(incoming()) &&
+        incoming().bookingCode == bookingCode && isAdmin();
+      allow update: if isVerifiedUser() && isValidId(bookingCode) && isValidGallery(incoming()) &&
+        incoming().bookingCode == existing().bookingCode &&
+        incoming().ownerUid == existing().ownerUid &&
+        (
+          isAdmin() || (
+            existing().ownerUid == request.auth.uid &&
+            existing().selectionLocked == false &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['photos', 'selectionLocked', 'updatedAt'])
+          )
+        );
+      allow delete: if isAdmin() && isValidId(bookingCode);
+    }
+
+    // Direct Live Chat between Customers (public web) and Desktop Admin
+    function isValidChatThreadId(id) {
+      return id is string && id.matches('^chat_[a-f0-9]{16,36}$');
+    }
+
+    function isValidChatThread(data) {
+      return data.keys().hasAll([
+        'threadId', 'customerName', 'customerPhone', 'bookingCode',
+        'status', 'lastMessage', 'lastMessageAtIso',
+        'unreadByAdmin', 'unreadByCustomer', 'createdAtIso', 'updatedAt'
+      ]) &&
+      data.keys().hasOnly([
+        'threadId', 'customerName', 'customerPhone', 'bookingCode',
+        'status', 'lastMessage', 'lastMessageAtIso',
+        'unreadByAdmin', 'unreadByCustomer', 'createdAtIso', 'updatedAt'
+      ]) &&
+      isValidChatThreadId(data.threadId) &&
+      data.customerName is string && data.customerName.size() >= 2 && data.customerName.size() <= 80 &&
+      data.customerPhone is string && data.customerPhone.size() >= 8 && data.customerPhone.size() <= 24 &&
+      data.bookingCode is string && data.bookingCode.size() <= 32 &&
+      data.status in ['open', 'resolved'] &&
+      data.lastMessage is string && data.lastMessage.size() <= 1500 &&
+      data.lastMessageAtIso is string && data.lastMessageAtIso.size() <= 40 &&
+      data.unreadByAdmin is number && data.unreadByAdmin >= 0 && data.unreadByAdmin <= 9999 &&
+      data.unreadByCustomer is number && data.unreadByCustomer >= 0 && data.unreadByCustomer <= 9999 &&
+      data.createdAtIso is string && data.createdAtIso.size() <= 40 &&
+      data.updatedAt == request.time;
+    }
+
+    function isValidChatMessage(data) {
+      return data.keys().hasAll(['id', 'threadId', 'sender', 'senderName', 'text', 'createdAtIso', 'createdAt']) &&
+      data.keys().hasOnly(['id', 'threadId', 'sender', 'senderName', 'text', 'createdAtIso', 'createdAt']) &&
+      isValidId(data.id) &&
+      isValidChatThreadId(data.threadId) &&
+      data.sender in ['customer', 'admin'] &&
+      data.senderName is string && data.senderName.size() >= 1 && data.senderName.size() <= 80 &&
+      data.text is string && data.text.size() >= 1 && data.text.size() <= 1500 &&
+      data.createdAtIso is string && data.createdAtIso.size() <= 40 &&
+      data.createdAt == request.time;
+    }
+
+    match /chat_threads/{threadId} {
+      // Customers can only fetch their own unguessable 128-bit threadId; only Admin can list all threads.
+      allow get: if isValidChatThreadId(threadId);
+      allow list: if isAdmin();
+      allow create: if isValidChatThreadId(threadId) &&
+        isValidChatThread(incoming()) &&
+        incoming().threadId == threadId &&
+        incoming().status == 'open';
+      allow update: if isValidChatThreadId(threadId) &&
+        isValidChatThread(incoming()) &&
+        incoming().threadId == existing().threadId &&
+        incoming().createdAtIso == existing().createdAtIso &&
+        (
+          isAdmin() || (
+            incoming().status == 'open' &&
+            incoming().unreadByAdmin <= 200 &&
+            incoming().unreadByCustomer <= existing().unreadByCustomer &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'customerName', 'customerPhone', 'bookingCode',
+              'lastMessage', 'lastMessageAtIso', 'unreadByAdmin', 'unreadByCustomer', 'status', 'updatedAt'
+            ])
+          )
+        );
+      allow delete: if isAdmin() && isValidChatThreadId(threadId);
+
+      match /messages/{messageId} {
+        allow get: if isValidChatThreadId(threadId) && isValidId(messageId);
+        allow list: if isValidChatThreadId(threadId) && request.query.limit <= 100;
+        allow create: if isValidChatThreadId(threadId) &&
+          isValidId(messageId) &&
+          isValidChatMessage(incoming()) &&
+          incoming().id == messageId &&
+          incoming().threadId == threadId &&
+          (incoming().sender == 'customer' || isAdmin());
+        allow update, delete: if isAdmin();
+      }
+    }
+  }
+}
+

@@ -1,0 +1,6 @@
+{
+  "name": "Nostaldern — Student Photography & Media",
+  "description": "Mini-studio chụp ảnh học sinh – sinh viên tại An Giang với 7 giao diện và khuyến mãi tự động theo mùa lễ, lịch nhận chụp linh hoạt theo năm học, báo giá tương tác, VietQR, PDF thỏa thuận, Gallery 2 chiều và QR Studio.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

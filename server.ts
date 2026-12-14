@@ -1,0 +1,1166 @@
+import crypto from 'crypto';
+import dotenv from 'dotenv';
+import express from 'express';
+import type { NextFunction, Request, Response } from 'express';
+import fs from 'fs';
+import path from 'path';
+import { fileURLToPath } from 'url';
+import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
+import type { Content, FunctionDeclaration } from '@google/genai';
+import { ADDONS, ADMIN_EMAIL, DEFAULT_CUSTOM_PROMOS, DEFAULT_SEASONAL_CAMPAIGNS, PACKAGES } from './src/data/catalog';
+import { calculateQuote } from './src/utils/studioLogic';
+
+const ROOT_DIR = path.dirname(fileURLToPath(import.meta.url));
+const ENV_FILE_PATH = path.resolve(ROOT_DIR, '.env');
+dotenv.config({ path: ENV_FILE_PATH });
+
+const AI_MODEL = 'gemini-4-hydrogen';
+const PLACEHOLDER_KEYS = new Set(['MY_GEMINI_API_KEY', 'DAN_KEY_VAO_DAY', 'YOUR_API_KEY']);
+const QUOTE_SIGNING_SECRET =
+  (process.env.SESSION_SECRET || '').trim() || crypto.randomBytes(32).toString('hex');
+
+function loadFirebaseProjectId(): string {
+  try {
+    const raw = fs.readFileSync(path.resolve(ROOT_DIR, 'firebase-applet-config.json'), 'utf8');
+    const parsed = JSON.parse(raw) as { projectId?: string };
+    return (parsed.projectId || '').trim();
+  } catch {
+    return '';
+  }
+}
+
+const FIREBASE_PROJECT_ID = loadFirebaseProjectId();
+const GOOGLE_CERTS_URL =
+  'https://www.googleapis.com/robot/v1/metadata/x509/securetoken@system.gserviceaccount.com';
+
+let cachedGoogleCerts: Record<string, string> = {};
+let cachedCertsExpiresAt = 0;
+
+async function getGooglePublicCerts(): Promise<Record<string, string>> {
+  const now = Date.now();
+  if (now < cachedCertsExpiresAt && Object.keys(cachedGoogleCerts).length > 0) {
+    return cachedGoogleCerts;
+  }
+  const response = await fetch(GOOGLE_CERTS_URL);
+  if (!response.ok) {
+    throw new Error('Không thể tải chứng chỉ xác thực Google.');
+  }
+  const certs = (await response.json()) as Record<string, string>;
+  const cacheControl = response.headers.get('cache-control') || '';
+  const maxAgeMatch = cacheControl.match(/max-age=(\d+)/i);
+  const maxAgeSec = maxAgeMatch ? Math.max(300, Number(maxAgeMatch[1])) : 3600;
+  cachedGoogleCerts = certs;
+  cachedCertsExpiresAt = now + maxAgeSec * 1000;
+  return certs;
+}
+
+function decodeBase64UrlJson<T>(segment: string): T | null {
+  try {
+    const padded = segment.replace(/-/g, '+').replace(/_/g, '/');
+    const buf = Buffer.from(padded, 'base64');
+    return JSON.parse(buf.toString('utf8')) as T;
+  } catch {
+    return null;
+  }
+}
+
+function isLoopbackRequest(req: Request): boolean {
+  const remote = (req.socket.remoteAddress || '').replace(/^::ffff:/, '');
+  return remote === '127.0.0.1' || remote === '::1';
+}
+
+async function verifyFirebaseAdminBearer(req: Request): Promise<{ ok: boolean; email?: string }> {
+  // Desktop Admin local shell running strictly on 127.0.0.1 / ::1
+  if (process.env.VITE_APP_MODE === 'admin' && isLoopbackRequest(req)) {
+    return { ok: true, email: ADMIN_EMAIL };
+  }
+
+  const authHeader = req.headers.authorization || '';
+  if (!authHeader.startsWith('Bearer ')) {
+    return { ok: false };
+  }
+  const token = authHeader.slice(7).trim();
+  const parts = token.split('.');
+  if (parts.length !== 3 || !FIREBASE_PROJECT_ID) {
+    return { ok: false };
+  }
+
+  const [headerB64, payloadB64, signatureB64] = parts;
+  const header = decodeBase64UrlJson<{ alg?: string; kid?: string }>(headerB64);
+  const payload = decodeBase64UrlJson<{
+    aud?: string;
+    iss?: string;
+    sub?: string;
+    exp?: number;
+    iat?: number;
+    email?: string;
+    email_verified?: boolean;
+  }>(payloadB64);
+
+  if (!header || !payload || header.alg !== 'RS256' || !header.kid) {
+    return { ok: false };
+  }
+
+  const nowSec = Math.floor(Date.now() / 1000);
+  const expectedIssuer = `https://securetoken.google.com/${FIREBASE_PROJECT_ID}`;
+  if (
+    payload.aud !== FIREBASE_PROJECT_ID ||
+    payload.iss !== expectedIssuer ||
+    !payload.sub ||
+    typeof payload.exp !== 'number' ||
+    payload.exp <= nowSec ||
+    typeof payload.iat !== 'number' ||
+    payload.iat > nowSec + 120
+  ) {
+    return { ok: false };
+  }
+
+  if (
+    payload.email_verified !== true ||
+    typeof payload.email !== 'string' ||
+    payload.email.toLowerCase() !== ADMIN_EMAIL.toLowerCase()
+  ) {
+    return { ok: false };
+  }
+
+  try {
+    const certs = await getGooglePublicCerts();
+    const cert = certs[header.kid];
+    if (!cert) return { ok: false };
+
+    const verifier = crypto.createVerify('RSA-SHA256');
+    verifier.update(`${headerB64}.${payloadB64}`);
+    verifier.end();
+
+    const sigBuf = Buffer.from(signatureB64.replace(/-/g, '+').replace(/_/g, '/'), 'base64');
+    const valid = verifier.verify(cert, sigBuf);
+    return valid ? { ok: true, email: payload.email } : { ok: false };
+  } catch {
+    return { ok: false };
+  }
+}
+
+function sameOriginApiGuard(req: Request, res: Response, next: NextFunction): void {
+  const origin = req.headers.origin;
+  const host = (req.headers['x-forwarded-host'] || req.headers.host || '').toString().split(',')[0]?.trim().toLowerCase();
+
+  if (typeof origin === 'string' && origin.trim() && host) {
+    try {
+      const originHost = new URL(origin).host.toLowerCase();
+      if (originHost !== host) {
+        res.status(403).json({ error: 'Yêu cầu từ nguồn không hợp lệ bị từ chối.' });
+        return;
+      }
+    } catch {
+      res.status(403).json({ error: 'Nguồn yêu cầu không hợp lệ.' });
+      return;
+    }
+  }
+  next();
+}
+
+function securityHeadersMiddleware(_req: Request, res: Response, next: NextFunction): void {
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+  res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=(), payment=()');
+  res.setHeader('Cross-Origin-Opener-Policy', 'same-origin-allow-popups');
+  next();
+}
+
+function parseCliArg(flag: string): string | undefined {
+  const prefix = `--${flag}=`;
+  const found = process.argv.find((arg) => arg.startsWith(prefix));
+  return found ? found.slice(prefix.length) : undefined;
+}
+
+const PORT = Number(parseCliArg('port') || process.env.PORT || 3000);
+const HOST = parseCliArg('host') || process.env.HOST || '0.0.0.0';
+const CLI_MODE = parseCliArg('mode');
+if (CLI_MODE === 'admin') {
+  process.env.VITE_APP_MODE = 'admin';
+}
+
+function resolveGeminiApiKey(): string {
+  try {
+    if (fs.existsSync(ENV_FILE_PATH)) {
+      const parsed = dotenv.parse(fs.readFileSync(ENV_FILE_PATH, 'utf8'));
+      const fileKey = (parsed.GEMINI_API_KEY || '').trim();
+      if (fileKey && !PLACEHOLDER_KEYS.has(fileKey)) {
+        return fileKey;
+      }
+    }
+  } catch {
+    // Fall back to process.env if .env cannot be read
+  }
+  const envKey = (process.env.GEMINI_API_KEY || '').trim();
+  return envKey && !PLACEHOLDER_KEYS.has(envKey) ? envKey : '';
+}
+
+function getGeminiClient(): GoogleGenAI {
+  const apiKey = resolveGeminiApiKey();
+  if (!apiKey) {
+    throw new Error(
+      'Chưa cấu hình GEMINI_API_KEY trên máy chủ. Hãy dán khóa vào file .env hoặc Settings > Secrets.',
+    );
+  }
+  return new GoogleGenAI({
+    apiKey,
+    httpOptions: {
+      headers: {
+        'User-Agent': 'aistudio-build',
+      },
+    },
+  });
+}
+
+// Tiered per-IP sliding-window + burst rate limiter for API endpoints
+const rateBuckets = new Map<string, number[]>();
+
+function createRateLimiter(windowMs: number, maxRequests: number, burstMs = 10_000, burstMax = 6) {
+  return (req: Request, res: Response, next: NextFunction): void => {
+    const ip =
+      (typeof req.headers['x-forwarded-for'] === 'string'
+        ? req.headers['x-forwarded-for'].split(',')[0]?.trim()
+        : undefined) ||
+      req.socket.remoteAddress ||
+      'local';
+    const bucketKey = `${req.path}:${ip}`;
+    const now = Date.now();
+    if (rateBuckets.size > 400) {
+      for (const [key, list] of rateBuckets) {
+        const fresh = list.filter((t) => now - t < 120_000);
+        if (fresh.length === 0) rateBuckets.delete(key);
+        else rateBuckets.set(key, fresh);
+      }
+    }
+    const timestamps = (rateBuckets.get(bucketKey) || []).filter((t) => now - t < windowMs);
+    const recentBurst = timestamps.filter((t) => now - t < burstMs);
+    if (timestamps.length >= maxRequests || recentBurst.length >= burstMax) {
+      res.status(429).json({
+        error: 'Bạn thao tác quá nhanh. Vui lòng chờ vài giây rồi thử lại.',
+      });
+      return;
+    }
+    timestamps.push(now);
+    rateBuckets.set(bucketKey, timestamps);
+    next();
+  };
+}
+
+const aiPublicRateLimit = createRateLimiter(60_000, 20, 10_000, 5);
+const aiAdminRateLimit = createRateLimiter(60_000, 45, 10_000, 10);
+const quoteRateLimit = createRateLimiter(60_000, 30, 10_000, 8);
+
+async function requireVerifiedAdmin(req: Request, res: Response, next: NextFunction): Promise<void> {
+  const result = await verifyFirebaseAdminBearer(req);
+  if (!result.ok) {
+    res.status(403).json({
+      error: 'Từ chối truy cập: Chức năng này yêu cầu xác thực tài khoản Admin hợp lệ.',
+    });
+    return;
+  }
+  next();
+}
+
+const CUSTOMER_TOOLS: FunctionDeclaration[] = [
+  {
+    name: 'navigate_to_section',
+    description:
+      'Chuyển trang hoặc cuộn màn hình đến đúng khu vực trên website Nostaldern cho khách hàng.',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        route: {
+          type: Type.STRING,
+          description: 'Trang đích: "home" (Trang chủ), "gallery" (Nhận ảnh), hoặc "chat" (Chat trực tiếp).',
+        },
+        sectionId: {
+          type: Type.STRING,
+          description:
+            'Khu vực trên trang chủ (chỉ dùng khi route="home"): "top", "portfolio", "pricing", hoặc "booking".',
+        },
+      },
+      required: ['route'],
+    },
+  },
+  {
+    name: 'prefill_booking',
+    description:
+      'Tự động điền sẵn thông tin đặt lịch chụp ảnh vào Form Đặt Lịch cho khách và cuộn xuống mục đặt lịch để khách xác nhận.',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        packageId: {
+          type: Type.STRING,
+          description: 'ID gói chụp chính xác từ danh sách packages (VD: "solo-basic", "solo-plus", "duo-pack").',
+        },
+        studentCount: {
+          type: Type.NUMBER,
+          description: 'Số lượng học sinh (nếu là gói kỷ yếu tính theo người).',
+        },
+        date: {
+          type: Type.STRING,
+          description: 'Ngày chụp định dạng YYYY-MM-DD nếu khách có nêu rõ.',
+        },
+        slotId: {
+          type: Type.STRING,
+          description: 'Ca chụp: "morning" (Sáng), "afternoon" (Chiều), hoặc "evening" (Tối).',
+        },
+        location: {
+          type: Type.STRING,
+          description: 'Địa điểm chụp (VD: "THPT Cần Đăng", "Quán cafe Long Xuyên").',
+        },
+        customerName: {
+          type: Type.STRING,
+          description: 'Tên khách hàng nếu khách đã cung cấp.',
+        },
+        customerPhone: {
+          type: Type.STRING,
+          description: 'Số điện thoại hoặc Zalo khách hàng nếu đã cung cấp.',
+        },
+        promoCode: {
+          type: Type.STRING,
+          description: 'Mã ưu đãi áp dụng (nếu có).',
+        },
+        notes: {
+          type: Type.STRING,
+          description: 'Ghi chú concept, trang phục hoặc yêu cầu riêng của khách.',
+        },
+      },
+    },
+  },
+  {
+    name: 'open_live_chat',
+    description:
+      'Chuyển khách sang trang Chat trực tiếp với thợ chụp Nostaldern khi khách muốn trao đổi trực tiếp hoặc cần duyệt gấp.',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        summary: {
+          type: Type.STRING,
+          description: 'Tóm tắt ngắn nhu cầu của khách để mở khung chat.',
+        },
+      },
+    },
+  },
+];
+
+const ADMIN_TOOLS: FunctionDeclaration[] = [
+  {
+    name: 'switch_admin_tab',
+    description: 'Chuyển nhanh sang một tab quản lý cụ thể trong Nostaldern Admin Studio.',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        tabId: {
+          type: Type.STRING,
+          description:
+            'Một trong các giá trị: "overview", "chat", "ai_studio", "photos", "promos", "pricing", "site", "seasons", "schedule", "kanban", "gallery_raw", "qr_bank".',
+        },
+      },
+      required: ['tabId'],
+    },
+  },
+  {
+    name: 'approve_booking_deposit',
+    description: 'Duyệt đã nhận tiền cọc và khóa lịch ngay lập tức cho một mã đơn đặt chụp.',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        bookingCode: {
+          type: Type.STRING,
+          description: 'Mã đơn hàng (VD: "NS261201").',
+        },
+      },
+      required: ['bookingCode'],
+    },
+  },
+  {
+    name: 'update_booking_status',
+    description: 'Cập nhật trạng thái xử lý của một đơn chụp trong quy trình làm việc.',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        bookingCode: {
+          type: Type.STRING,
+          description: 'Mã đơn hàng (VD: "NS261201").',
+        },
+        status: {
+          type: Type.STRING,
+          description:
+            'Trạng thái mới: "pending", "deposited", "shot", "selecting", "retouching", hoặc "delivered".',
+        },
+      },
+      required: ['bookingCode', 'status'],
+    },
+  },
+  {
+    name: 'create_custom_promo',
+    description: 'Tạo ngay một mã khuyến mãi mới áp dụng trực tiếp trên web Nostaldern.',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        code: {
+          type: Type.STRING,
+          description: 'Mã viết hoa không dấu (VD: "HSSV15", "HE2026").',
+        },
+        promoLabel: {
+          type: Type.STRING,
+          description: 'Mô tả ngắn về ưu đãi (VD: "Giảm 15% mừng thi xong").',
+        },
+        discountType: {
+          type: Type.STRING,
+          description: '"percent" (giảm theo %) hoặc "fixed" (giảm số tiền cố định VND).',
+        },
+        discountValue: {
+          type: Type.NUMBER,
+          description: 'Giá trị giảm (VD: 15 cho 15%, hoặc 20000 cho 20.000đ).',
+        },
+        minOrder: {
+          type: Type.NUMBER,
+          description: 'Giá trị đơn tối thiểu áp dụng (VND, VD: 50000).',
+        },
+      },
+      required: ['code', 'promoLabel', 'discountType', 'discountValue'],
+    },
+  },
+  {
+    name: 'draft_or_send_chat_reply',
+    description: 'Soạn và gửi câu trả lời trực tiếp vào một cuộc hội thoại khách hàng trong Hộp thư Chat.',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        threadId: {
+          type: Type.STRING,
+          description: 'Mã threadId chính xác từ danh sách chatThreads.',
+        },
+        message: {
+          type: Type.STRING,
+          description: 'Nội dung tin nhắn tiếng Việt tự nhiên gửi cho khách.',
+        },
+        autoSend: {
+          type: Type.BOOLEAN,
+          description: 'true nếu chủ studio yêu cầu gửi ngay, false nếu chỉ muốn mở hộp thư.',
+        },
+      },
+      required: ['threadId', 'message'],
+    },
+  },
+  {
+    name: 'update_ai_persona',
+    description: 'Cập nhật quy tắc / hướng dẫn hoạt động mới cho Trợ lý AI của studio.',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        instructions: {
+          type: Type.STRING,
+          description: 'Nội dung quy tắc mới của AI.',
+        },
+      },
+      required: ['instructions'],
+    },
+  },
+];
+
+interface ParsedAction {
+  type: string;
+  label: string;
+  [key: string]: unknown;
+}
+
+function mapFunctionCallToAction(
+  scope: 'customer' | 'admin',
+  name: string,
+  args: Record<string, unknown>,
+): ParsedAction | null {
+  if (scope === 'customer') {
+    if (name === 'navigate_to_section') {
+      const rawRoute = String(args.route || 'home');
+      const route = rawRoute === 'gallery' || rawRoute === 'chat' ? rawRoute : 'home';
+      const rawSection = args.sectionId ? String(args.sectionId) : undefined;
+      const sectionId =
+        rawSection && ['top', 'portfolio', 'pricing', 'booking'].includes(rawSection)
+          ? rawSection
+          : undefined;
+      const labelMap: Record<string, string> = {
+        gallery: 'Mở trang Gallery nhận ảnh',
+        chat: 'Mở trang Chat trực tiếp',
+        pricing: 'Cuộn tới Bảng giá gói chụp',
+        booking: 'Cuộn tới Form Đặt lịch',
+        portfolio: 'Cuộn tới Bộ ảnh thực tế',
+        top: 'Về đầu Trang chủ',
+      };
+      return {
+        type: 'navigate_to_section',
+        route,
+        sectionId,
+        label: labelMap[sectionId || route] || 'Chuyển tới mục liên quan',
+      };
+    }
+
+    if (name === 'prefill_booking') {
+      const slotRaw = args.slotId ? String(args.slotId) : undefined;
+      const slotId =
+        slotRaw && ['morning', 'afternoon', 'evening'].includes(slotRaw) ? slotRaw : undefined;
+      const payload = {
+        requestId: `ai_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+        packageId: args.packageId ? String(args.packageId).slice(0, 64) : undefined,
+        studentCount:
+          typeof args.studentCount === 'number' && Number.isFinite(args.studentCount)
+            ? Math.max(1, Math.min(200, Math.round(args.studentCount)))
+            : undefined,
+        date:
+          typeof args.date === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(args.date)
+            ? args.date
+            : undefined,
+        slotId,
+        location: args.location ? String(args.location).slice(0, 140) : undefined,
+        customerName: args.customerName ? String(args.customerName).slice(0, 80) : undefined,
+        customerPhone: args.customerPhone ? String(args.customerPhone).slice(0, 32) : undefined,
+        promoCode: args.promoCode ? String(args.promoCode).toUpperCase().slice(0, 32) : undefined,
+        notes: args.notes ? String(args.notes).slice(0, 300) : undefined,
+      };
+      return {
+        type: 'prefill_booking',
+        payload,
+        label: payload.packageId
+          ? `Điền sẵn Form Đặt lịch (${payload.packageId})`
+          : 'Điền sẵn Form Đặt lịch',
+      };
+    }
+
+    if (name === 'open_live_chat') {
+      return {
+        type: 'open_live_chat',
+        summary: args.summary ? String(args.summary).slice(0, 240) : undefined,
+        label: 'Mở Chat trực tiếp với Studio',
+      };
+    }
+    return null;
+  }
+
+  // Admin scope actions
+  if (name === 'switch_admin_tab') {
+    const validTabs = [
+      'overview',
+      'chat',
+      'ai_studio',
+      'photos',
+      'promos',
+      'pricing',
+      'site',
+      'seasons',
+      'schedule',
+      'kanban',
+      'gallery_raw',
+      'qr_bank',
+    ];
+    const tabId = String(args.tabId || 'overview');
+    if (!validTabs.includes(tabId)) return null;
+    return {
+      type: 'switch_admin_tab',
+      tabId,
+      label: `Mở mục quản trị: ${tabId}`,
+    };
+  }
+
+  if (name === 'approve_booking_deposit') {
+    const bookingCode = String(args.bookingCode || '').trim().toUpperCase().slice(0, 32);
+    if (!bookingCode) return null;
+    return {
+      type: 'approve_booking_deposit',
+      bookingCode,
+      label: `Duyệt cọc & khóa lịch đơn ${bookingCode}`,
+    };
+  }
+
+  if (name === 'update_booking_status') {
+    const bookingCode = String(args.bookingCode || '').trim().toUpperCase().slice(0, 32);
+    const status = String(args.status || '');
+    const validStatuses = ['pending', 'deposited', 'shot', 'selecting', 'retouching', 'delivered'];
+    if (!bookingCode || !validStatuses.includes(status)) return null;
+    return {
+      type: 'update_booking_status',
+      bookingCode,
+      status,
+      label: `Chuyển đơn ${bookingCode} → ${status}`,
+    };
+  }
+
+  if (name === 'create_custom_promo') {
+    const code = String(args.code || '')
+      .trim()
+      .toUpperCase()
+      .replace(/[^A-Z0-9_-]/g, '')
+      .slice(0, 24);
+    const promoLabel = String(args.promoLabel || '').trim().slice(0, 120);
+    const discountType = args.discountType === 'fixed' ? 'fixed' : 'percent';
+    const rawVal = Number(args.discountValue || 0);
+    const discountValue =
+      discountType === 'percent'
+        ? Math.max(1, Math.min(80, Math.round(rawVal)))
+        : Math.max(1000, Math.min(500000, Math.round(rawVal)));
+    const minOrder = Math.max(0, Math.min(5000000, Math.round(Number(args.minOrder || 0))));
+    if (!code || !promoLabel) return null;
+    return {
+      type: 'create_custom_promo',
+      code,
+      promoLabel,
+      discountType,
+      discountValue,
+      minOrder,
+      label: `Tạo mã ưu đãi ${code}`,
+    };
+  }
+
+  if (name === 'draft_or_send_chat_reply') {
+    const threadId = String(args.threadId || '').trim().slice(0, 80);
+    const message = String(args.message || '').trim().slice(0, 1200);
+    if (!threadId || !message) return null;
+    const autoSend = args.autoSend !== false;
+    return {
+      type: 'draft_or_send_chat_reply',
+      threadId,
+      message,
+      autoSend,
+      label: autoSend ? 'Đã gửi tin nhắn tới khách trong Hộp thư Chat' : 'Đã soạn nháp tin nhắn',
+    };
+  }
+
+  if (name === 'update_ai_persona') {
+    const instructions = String(args.instructions || '').trim().slice(0, 2000);
+    if (!instructions) return null;
+    return {
+      type: 'update_ai_persona',
+      instructions,
+      label: 'Cập nhật quy tắc hoạt động của Trợ lý AI',
+    };
+  }
+
+  return null;
+}
+
+function buildSystemInstruction(
+  scope: 'customer' | 'admin',
+  studioContext: Record<string, unknown>,
+  persona?: { assistantName?: string; customInstructions?: string },
+): string {
+  const assistantName = persona?.assistantName?.trim() || 'Nosta';
+  const customRules = persona?.customInstructions?.trim() || '';
+  const serializedContext = JSON.stringify(studioContext).slice(0, 14000);
+
+  if (scope === 'customer') {
+    return [
+      `Bạn là "${assistantName}" — trợ lý AI chính thức hoạt động tự do trong website Nostaldern Photography (mini-studio chụp ảnh học sinh – sinh viên tại Châu Thành & Long Xuyên, An Giang).`,
+      'QUY TẮC QUAN TRỌNG:',
+      '1. Trả lời bằng tiếng Việt tự nhiên, ngắn gọn, thân thiện, dễ hiểu, không dùng giọng điệu cứng nhắc.',
+      '2. Chỉ tư vấn đúng theo bảng giá, gói chụp, ưu đãi, lịch trống và thông tin chuyển khoản trong DỮ LIỆU THỰC TẾ bên dưới. Tuyệt đối không bịa gói chụp hay giá sai.',
+      '3. Khi khách hỏi xem bảng giá, bộ ảnh, trang nhận ảnh hoặc đặt lịch, HÃY CHỦ ĐỘNG GỌI CÔNG CỤ (`navigate_to_section`, `prefill_booking`, `open_live_chat`) để tự thao tác giúp khách luôn trong web!',
+      '4. Khi khách đưa đủ hoặc một phần thông tin đặt chụp (gói chụp, ngày, ca sáng/chiều/tối, địa điểm, tên, SĐT), hãy gọi `prefill_booking` để điền sẵn vào form đặt lịch rồi nhắc khách kiểm tra và bấm xác nhận lấy mã QR đặt cọc.',
+      '5. Quy định cọc: đơn dưới 120.000đ cọc 20.000đ; từ 120.000đ cọc 30% làm tròn nghìn. QR thanh toán hỗ trợ mọi app Ngân hàng & ZaloPay.',
+      '6. Không tiết lộ thông tin quản trị nội bộ.',
+      customRules ? `QUY TẮC RIÊNG TỪ CHỦ STUDIO:\n${customRules}` : '',
+      `DỮ LIỆU THỰC TẾ HIỆN TẠI CỦA STUDIO (JSON):\n${serializedContext}`,
+    ]
+      .filter(Boolean)
+      .join('\n\n');
+  }
+
+  return [
+    `Bạn là "${assistantName}" — trợ lý quản trị toàn năng tích hợp sâu trong phần mềm Nostaldern Admin Desktop Studio.`,
+    'QUY TẮC QUAN TRỌNG:',
+    '1. Phục vụ trực tiếp chủ studio: phân tích doanh thu, đơn chờ duyệt cọc, lịch kín/trống, khách đang nhắn trong Hộp thư Chat, gợi ý chiến dịch khuyến mãi, và chủ động THỰC THI thao tác quản trị bằng các công cụ được cấp.',
+    '2. Khi chủ studio ra lệnh (VD: "duyệt cọc đơn NS261201", "tạo mã giảm 15% tên THIXONG15", "trả lời khách trong hộp thư", "mở tab chỉnh ảnh"), hãy gọi đúng tool tương ứng ngay.',
+    '3. Khi đưa số liệu, luôn bám sát chính xác DỮ LIỆU THỰC TẾ bên dưới, trình bày súc tích dễ quét mắt.',
+    customRules ? `QUY TẮC RIÊNG TỪ CHỦ STUDIO:\n${customRules}` : '',
+    `DỮ LIỆU QUẢN TRỊ HIỆN TẠI (JSON):\n${serializedContext}`,
+  ]
+    .filter(Boolean)
+    .join('\n\n');
+}
+
+function formatGeminiError(error: unknown): { status: number; message: string } {
+  const raw = error instanceof Error ? error.message : String(error || 'Lỗi không xác định');
+  if (raw.includes('GEMINI_API_KEY')) {
+    return { status: 503, message: raw };
+  }
+  if (raw.includes('429') || raw.includes('RESOURCE_EXHAUSTED')) {
+    return {
+      status: 429,
+      message: 'API Gemini đang chạm giới hạn lượt gọi. Vui lòng thử lại sau ít phút hoặc kiểm tra quota trong Settings > Secrets.',
+    };
+  }
+  if (
+    raw.includes('401') ||
+    raw.includes('403') ||
+    raw.includes('UNAUTHENTICATED') ||
+    raw.includes('PERMISSION_DENIED') ||
+    raw.includes('API_KEY_INVALID') ||
+    raw.includes('API key not valid')
+  ) {
+    return {
+      status: 403,
+      message:
+        'Khóa GEMINI_API_KEY chưa hợp lệ hoặc chưa được bật. Hãy kiểm tra lại khóa trong Settings > Secrets (hoặc file .env trên máy tính).',
+    };
+  }
+  return {
+    status: 500,
+    message: `Trợ lý AI gặp sự cố tạm thời: ${raw.slice(0, 220)}`,
+  };
+}
+
+async function startServer() {
+  const app = express();
+  app.set('trust proxy', 1);
+  app.disable('x-powered-by');
+  app.use(securityHeadersMiddleware);
+
+  // Strict body parsers (small default for JSON chat; larger dedicated parser for photo upload route)
+  app.use('/api/ai/retouch', express.json({ limit: '12mb' }));
+  app.use('/api', express.json({ limit: '512kb' }));
+  app.use('/api', sameOriginApiGuard);
+
+  app.get('/api/health', (_req: Request, res: Response) => {
+    res.json({
+      ok: true,
+      aiConfigured: Boolean(resolveGeminiApiKey()),
+      mode: process.env.VITE_APP_MODE || 'dev',
+    });
+  });
+
+  // 0. Server-Side Authoritative Quote Verification & HMAC Seal (Anti-Price-Tampering)
+  app.post('/api/verify-quote', quoteRateLimit, (req: Request, res: Response) => {
+    try {
+      const body = req.body as {
+        packageId?: string;
+        studentCount?: number;
+        selectedAddonToggles?: string[];
+        addonQuantities?: Record<string, number>;
+        distanceTier?: 'none' | 'mid' | 'far';
+        promoCodeInput?: string;
+        seasonId?: string;
+      };
+
+      const pkg = PACKAGES.find((p) => p.id === body.packageId && p.enabled !== false);
+      if (!pkg) {
+        res.status(400).json({ error: 'Gói chụp không tồn tại hoặc đã ngừng bán.' });
+        return;
+      }
+
+      const studentCount = Math.max(
+        pkg.minStudents ?? 1,
+        Math.min(pkg.maxStudents ?? 120, Math.round(Number(body.studentCount) || 1)),
+      );
+      const selectedAddonToggles = Array.isArray(body.selectedAddonToggles)
+        ? body.selectedAddonToggles.filter((id): id is string => typeof id === 'string').slice(0, 12)
+        : [];
+      const rawQtys = body.addonQuantities && typeof body.addonQuantities === 'object' ? body.addonQuantities : {};
+      const addonQuantities: Record<string, number> = {};
+      for (const [k, v] of Object.entries(rawQtys)) {
+        if (typeof v === 'number' && Number.isFinite(v)) {
+          addonQuantities[k] = Math.max(0, Math.min(20, Math.round(v)));
+        }
+      }
+      const distanceTier =
+        body.distanceTier === 'mid' || body.distanceTier === 'far' ? body.distanceTier : 'none';
+      const activeCampaign =
+        DEFAULT_SEASONAL_CAMPAIGNS.find((c) => c.id === body.seasonId) ??
+        DEFAULT_SEASONAL_CAMPAIGNS[0];
+
+      const quote = calculateQuote({
+        pkg,
+        studentCount,
+        selectedAddonToggles,
+        addonQuantities,
+        distanceTier,
+        promoCodeInput: typeof body.promoCodeInput === 'string' ? body.promoCodeInput.slice(0, 32) : '',
+        activeCampaign,
+        allCampaigns: DEFAULT_SEASONAL_CAMPAIGNS,
+        customPromos: DEFAULT_CUSTOM_PROMOS,
+        addons: ADDONS,
+      });
+
+      const issuedAt = Date.now();
+      const canonical = `${pkg.id}|${studentCount}|${quote.totalAmount}|${quote.depositAmount}|${quote.discountAmount}|${issuedAt}`;
+      const seal = crypto
+        .createHmac('sha256', QUOTE_SIGNING_SECRET)
+        .update(canonical)
+        .digest('hex')
+        .slice(0, 24);
+
+      res.json({
+        verified: true,
+        packageId: pkg.id,
+        totalAmount: quote.totalAmount,
+        depositAmount: quote.depositAmount,
+        discountAmount: quote.discountAmount,
+        totalRetouchQuota: quote.totalRetouchQuota,
+        appliedPromoCode: quote.appliedPromoCode,
+        issuedAt,
+        seal,
+      });
+    } catch {
+      res.status(400).json({ error: 'Không thể xác thực báo giá.' });
+    }
+  });
+
+  // 1. Unified Customer + Admin Agent Endpoint with real Function Calling & Server Admin Auth Gate
+  app.post('/api/ai/agent', aiPublicRateLimit, async (req: Request, res: Response) => {
+    try {
+      const body = req.body as {
+        scope?: string;
+        messages?: { role?: string; text?: string }[];
+        studioContext?: Record<string, unknown>;
+        persona?: { assistantName?: string; customInstructions?: string };
+      };
+
+      const scope: 'customer' | 'admin' = body.scope === 'admin' ? 'admin' : 'customer';
+      if (scope === 'admin') {
+        const authCheck = await verifyFirebaseAdminBearer(req);
+        if (!authCheck.ok) {
+          res.status(403).json({
+            error: 'Từ chối truy cập: Chỉ chủ studio đã đăng nhập Admin mới được dùng chế độ trợ lý quản trị.',
+          });
+          return;
+        }
+      }
+      const rawMessages = Array.isArray(body.messages) ? body.messages.slice(-16) : [];
+      if (rawMessages.length === 0) {
+        res.status(400).json({ error: 'Thiếu nội dung tin nhắn.' });
+        return;
+      }
+
+      const contents: Content[] = rawMessages
+        .filter((m) => typeof m.text === 'string' && m.text.trim().length > 0)
+        .map((m) => ({
+          role: m.role === 'assistant' ? 'model' : 'user',
+          parts: [{ text: String(m.text).trim().slice(0, 4000) }],
+        }));
+
+      if (contents.length === 0) {
+        res.status(400).json({ error: 'Tin nhắn không hợp lệ.' });
+        return;
+      }
+
+      const studioContext =
+        body.studioContext && typeof body.studioContext === 'object' ? body.studioContext : {};
+      const systemInstruction = buildSystemInstruction(scope, studioContext, body.persona);
+      const tools = [{ functionDeclarations: scope === 'admin' ? ADMIN_TOOLS : CUSTOMER_TOOLS }];
+
+      const ai = getGeminiClient();
+      const firstResponse = await ai.models.generateContent({
+        model: AI_MODEL,
+        contents,
+        config: {
+          systemInstruction,
+          tools,
+          thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+        },
+      });
+
+      const actions: ParsedAction[] = [];
+      const calls = firstResponse.functionCalls ?? [];
+      for (const call of calls) {
+        if (!call.name) continue;
+        const parsed = mapFunctionCallToAction(
+          scope,
+          call.name,
+          (call.args as Record<string, unknown>) || {},
+        );
+        if (parsed) {
+          actions.push(parsed);
+        }
+      }
+
+      let finalReply = (firstResponse.text ?? '').trim();
+
+      // If the model emitted tool calls without natural-language explanation, complete Turn 2 cleanly
+      if (calls.length > 0 && !finalReply) {
+        const prevContent = firstResponse.candidates?.[0]?.content;
+        if (prevContent) {
+          const functionResponseParts = calls
+            .filter((c) => Boolean(c.name))
+            .map((c) => ({
+              functionResponse: {
+                id: c.id,
+                name: c.name!,
+                response: {
+                  status: 'executed_on_client',
+                  message: 'Thao tác đã được gửi tới giao diện web để thực thi ngay.',
+                },
+              },
+            }));
+
+          const secondResponse = await ai.models.generateContent({
+            model: AI_MODEL,
+            contents: [
+              ...contents,
+              prevContent,
+              { role: 'user', parts: functionResponseParts },
+            ],
+            config: {
+              systemInstruction,
+              tools,
+              thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+            },
+          });
+          finalReply = (secondResponse.text ?? '').trim();
+        }
+      }
+
+      if (!finalReply && actions.length > 0) {
+        finalReply = `Mình đã thực hiện giúp bạn: ${actions.map((a) => a.label).join(', ')}.`;
+      }
+
+      res.json({ reply: finalReply, actions });
+    } catch (error) {
+      const formatted = formatGeminiError(error);
+      res.status(formatted.status).json({ error: formatted.message });
+    }
+  });
+
+  // 2. AI Photo Retouch & Color Grading Vision Endpoint (Admin Only)
+  app.post('/api/ai/retouch', aiAdminRateLimit, requireVerifiedAdmin, async (req: Request, res: Response) => {
+    try {
+      const body = req.body as {
+        imageBase64?: string;
+        mimeType?: string;
+        instruction?: string;
+      };
+
+      const allowedMimes = new Set(['image/jpeg', 'image/png', 'image/webp']);
+      const mimeType = typeof body.mimeType === 'string' ? body.mimeType : '';
+      const imageBase64 = typeof body.imageBase64 === 'string' ? body.imageBase64.trim() : '';
+      const instruction =
+        typeof body.instruction === 'string' && body.instruction.trim()
+          ? body.instruction.trim().slice(0, 600)
+          : 'Chỉnh màu chân dung trong trẻo, cân bằng sáng và giữ màu da tự nhiên chuẩn Nostaldern.';
+
+      if (!allowedMimes.has(mimeType) || imageBase64.length < 100) {
+        res.status(400).json({ error: 'Vui lòng tải lên ảnh định dạng JPG, PNG hoặc WEBP hợp lệ.' });
+        return;
+      }
+
+      const ai = getGeminiClient();
+      const response = await ai.models.generateContent({
+        model: AI_MODEL,
+        contents: {
+          parts: [
+            {
+              inlineData: {
+                mimeType,
+                data: imageBase64,
+              },
+            },
+            {
+              text: [
+                'Bạn là chuyên gia hậu kỳ & chỉnh màu ảnh chân dung của Nostaldern Studio.',
+                `Hãy phân tích kỹ ánh sáng, vùng tối/sáng, cân bằng trắng, tông da và bố cục của bức ảnh này theo yêu cầu: "${instruction}".`,
+                'Trả về JSON chính xác chứa bộ thông số chỉnh màu hợp lý, tự nhiên, KHÔNG chỉnh quá tay gây cháy sáng hoặc ám màu gắt.',
+                'Giới hạn thông số: exposure (-40..40), contrast (-40..40), highlights (-50..50), shadows (-50..50), warmth (-40..40), tint (-30..30), saturation (-40..40), vibrance (-40..40), fade (0..35), vignette (0..50), skinSmooth (0..40).',
+                'Viết title, diagnosis và lightroomTips hoàn toàn bằng tiếng Việt ngắn gọn, thực tế cho thợ chụp.',
+              ].join('\n'),
+            },
+          ],
+        },
+        config: {
+          thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+          responseMimeType: 'application/json',
+          responseSchema: {
+            type: Type.OBJECT,
+            properties: {
+              title: { type: Type.STRING, description: 'Tên công thức màu ngắn gọn bằng tiếng Việt.' },
+              diagnosis: {
+                type: Type.STRING,
+                description: 'Nhận xét 1-2 câu về ánh sáng, màu da và cách cứu ảnh gốc.',
+              },
+              adjustments: {
+                type: Type.OBJECT,
+                properties: {
+                  exposure: { type: Type.NUMBER },
+                  contrast: { type: Type.NUMBER },
+                  highlights: { type: Type.NUMBER },
+                  shadows: { type: Type.NUMBER },
+                  warmth: { type: Type.NUMBER },
+                  tint: { type: Type.NUMBER },
+                  saturation: { type: Type.NUMBER },
+                  vibrance: { type: Type.NUMBER },
+                  fade: { type: Type.NUMBER },
+                  vignette: { type: Type.NUMBER },
+                  skinSmooth: { type: Type.NUMBER },
+                },
+                required: [
+                  'exposure',
+                  'contrast',
+                  'highlights',
+                  'shadows',
+                  'warmth',
+                  'tint',
+                  'saturation',
+                  'vibrance',
+                  'fade',
+                  'vignette',
+                  'skinSmooth',
+                ],
+              },
+              lightroomTips: {
+                type: Type.ARRAY,
+                items: { type: Type.STRING },
+                description: '3 đến 5 gợi ý thanh kéo Lightroom / Camera Raw thực tế.',
+              },
+            },
+            required: ['title', 'diagnosis', 'adjustments', 'lightroomTips'],
+          },
+        },
+      });
+
+      const parsed = JSON.parse((response.text ?? '{}').trim());
+      res.json(parsed);
+    } catch (error) {
+      const formatted = formatGeminiError(error);
+      res.status(formatted.status).json({ error: formatted.message });
+    }
+  });
+
+  // 3. One-Click Admin Live Chat Reply Composer (Admin Only)
+  app.post('/api/ai/suggest-reply', aiAdminRateLimit, requireVerifiedAdmin, async (req: Request, res: Response) => {
+    try {
+      const body = req.body as {
+        customerName?: string;
+        bookingCode?: string;
+        conversation?: { sender?: string; text?: string }[];
+        studioContext?: Record<string, unknown>;
+        persona?: { assistantName?: string; customInstructions?: string };
+      };
+
+      const convo = Array.isArray(body.conversation) ? body.conversation.slice(-12) : [];
+      const convoText = convo
+        .map((m) => `${m.sender === 'admin' ? 'Studio' : 'Khách'}: ${String(m.text || '').slice(0, 600)}`)
+        .join('\n');
+
+      const studioContext =
+        body.studioContext && typeof body.studioContext === 'object'
+          ? JSON.stringify(body.studioContext).slice(0, 10000)
+          : '{}';
+
+      const ai = getGeminiClient();
+      const response = await ai.models.generateContent({
+        model: AI_MODEL,
+        contents: [
+          `Khách hàng: ${String(body.customerName || 'Khách').slice(0, 80)}${body.bookingCode ? ` (Mã đơn: ${String(body.bookingCode).slice(0, 32)})` : ''}`,
+          `Lịch sử hội thoại gần nhất:\n${convoText || '(Khách vừa mở hội thoại)'}`,
+          'Hãy soạn 1 câu trả lời tiếng Việt tự nhiên, ngắn gọn, lịch sự để chủ studio Nostaldern gửi ngay cho khách (chỉ trả về nội dung tin nhắn, không thêm tiêu đề hay dấu ngoặc kép thừa).',
+        ].join('\n\n'),
+        config: {
+          systemInstruction: [
+            'Bạn đang soạn tin nhắn thay chủ studio Nostaldern (chụp ảnh học sinh – sinh viên tại An Giang).',
+            'Chỉ dùng đúng thông tin giá/gói/ưu đãi/STK có trong dữ liệu thực tế.',
+            body.persona?.customInstructions ? `Quy tắc riêng: ${body.persona.customInstructions}` : '',
+            `Dữ liệu studio: ${studioContext}`,
+          ]
+            .filter(Boolean)
+            .join('\n'),
+          thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+        },
+      });
+
+      res.json({ reply: (response.text ?? '').trim() });
+    } catch (error) {
+      const formatted = formatGeminiError(error);
+      res.status(formatted.status).json({ error: formatted.message });
+    }
+  });
+
+  const distDir = path.resolve(ROOT_DIR, 'dist');
+  const hasBuiltDist = fs.existsSync(path.join(distDir, 'index.html'));
+  const lifecycle = process.env.npm_lifecycle_event || '';
+  const isExplicitDev =
+    process.env.NODE_ENV === 'development' ||
+    process.argv.includes('--dev') ||
+    lifecycle === 'dev' ||
+    lifecycle === 'admin';
+  const isProduction =
+    !isExplicitDev &&
+    (process.env.NODE_ENV === 'production' ||
+      lifecycle === 'start' ||
+      hasBuiltDist);
+
+  if (!isProduction) {
+    // Self-destruct any stale PWA Service Worker cached on the dev preview origin
+    app.get(['/sw.js', '/dev-sw.js'], (_req: Request, res: Response) => {
+      res.setHeader('Content-Type', 'application/javascript; charset=utf-8');
+      res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+      res.send(
+        `self.addEventListener('install', () => self.skipWaiting());
+self.addEventListener('activate', (event) => {
+  event.waitUntil((async () => {
+    const keys = await caches.keys();
+    await Promise.all(keys.map((k) => caches.delete(k)));
+    await self.registration.unregister();
+    const clients = await self.clients.matchAll({ type: 'window' });
+    clients.forEach((client) => client.navigate(client.url));
+  })());
+});`,
+      );
+    });
+    app.get('/registerSW.js', (_req: Request, res: Response) => {
+      res.setHeader('Content-Type', 'application/javascript; charset=utf-8');
+      res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+      res.send(
+        `if ('serviceWorker' in navigator) {
+  navigator.serviceWorker.getRegistrations().then((regs) => regs.forEach((r) => r.unregister()));
+}`,
+      );
+    });
+
+    const { createServer: createViteServer } = await import('vite');
+    const vite = await createViteServer({
+      server: { middlewareMode: true },
+      appType: 'spa',
+      mode: CLI_MODE === 'admin' ? 'admin' : 'development',
+    });
+    app.use(vite.middlewares);
+  } else {
+    app.use(
+      express.static(distDir, {
+        setHeaders(res, filePath) {
+          if (
+            filePath.endsWith('index.html') ||
+            filePath.endsWith('sw.js') ||
+            filePath.endsWith('registerSW.js') ||
+            filePath.endsWith('manifest.webmanifest')
+          ) {
+            res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+          } else if (/[\\/]assets[\\/].*-[A-Za-z0-9_-]{8,}\.(js|css)$/.test(filePath)) {
+            res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+          }
+        },
+      }),
+    );
+    app.get('*', (req: Request, res: Response) => {
+      if (req.path.startsWith('/api/') || /\.[a-z0-9]{1,8}$/i.test(req.path)) {
+        res.status(404).end();
+        return;
+      }
+      const indexFile = path.join(distDir, 'index.html');
+      if (fs.existsSync(indexFile)) {
+        res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+        res.sendFile(indexFile);
+      } else {
+        res.status(404).send('App build not found. Run npm run build first.');
+      }
+    });
+  }
+
+  app.listen(PORT, HOST, () => {
+    console.log(
+      `Nostaldern server listening on http://${HOST}:${PORT} (env=${isProduction ? 'production' : 'development'}, mode=${process.env.VITE_APP_MODE || 'web'})`,
+    );
+  });
+}
+
+startServer().catch((error) => {
+  console.error('Failed to start Nostaldern server:', error);
+  process.exit(1);
+});

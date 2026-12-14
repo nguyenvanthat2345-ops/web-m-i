@@ -1,0 +1,462 @@
+import { ADDONS, TIME_SLOTS } from '../data/catalog';
+import {
+  BankConfig,
+  BookedSlot,
+  DateOverride,
+  GalleryPhoto,
+  QuoteBreakdown,
+  QuoteInput,
+  ScheduleProfile,
+  SeasonalCampaign,
+  SeasonId,
+  TimeSlotId,
+} from '../types/studio';
+
+export function formatVnd(amount: number): string {
+  const safe = Math.max(0, Math.round(amount));
+  return `${safe.toLocaleString('vi-VN')}đ`;
+}
+
+/**
+ * Deposit rule from Nostaldern policy:
+ * - Total < 120.000đ: fixed 20.000đ deposit (capped at totalAmount if total < 20.000đ)
+ * - Total >= 120.000đ: 30% of total rounded to nearest 1.000đ
+ */
+export function calculateDeposit(totalAmount: number): number {
+  const safeTotal = Math.max(0, Math.round(totalAmount));
+  if (safeTotal === 0) return 0;
+  if (safeTotal < 120000) {
+    return Math.min(20000, safeTotal);
+  }
+  return Math.round((safeTotal * 0.3) / 1000) * 1000;
+}
+
+export function calculateQuote(input: QuoteInput): QuoteBreakdown {
+  const {
+    pkg,
+    studentCount,
+    selectedAddonToggles,
+    addonQuantities,
+    distanceTier,
+    promoCodeInput,
+    activeCampaign,
+    allCampaigns,
+    customPromos = [],
+    addons = ADDONS,
+  } = input;
+
+  // 1. Base package price
+  let basePrice = pkg.price;
+  if (pkg.isPerStudent) {
+    const minStudents = pkg.minStudents ?? 20;
+    const maxStudents = pkg.maxStudents ?? 45;
+    const clampedStudents = Math.min(maxStudents, Math.max(minStudents, studentCount));
+    const computed = clampedStudents * pkg.price;
+    basePrice = Math.max(pkg.minTotal ?? 250000, computed);
+  }
+
+  // 2. Add-ons total & extra retouch tracking
+  let addonsTotal = 0;
+  let extraRetouchCount = 0;
+
+  for (const addon of addons) {
+    if (addon.enabled === false) continue;
+    if (addon.type === 'toggle' && selectedAddonToggles.includes(addon.id)) {
+      addonsTotal += addon.price;
+    } else if (addon.type === 'quantity') {
+      const qty = Math.max(0, Math.min(addon.maxQty ?? 20, addonQuantities[addon.id] ?? 0));
+      addonsTotal += qty * addon.price;
+      if (addon.id === 'extra-retouch-basic' || addon.id === 'beauty-pro') {
+        extraRetouchCount += qty;
+      }
+    } else if (addon.type === 'distance') {
+      if (distanceTier === 'mid') addonsTotal += 20000;
+      if (distanceTier === 'far') addonsTotal += 35000;
+    }
+  }
+
+  const subtotal = basePrice + addonsTotal;
+
+  // 3. Seasonal & Custom Promo discount resolution (custom promos checked first, then seasonal campaigns)
+  const normalizedCode = promoCodeInput.trim().toUpperCase();
+  const todayIso = new Date().toISOString().slice(0, 10);
+
+  let discountAmount = 0;
+  let appliedPromoCode: string | null = null;
+  let appliedPromoLabel: string | null = null;
+  let freeAddonName: string | null = null;
+
+  if (normalizedCode) {
+    const matchedCustom = customPromos.find(
+      (p) =>
+        p.enabled &&
+        p.code.trim().toUpperCase() === normalizedCode &&
+        (!p.expiresAt || p.expiresAt >= todayIso),
+    );
+
+    const matchedCampaign = !matchedCustom
+      ? allCampaigns.find(
+          (c) => c.enabled && c.promoCode && c.promoCode.toUpperCase() === normalizedCode,
+        )
+      : undefined;
+
+    const promoSource = matchedCustom
+      ? {
+          code: matchedCustom.code.trim().toUpperCase(),
+          label: matchedCustom.label,
+          discountType: matchedCustom.discountType,
+          discountValue: matchedCustom.discountValue,
+          freeAddonId: matchedCustom.freeAddonId,
+          minOrder: matchedCustom.minOrder,
+        }
+      : matchedCampaign
+        ? {
+            code: matchedCampaign.promoCode.trim().toUpperCase(),
+            label: matchedCampaign.promoLabel,
+            discountType: matchedCampaign.discountType,
+            discountValue: matchedCampaign.discountValue,
+            freeAddonId: matchedCampaign.freeAddonId,
+            minOrder: matchedCampaign.minOrder,
+          }
+        : null;
+
+    if (promoSource && subtotal >= promoSource.minOrder) {
+      appliedPromoCode = promoSource.code;
+      appliedPromoLabel = promoSource.label;
+      if (promoSource.discountType === 'percent') {
+        discountAmount = Math.round(((subtotal * promoSource.discountValue) / 100) / 1000) * 1000;
+      } else if (promoSource.discountType === 'fixed') {
+        discountAmount = Math.min(subtotal, promoSource.discountValue);
+      } else if (promoSource.discountType === 'free_addon') {
+        const targetAddon = addons.find((a) => a.id === promoSource.freeAddonId);
+        freeAddonName = targetAddon ? targetAddon.name : 'Dịch vụ tặng kèm';
+        const userSelectedThatAddon =
+          promoSource.freeAddonId && selectedAddonToggles.includes(promoSource.freeAddonId);
+        discountAmount = userSelectedThatAddon ? Math.min(subtotal, promoSource.discountValue) : 0;
+      }
+    }
+  }
+
+  const totalAmount = Math.max(0, subtotal - discountAmount);
+  const depositAmount = calculateDeposit(totalAmount);
+  const remainingAmount = Math.max(0, totalAmount - depositAmount);
+
+  // 4. Smart upsell hint for low-margin Solo Basic
+  let upsellHint: string | null = null;
+  if (pkg.id === 'solo-basic') {
+    upsellHint =
+      'Gợi ý tiết kiệm: Chỉ thêm 20.000đ lên gói Solo Plus để có thêm 15 phút chụp và +3 ảnh Retouch.';
+  } else if (
+    activeCampaign.promoCode &&
+    !appliedPromoCode &&
+    subtotal >= activeCampaign.minOrder &&
+    activeCampaign.discountValue > 0
+  ) {
+    upsellHint = `Đơn đủ điều kiện ưu đãi ${activeCampaign.shortName}: Áp ngay mã ${activeCampaign.promoCode} (${activeCampaign.promoLabel}).`;
+  }
+
+  return {
+    basePrice,
+    addonsTotal,
+    subtotal,
+    discountAmount,
+    appliedPromoCode,
+    appliedPromoLabel,
+    freeAddonName,
+    totalAmount,
+    depositAmount,
+    remainingAmount,
+    totalRetouchQuota: pkg.retouchCount + extraRetouchCount,
+    upsellHint,
+  };
+}
+
+/**
+ * Checks whether MM-DD lies inside [startMonthDay, endMonthDay], supporting year-wrap ranges like 12-20 -> 01-10.
+ */
+export function isMonthDayInRange(mmdd: string, start: string, end: string): boolean {
+  if (start <= end) {
+    return mmdd >= start && mmdd <= end;
+  }
+  // Wraps across New Year (e.g. 12-20 .. 02-10)
+  return mmdd >= start || mmdd <= end;
+}
+
+export function resolveActiveSeason(
+  campaigns: SeasonalCampaign[],
+  mode: 'auto' | 'manual',
+  manualSeasonId: SeasonId,
+  referenceDate: Date = new Date(),
+): SeasonalCampaign {
+  const defaultCampaign = campaigns.find((c) => c.id === 'default') ?? campaigns[0];
+
+  if (mode === 'manual') {
+    return campaigns.find((c) => c.id === manualSeasonId) ?? defaultCampaign;
+  }
+
+  const month = String(referenceDate.getMonth() + 1).padStart(2, '0');
+  const day = String(referenceDate.getDate()).padStart(2, '0');
+  const mmdd = `${month}-${day}`;
+
+  // Prioritize specific seasonal campaigns over 'default'
+  const seasonalMatches = campaigns.filter(
+    (c) => c.id !== 'default' && c.enabled && isMonthDayInRange(mmdd, c.startMonthDay, c.endMonthDay),
+  );
+
+  if (seasonalMatches.length > 0) {
+    // Prefer narrower date window when two festivals overlap (e.g. Valentine overlapping Tet window)
+    seasonalMatches.sort((a, b) => {
+      const spanA = estimateMonthDaySpan(a.startMonthDay, a.endMonthDay);
+      const spanB = estimateMonthDaySpan(b.startMonthDay, b.endMonthDay);
+      return spanA - spanB;
+    });
+    return seasonalMatches[0];
+  }
+
+  return defaultCampaign;
+}
+
+function estimateMonthDaySpan(start: string, end: string): number {
+  const toDayOfYear = (md: string) => {
+    const [m, d] = md.split('-').map(Number);
+    return (m - 1) * 31 + d;
+  };
+  const s = toDayOfYear(start);
+  const e = toDayOfYear(end);
+  return s <= e ? e - s : 372 - s + e;
+}
+
+export interface ResolvedSlotStatus {
+  slotId: TimeSlotId;
+  label: string;
+  timeRange: string;
+  state: 'available' | 'booked' | 'closed';
+  reason?: string;
+}
+
+export function resolveDaySlots(
+  dateStr: string,
+  profile: ScheduleProfile,
+  overrides: DateOverride[],
+  bookedSlots: BookedSlot[],
+): ResolvedSlotStatus[] {
+  const [y, m, d] = dateStr.split('-').map(Number);
+  const dateObj = new Date(y, m - 1, d);
+  const dayOfWeek = dateObj.getDay();
+
+  const override = overrides.find((o) => o.date === dateStr);
+  let openSlots: TimeSlotId[] = profile.weeklySlots[dayOfWeek] ?? [];
+  let closedReason = 'Trùng lịch học / nghỉ định kỳ';
+
+  if (override) {
+    if (override.mode === 'closed') {
+      openSlots = [];
+      closedReason = override.reason || 'Ngày khóa lịch';
+    } else if (override.mode === 'open_all') {
+      openSlots = ['morning', 'afternoon', 'evening'];
+    } else if (override.mode === 'custom') {
+      openSlots = override.enabledSlots;
+      closedReason = override.reason || 'Khóa ca riêng';
+    }
+  }
+
+  const activeBookingsOnDate = bookedSlots.filter(
+    (b) => b.date === dateStr && b.status !== 'cancelled',
+  );
+
+  return TIME_SLOTS.map((slot) => {
+    const isBooked = activeBookingsOnDate.some((b) => b.slotId === slot.id);
+    if (isBooked) {
+      return {
+        slotId: slot.id,
+        label: slot.label,
+        timeRange: slot.timeRange,
+        state: 'booked',
+        reason: 'Đã có khách đặt',
+      };
+    }
+    if (!openSlots.includes(slot.id)) {
+      return {
+        slotId: slot.id,
+        label: slot.label,
+        timeRange: slot.timeRange,
+        state: 'closed',
+        reason: closedReason,
+      };
+    }
+    return {
+      slotId: slot.id,
+      label: slot.label,
+      timeRange: slot.timeRange,
+      state: 'available',
+    };
+  });
+}
+
+export function buildVietQrUrl(
+  bank: BankConfig,
+  amount: number,
+  bookingCode: string,
+  prefix: 'COC' | 'TT' = 'COC',
+): string {
+  const safeAmount = Math.max(0, Math.round(amount));
+  const addInfo = encodeURIComponent(`${prefix} ${bookingCode}`);
+  const accountName = encodeURIComponent(bank.bankAccountName);
+  return `https://img.vietqr.io/image/${encodeURIComponent(bank.bankId)}-${encodeURIComponent(bank.bankAccount)}-compact2.png?amount=${safeAmount}&addInfo=${addInfo}&accountName=${accountName}`;
+}
+
+export function resolvePaymentQrUrl(
+  bank: BankConfig,
+  amount: number,
+  bookingCode: string,
+  prefix: 'COC' | 'TT' = 'COC',
+): string {
+  const customQr = bank.qrImageUrl?.trim();
+  if (customQr) {
+    return customQr;
+  }
+  return buildVietQrUrl(bank, amount, bookingCode, prefix);
+}
+
+export function generateBookingCode(date: Date = new Date()): string {
+  const yy = String(date.getFullYear()).slice(-2);
+  const mm = String(date.getMonth() + 1).padStart(2, '0');
+  const dd = String(date.getDate()).padStart(2, '0');
+  const rand = String(Math.floor(10 + Math.random() * 89));
+  return `NS${yy}${mm}${dd}${rand}`;
+}
+
+export function generatePin(): string {
+  return String(Math.floor(1000 + Math.random() * 9000));
+}
+
+export interface GallerySelectionSummary {
+  selectedCount: number;
+  includedCount: number;
+  extraBasicCount: number;
+  extraBeautyProCount: number;
+  beautyUpgradeInsideQuotaCount: number;
+  surchargeTotal: number;
+  retouchBriefText: string;
+}
+
+export function calculateGallerySelection(
+  photos: GalleryPhoto[],
+  retouchQuota: number,
+): GallerySelectionSummary {
+  const selected = photos.filter((p) => p.selected);
+  const selectedCount = selected.length;
+  const includedCount = Math.min(selectedCount, retouchQuota);
+
+  // Basic retouch inside quota is free; Beauty Pro inside quota costs +7.000đ upgrade (12k - 5k)
+  // Extra photos beyond quota cost +5.000đ (basic) or +12.000đ (beauty_pro)
+  let extraBasicCount = 0;
+  let extraBeautyProCount = 0;
+  let beautyUpgradeInsideQuotaCount = 0;
+  let surchargeTotal = 0;
+
+  selected.forEach((photo, idx) => {
+    const insideQuota = idx < retouchQuota;
+    if (insideQuota) {
+      if (photo.tier === 'beauty_pro') {
+        beautyUpgradeInsideQuotaCount += 1;
+        surchargeTotal += 7000;
+      }
+    } else {
+      if (photo.tier === 'beauty_pro') {
+        extraBeautyProCount += 1;
+        surchargeTotal += 12000;
+      } else {
+        extraBasicCount += 1;
+        surchargeTotal += 5000;
+      }
+    }
+  });
+
+  const lines = selected.map((p, i) => {
+    const tierLabel = p.tier === 'beauty_pro' ? 'Beauty Pro' : 'Cơ bản';
+    const tagsStr = p.tags.length > 0 ? `[${p.tags.join(', ')}]` : '[Mặc định Nostaldern]';
+    const noteStr = p.note.trim() ? ` — Ghi chú: ${p.note.trim()}` : '';
+    return `${i + 1}. ${p.rawFilename} (${tierLabel}) ${tagsStr}${noteStr}`;
+  });
+
+  return {
+    selectedCount,
+    includedCount,
+    extraBasicCount,
+    extraBeautyProCount,
+    beautyUpgradeInsideQuotaCount,
+    surchargeTotal,
+    retouchBriefText: lines.join('\n'),
+  };
+}
+
+export function generateRawFilterScripts(bookingCode: string, photos: GalleryPhoto[]): {
+  powershell: string;
+  python: string;
+} {
+  const selected = photos.filter((p) => p.selected);
+  const rawList = selected.map((p) => p.rawFilename);
+
+  const psFiles = rawList.map((f) => `"${f}"`).join(', ');
+  const powershell = `# Nostaldern RAW (.CR2) Filter Script — Đơn ${bookingCode}
+$SourceDir = ".\\RAW_Originals"
+$TargetDir = ".\\${bookingCode}_Selected_RAW"
+New-Item -ItemType Directory -Force -Path $TargetDir | Out-Null
+$Files = @(${psFiles})
+foreach ($f in $Files) {
+  $src = Join-Path $SourceDir $f
+  if (Test-Path $src) { Copy-Item $src -Destination $TargetDir; Write-Host "Copied $f" }
+  else { Write-Warning "Missing $f" }
+}`;
+
+  const pyFiles = rawList.map((f) => `    "${f}",`).join('\n');
+  const python = `# Nostaldern RAW (.CR2) Filter Script — Đơn ${bookingCode}
+import os, shutil
+
+SOURCE_DIR = "./RAW_Originals"
+TARGET_DIR = "./${bookingCode}_Selected_RAW"
+os.makedirs(TARGET_DIR, exist_ok=True)
+
+FILES = [
+${pyFiles}
+]
+
+for filename in FILES:
+    src = os.path.join(SOURCE_DIR, filename)
+    if os.path.exists(src):
+        shutil.copy2(src, os.path.join(TARGET_DIR, filename))
+        print(f"Copied {filename}")
+    else:
+        print(f"Missing {filename}")`;
+
+  return { powershell, python };
+}
+
+export function detectInAppBrowser(userAgent: string): string | null {
+  const ua = userAgent || '';
+  if (/Zalo/i.test(ua)) return 'Zalo';
+  if (/FBAN|FBAV|FB_IAB/i.test(ua)) return 'Facebook';
+  if (/Instagram/i.test(ua)) return 'Instagram';
+  if (/TikTok|BytedanceWebview|Musical_ly/i.test(ua)) return 'TikTok';
+  return null;
+}
+
+export function getUpcomingDates(startDate: Date, daysCount = 21): string[] {
+  const list: string[] = [];
+  for (let i = 0; i < daysCount; i += 1) {
+    const d = new Date(startDate.getFullYear(), startDate.getMonth(), startDate.getDate() + i);
+    const yyyy = d.getFullYear();
+    const mm = String(d.getMonth() + 1).padStart(2, '0');
+    const dd = String(d.getDate()).padStart(2, '0');
+    list.push(`${yyyy}-${mm}-${dd}`);
+  }
+  return list;
+}
+
+export function formatDateVi(dateStr: string): string {
+  const [y, m, d] = dateStr.split('-').map(Number);
+  const dt = new Date(y, m - 1, d);
+  const weekdays = ['CN', 'T2', 'T3', 'T4', 'T5', 'T6', 'T7'];
+  return `${weekdays[dt.getDay()]}, ${String(d).padStart(2, '0')}/${String(m).padStart(2, '0')}/${y}`;
+}

@@ -1,0 +1,261 @@
+{
+  "entities": {
+    "StudioSettings": {
+      "title": "StudioSettings",
+      "description": "Global Nostaldern studio settings including VietQR bank config, seasonal mode, and school-year weekly schedules.",
+      "type": "object",
+      "properties": {
+        "bankId": { "type": "string", "maxLength": 32 },
+        "bankName": { "type": "string", "maxLength": 80 },
+        "bankAccount": { "type": "string", "maxLength": 40 },
+        "bankAccountName": { "type": "string", "maxLength": 80 },
+        "qrImageUrl": { "type": "string", "maxLength": 500 },
+        "seasonMode": { "type": "string", "enum": ["auto", "manual"] },
+        "manualSeasonId": { "type": "string", "maxLength": 40 },
+        "activeProfileId": { "type": "string", "maxLength": 64 },
+        "scheduleProfiles": { "type": "array" },
+        "aiPersona": { "type": "object" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["bankId", "bankAccount", "bankAccountName", "seasonMode", "manualSeasonId", "activeProfileId", "scheduleProfiles"]
+    },
+    "SiteContent": {
+      "title": "SiteContent",
+      "description": "Admin-editable public website branding, contact details, hero cover URL, before/after comparison URLs, studio copy, and UI/UX settings.",
+      "type": "object",
+      "properties": {
+        "brandName": { "type": "string", "maxLength": 80 },
+        "brandSubtitle": { "type": "string", "maxLength": 120 },
+        "logoUrl": { "type": "string", "maxLength": 500 },
+        "zaloPhone": { "type": "string", "maxLength": 32 },
+        "zaloUrl": { "type": "string", "maxLength": 300 },
+        "tiktokHandle": { "type": "string", "maxLength": 64 },
+        "tiktokUrl": { "type": "string", "maxLength": 300 },
+        "region": { "type": "string", "maxLength": 160 },
+        "cameraGear": { "type": "string", "maxLength": 160 },
+        "heroCoverUrl": { "type": "string", "maxLength": 500 },
+        "heroCaption": { "type": "string", "maxLength": 160 },
+        "portfolioHeading": { "type": "string", "maxLength": 140 },
+        "portfolioSubheading": { "type": "string", "maxLength": 300 },
+        "beforeAfterTitle": { "type": "string", "maxLength": 140 },
+        "beforeAfterSubtitle": { "type": "string", "maxLength": 300 },
+        "beforeAfterExif": { "type": "string", "maxLength": 120 },
+        "beforeAfterRawUrl": { "type": "string", "maxLength": 500 },
+        "beforeAfterRetouchUrl": { "type": "string", "maxLength": 500 },
+        "aboutKicker": { "type": "string", "maxLength": 80 },
+        "aboutTitle": { "type": "string", "maxLength": 160 },
+        "aboutBody": { "type": "string", "maxLength": 800 },
+        "bookingTermsNote": { "type": "string", "maxLength": 600 },
+        "highlights": { "type": "array" },
+        "showSeasonalBanner": { "type": "boolean" },
+        "showPortfolio": { "type": "boolean" },
+        "bookingPaused": { "type": "boolean" },
+        "bookingPausedMessage": { "type": "string", "maxLength": 300 },
+        "heroHeadingFont": { "type": "string", "enum": ["editorial", "sans"] },
+        "heroHeadingSize": { "type": "string", "enum": ["compact", "default", "large"] },
+        "heroPrimaryCta": { "type": "string", "maxLength": 80 },
+        "heroSecondaryCta": { "type": "string", "maxLength": 80 },
+        "heroPlateTopRight": { "type": "string", "maxLength": 80 },
+        "heroPlateBottomLeft": { "type": "string", "maxLength": 80 },
+        "pricingHeading": { "type": "string", "maxLength": 140 },
+        "uiUx": { "type": "object" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["brandName", "zaloPhone", "region", "aboutTitle", "aboutBody"]
+    },
+    "PortfolioItem": {
+      "title": "PortfolioItem",
+      "description": "Real photography portfolio entry managed in Admin CMS.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 64, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "title": { "type": "string", "maxLength": 140 },
+        "category": { "type": "string", "enum": ["solo", "duo_squad", "school_yearbook", "sport_action", "photo_reels"] },
+        "categoryLabel": { "type": "string", "maxLength": 80 },
+        "exif": { "type": "string", "maxLength": 120 },
+        "location": { "type": "string", "maxLength": 140 },
+        "imageUrl": { "type": "string", "maxLength": 500 },
+        "aspect": { "type": "string", "enum": ["portrait", "landscape"] },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "title", "category", "categoryLabel", "exif", "location", "imageUrl", "aspect"]
+    },
+    "CustomPromoCode": {
+      "title": "CustomPromoCode",
+      "description": "Custom discount voucher created and toggled by Admin.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 64, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "code": { "type": "string", "maxLength": 32 },
+        "label": { "type": "string", "maxLength": 160 },
+        "discountType": { "type": "string", "enum": ["percent", "fixed", "free_addon"] },
+        "discountValue": { "type": "number" },
+        "freeAddonId": { "type": "string", "maxLength": 64 },
+        "minOrder": { "type": "number" },
+        "enabled": { "type": "boolean" },
+        "expiresAt": { "type": "string", "maxLength": 10 },
+        "note": { "type": "string", "maxLength": 200 },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "code", "label", "discountType", "discountValue", "minOrder", "enabled"]
+    },
+    "PhotoPackage": {
+      "title": "PhotoPackage",
+      "description": "Editable studio photography pricing package managed in Admin CMS.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 64, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "category": { "type": "string", "enum": ["solo", "duo_squad", "school_yearbook", "sport_action", "photo_reels"] },
+        "categoryLabel": { "type": "string", "maxLength": 80 },
+        "name": { "type": "string", "maxLength": 100 },
+        "badge": { "type": "string", "maxLength": 40 },
+        "duration": { "type": "string", "maxLength": 60 },
+        "retouchCount": { "type": "number" },
+        "price": { "type": "number" },
+        "isPerStudent": { "type": "boolean" },
+        "minTotal": { "type": "number" },
+        "minStudents": { "type": "number" },
+        "maxStudents": { "type": "number" },
+        "includesReels": { "type": "boolean" },
+        "includesFlash": { "type": "boolean" },
+        "description": { "type": "string", "maxLength": 300 },
+        "enabled": { "type": "boolean" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "category", "categoryLabel", "name", "duration", "retouchCount", "price", "description"]
+    },
+    "SeasonalCampaign": {
+      "title": "SeasonalCampaign",
+      "description": "Pre-built seasonal theme, date range, promotional coupon, and featured seasonal packages.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 40, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "name": { "type": "string", "maxLength": 80 },
+        "enabled": { "type": "boolean" },
+        "startMonthDay": { "type": "string", "maxLength": 5, "pattern": "^[0-1][0-9]-[0-3][0-9]$" },
+        "endMonthDay": { "type": "string", "maxLength": 5, "pattern": "^[0-1][0-9]-[0-3][0-9]$" },
+        "headline": { "type": "string", "maxLength": 160 },
+        "bannerText": { "type": "string", "maxLength": 200 },
+        "promoCode": { "type": "string", "maxLength": 32 },
+        "discountType": { "type": "string", "enum": ["percent", "fixed", "free_addon"] },
+        "discountValue": { "type": "number" },
+        "minOrder": { "type": "number" },
+        "heroImage": { "type": "string", "maxLength": 500 },
+        "accentSeason": { "type": "string", "maxLength": 32 },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "name", "enabled", "startMonthDay", "endMonthDay", "headline", "bannerText", "promoCode", "discountType", "discountValue", "minOrder"]
+    },
+    "DateOverride": {
+      "title": "DateOverride",
+      "description": "Per-date schedule override for locking exam days, opening holidays, or toggling specific time slots.",
+      "type": "object",
+      "properties": {
+        "date": { "type": "string", "maxLength": 10, "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$" },
+        "mode": { "type": "string", "enum": ["closed", "custom", "open_all"] },
+        "reason": { "type": "string", "maxLength": 120 },
+        "enabledSlots": { "type": "array" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["date", "mode", "reason", "enabledSlots"]
+    },
+    "BookedSlot": {
+      "title": "BookedSlot",
+      "description": "PII-free slot reservation record used to check schedule availability without exposing customer PII.",
+      "type": "object",
+      "properties": {
+        "bookingCode": { "type": "string", "maxLength": 32, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "date": { "type": "string", "maxLength": 10, "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$" },
+        "slotId": { "type": "string", "maxLength": 32 },
+        "status": { "type": "string", "enum": ["pending", "deposited", "shot", "selecting", "retouching", "delivered", "cancelled"] },
+        "ownerUid": { "type": "string", "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["bookingCode", "date", "slotId", "status", "ownerUid", "createdAt"]
+    },
+    "Booking": {
+      "title": "Booking",
+      "description": "Full studio booking order including customer contact info, quote breakdown, payment status, and frozen PDF agreement.",
+      "type": "object",
+      "properties": {
+        "bookingCode": { "type": "string", "maxLength": 32, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ownerUid": { "type": "string", "maxLength": 128 },
+        "customerName": { "type": "string", "maxLength": 100 },
+        "customerPhone": { "type": "string", "maxLength": 24 },
+        "location": { "type": "string", "maxLength": 200 },
+        "date": { "type": "string", "maxLength": 10 },
+        "slotId": { "type": "string", "maxLength": 32 },
+        "packageId": { "type": "string", "maxLength": 64 },
+        "packageName": { "type": "string", "maxLength": 100 },
+        "totalAmount": { "type": "number" },
+        "depositAmount": { "type": "number" },
+        "paidAmount": { "type": "number" },
+        "status": { "type": "string", "enum": ["pending", "deposited", "shot", "selecting", "retouching", "delivered", "cancelled"] },
+        "allowPortfolio": { "type": "boolean" },
+        "galleryPin": { "type": "string", "maxLength": 8 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["bookingCode", "ownerUid", "customerName", "customerPhone", "location", "date", "slotId", "packageId", "packageName", "totalAmount", "depositAmount", "paidAmount", "status", "allowPortfolio", "galleryPin", "createdAt", "updatedAt"]
+    },
+    "Gallery": {
+      "title": "Gallery",
+      "description": "2-way client photo gallery with Drive folder bridge, preview selection notes, and final delivery unlock.",
+      "type": "object",
+      "properties": {
+        "bookingCode": { "type": "string", "maxLength": 32, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ownerUid": { "type": "string", "maxLength": 128 },
+        "pin": { "type": "string", "maxLength": 8 },
+        "driveFolderUrl": { "type": "string", "maxLength": 300 },
+        "retouchQuota": { "type": "number" },
+        "selectionLocked": { "type": "boolean" },
+        "balancePaid": { "type": "boolean" },
+        "photos": { "type": "array" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["bookingCode", "ownerUid", "pin", "driveFolderUrl", "retouchQuota", "selectionLocked", "balancePaid", "photos", "updatedAt"]
+    }
+  },
+  "firestore": {
+    "/studio_settings/{settingId}": {
+      "schema": { "$ref": "#/entities/StudioSettings" },
+      "description": "Singleton studio settings document (main) with public read and admin-only write."
+    },
+    "/site_content/{docId}": {
+      "schema": { "$ref": "#/entities/SiteContent" },
+      "description": "Singleton public website branding, copy, and cover photo URLs edited by Admin."
+    },
+    "/portfolio_items/{itemId}": {
+      "schema": { "$ref": "#/entities/PortfolioItem" },
+      "description": "Real photography portfolio items curated by Admin."
+    },
+    "/promo_codes/{promoId}": {
+      "schema": { "$ref": "#/entities/CustomPromoCode" },
+      "description": "Custom discount vouchers created by Admin."
+    },
+    "/packages/{packageId}": {
+      "schema": { "$ref": "#/entities/PhotoPackage" },
+      "description": "Editable pricing packages managed in Admin."
+    },
+    "/seasonal_campaigns/{seasonId}": {
+      "schema": { "$ref": "#/entities/SeasonalCampaign" },
+      "description": "7 seasonal holiday themes and promotion rules."
+    },
+    "/date_overrides/{dateStr}": {
+      "schema": { "$ref": "#/entities/DateOverride" },
+      "description": "Per-date calendar availability overrides."
+    },
+    "/booked_slots/{bookingCode}": {
+      "schema": { "$ref": "#/entities/BookedSlot" },
+      "description": "PII-free booked slot index for calendar collision prevention."
+    },
+    "/bookings/{bookingCode}": {
+      "schema": { "$ref": "#/entities/Booking" },
+      "description": "Customer bookings with strict PII protection (owner or admin only)."
+    },
+    "/galleries/{bookingCode}": {
+      "schema": { "$ref": "#/entities/Gallery" },
+      "description": "2-way client galleries for photo selection and final delivery."
+    }
+  }
+}

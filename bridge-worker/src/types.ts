@@ -1,0 +1,56 @@
+export interface WorkerEnv {
+  // Google Drive 5 TB OAuth credentials (set via `wrangler secret put`)
+  GOOGLE_OAUTH_CLIENT_ID: string;
+  GOOGLE_OAUTH_CLIENT_SECRET: string;
+  GOOGLE_OAUTH_REFRESH_TOKEN: string;
+
+  // Firebase Service Account credentials (set via `wrangler secret put`)
+  FIREBASE_PROJECT_ID: string;
+  FIREBASE_CLIENT_EMAIL: string;
+  FIREBASE_PRIVATE_KEY: string;
+
+  // Security secrets (set via `wrangler secret put`)
+  ADMIN_UPLOAD_KEY: string;
+  WEBHOOK_SECRET: string;
+  PAYOS_CHECKSUM_KEY?: string;
+
+  // Non-secret config vars (defined in wrangler.toml)
+  ALLOWED_ORIGINS?: string;
+  DRIVE_ROOT_FOLDER_NAME?: string;
+}
+
+export type DriveFolderKind = 'raw' | 'retouch';
+
+export interface DriveFolderTree {
+  rootFolderId: string;
+  rawFolderId: string;
+  retouchFolderId: string;
+  driveFolderUrl: string;
+  folderName: string;
+}
+
+export interface StoredGalleryPhoto {
+  id: string;
+  filename: string;
+  rawFilename: string;
+  previewUrl: string;
+  finalUrl: string;
+  selected: boolean;
+  tier: 'basic' | 'beauty_pro';
+  tags: string[];
+  note: string;
+  driveFileId: string;
+  folderType: DriveFolderKind;
+  mimeType: string;
+  sizeBytes: number;
+  uploadedAtIso: string;
+}
+
+export interface ParsedPaymentWebhook {
+  provider: 'sepay' | 'payos' | 'generic';
+  bookingCode: string;
+  amount: number;
+  bankRef: string;
+  kind: 'deposit' | 'balance';
+  rawContent: string;
+}

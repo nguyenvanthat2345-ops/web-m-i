@@ -1,0 +1,236 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {
+  DEFAULT_DATE_OVERRIDES,
+  DEFAULT_SCHEDULE_PROFILES,
+  DEFAULT_SEASONAL_CAMPAIGNS,
+  DEFAULT_STUDIO_SETTINGS,
+  PACKAGES,
+} from '../data/catalog';
+import { CustomPromoCode, GalleryPhoto } from '../types/studio';
+import { normalizeImageUrl } from './mediaHelper';
+import {
+  buildVietQrUrl,
+  calculateDeposit,
+  calculateGallerySelection,
+  calculateQuote,
+  detectInAppBrowser,
+  generateRawFilterScripts,
+  resolveActiveSeason,
+  resolveDaySlots,
+  resolvePaymentQrUrl,
+} from './studioLogic';
+
+test('calculateDeposit applies 20k rule under 120k and 30% rounded to nearest 1k at >= 120k', () => {
+  assert.equal(calculateDeposit(49000), 20000);
+  assert.equal(calculateDeposit(119000), 20000);
+  assert.equal(calculateDeposit(120000), 36000);
+  assert.equal(calculateDeposit(129000), 39000); // 38700 -> 39000
+  assert.equal(calculateDeposit(525000), 158000); // 157500 -> 158000
+  assert.equal(calculateDeposit(0), 0);
+});
+
+test('calculateQuote handles Class Yearbook per-student pricing, add-ons, and seasonal percent coupon', () => {
+  const yearbookPkg = PACKAGES.find((p) => p.id === 'class-yearbook')!;
+  const tetCampaign = DEFAULT_SEASONAL_CAMPAIGNS.find((c) => c.id === 'tet')!;
+
+  const q = calculateQuote({
+    pkg: yearbookPkg,
+    studentCount: 30, // 30 * 15000 = 450000
+    selectedAddonToggles: ['full-color-preset'], // +35000 -> 485000
+    addonQuantities: { 'extra-time': 1 }, // +20000 -> 505000
+    distanceTier: 'mid', // +20000 -> 525000
+    promoCodeInput: 'tet2026', // 10% off -> -53000 -> 472000
+    activeCampaign: tetCampaign,
+    allCampaigns: DEFAULT_SEASONAL_CAMPAIGNS,
+  });
+
+  assert.equal(q.basePrice, 450000);
+  assert.equal(q.addonsTotal, 75000);
+  assert.equal(q.subtotal, 525000);
+  assert.equal(q.discountAmount, 53000);
+  assert.equal(q.totalAmount, 472000);
+  assert.equal(q.depositAmount, 142000);
+  assert.equal(q.appliedPromoCode, 'TET2026');
+});
+
+test('calculateQuote supports Admin custom promo codes (fixed, percent, disabled, minOrder)', () => {
+  const soloPlus = PACKAGES.find((p) => p.id === 'solo-plus')!; // 69,000
+  const defaultCampaign = DEFAULT_SEASONAL_CAMPAIGNS.find((c) => c.id === 'default')!;
+
+  const customPromos: CustomPromoCode[] = [
+    {
+      id: 'p1',
+      code: 'BANTHAN20',
+      label: 'Giảm 20k bạn thân',
+      discountType: 'fixed',
+      discountValue: 20000,
+      minOrder: 60000,
+      enabled: true,
+    },
+    {
+      id: 'p2',
+      code: 'OFFCODE',
+      label: 'Đã tắt',
+      discountType: 'percent',
+      discountValue: 50,
+      minOrder: 0,
+      enabled: false,
+    },
+  ];
+
+  const qValid = calculateQuote({
+    pkg: soloPlus,
+    studentCount: 1,
+    selectedAddonToggles: [],
+    addonQuantities: {},
+    distanceTier: 'none',
+    promoCodeInput: 'banthan20',
+    activeCampaign: defaultCampaign,
+    allCampaigns: DEFAULT_SEASONAL_CAMPAIGNS,
+    customPromos,
+  });
+  assert.equal(qValid.appliedPromoCode, 'BANTHAN20');
+  assert.equal(qValid.discountAmount, 20000);
+  assert.equal(qValid.totalAmount, 49000);
+  assert.equal(qValid.depositAmount, 20000);
+
+  const qDisabled = calculateQuote({
+    pkg: soloPlus,
+    studentCount: 1,
+    selectedAddonToggles: [],
+    addonQuantities: {},
+    distanceTier: 'none',
+    promoCodeInput: 'OFFCODE',
+    activeCampaign: defaultCampaign,
+    allCampaigns: DEFAULT_SEASONAL_CAMPAIGNS,
+    customPromos,
+  });
+  assert.equal(qDisabled.appliedPromoCode, null);
+  assert.equal(qDisabled.discountAmount, 0);
+});
+
+test('calculateQuote grants free Fast Delivery addon with NOEL2026 code', () => {
+  const duoPkg = PACKAGES.find((p) => p.id === 'duo-pack')!;
+  const xmasCampaign = DEFAULT_SEASONAL_CAMPAIGNS.find((c) => c.id === 'christmas')!;
+
+  const q = calculateQuote({
+    pkg: duoPkg, // 79000
+    studentCount: 2,
+    selectedAddonToggles: ['fast-delivery'], // +25000 -> 104000
+    addonQuantities: {},
+    distanceTier: 'none',
+    promoCodeInput: 'NOEL2026',
+    activeCampaign: xmasCampaign,
+    allCampaigns: DEFAULT_SEASONAL_CAMPAIGNS,
+  });
+
+  assert.equal(q.subtotal, 104000);
+  assert.equal(q.discountAmount, 25000);
+  assert.equal(q.totalAmount, 79000);
+  assert.equal(q.depositAmount, 20000);
+});
+
+test('resolveActiveSeason auto-detects seasonal campaigns by date and respects manual override', () => {
+  const dec12 = new Date(2026, 11, 12); // Dec 12 -> Christmas
+  assert.equal(resolveActiveSeason(DEFAULT_SEASONAL_CAMPAIGNS, 'auto', 'default', dec12).id, 'christmas');
+
+  const jan20 = new Date(2026, 0, 20); // Jan 20 -> Tet
+  assert.equal(resolveActiveSeason(DEFAULT_SEASONAL_CAMPAIGNS, 'auto', 'default', jan20).id, 'tet');
+
+  const feb14 = new Date(2026, 1, 14); // Feb 14 -> Valentine (narrower window than Tet!)
+  assert.equal(resolveActiveSeason(DEFAULT_SEASONAL_CAMPAIGNS, 'auto', 'default', feb14).id, 'valentine');
+
+  const mar08 = new Date(2026, 2, 8); // Mar 8 -> 8/3
+  assert.equal(resolveActiveSeason(DEFAULT_SEASONAL_CAMPAIGNS, 'auto', 'default', mar08).id, 'womens_day');
+
+  const may10 = new Date(2026, 4, 10); // May 10 -> Yearbook
+  assert.equal(resolveActiveSeason(DEFAULT_SEASONAL_CAMPAIGNS, 'auto', 'default', may10).id, 'yearbook');
+
+  const nov20 = new Date(2026, 10, 20); // Nov 20 -> 20/11
+  assert.equal(resolveActiveSeason(DEFAULT_SEASONAL_CAMPAIGNS, 'auto', 'default', nov20).id, 'teachers_day');
+
+  const aug15 = new Date(2026, 7, 15); // Aug 15 -> Default
+  assert.equal(resolveActiveSeason(DEFAULT_SEASONAL_CAMPAIGNS, 'auto', 'default', aug15).id, 'default');
+
+  // Manual override
+  assert.equal(resolveActiveSeason(DEFAULT_SEASONAL_CAMPAIGNS, 'manual', 'tet', dec12).id, 'tet');
+});
+
+test('resolveDaySlots applies active school-year weekly profile, date overrides, and booked collisions', () => {
+  const schoolProfile = DEFAULT_SCHEDULE_PROFILES[0]; // Sat/Sun all day, Mon-Thu afternoon only
+  const monday = '2026-12-14'; // Monday
+  const sunday = '2026-12-13'; // Sunday
+  const examFriday = '2026-12-18'; // Closed override
+
+  const booked = [
+    { bookingCode: 'NS1', date: sunday, slotId: 'evening' as const, status: 'deposited' as const, ownerUid: 'u1' },
+  ];
+
+  const mondaySlots = resolveDaySlots(monday, schoolProfile, DEFAULT_DATE_OVERRIDES, booked);
+  assert.equal(mondaySlots.find((s) => s.slotId === 'morning')?.state, 'closed');
+  assert.equal(mondaySlots.find((s) => s.slotId === 'afternoon')?.state, 'available');
+  assert.equal(mondaySlots.find((s) => s.slotId === 'evening')?.state, 'closed');
+
+  const sundaySlots = resolveDaySlots(sunday, schoolProfile, DEFAULT_DATE_OVERRIDES, booked);
+  assert.equal(sundaySlots.find((s) => s.slotId === 'morning')?.state, 'available');
+  assert.equal(sundaySlots.find((s) => s.slotId === 'evening')?.state, 'booked');
+
+  const examSlots = resolveDaySlots(examFriday, schoolProfile, DEFAULT_DATE_OVERRIDES, booked);
+  assert.equal(examSlots.every((s) => s.state === 'closed'), true);
+});
+
+test('calculateGallerySelection computes extra retouch surcharge and generates RAW .CR2 scripts', () => {
+  const demoPhotos: GalleryPhoto[] = [
+    { id: '1', filename: 'IMG_6041.JPG', rawFilename: 'IMG_6041.CR2', previewUrl: '', finalUrl: '', selected: true, tier: 'basic', tags: ['Mịn da nhẹ'], note: '' },
+    { id: '2', filename: 'IMG_6054.JPG', rawFilename: 'IMG_6054.CR2', previewUrl: '', finalUrl: '', selected: true, tier: 'basic', tags: [], note: '' },
+    { id: '3', filename: 'IMG_6068.JPG', rawFilename: 'IMG_6068.CR2', previewUrl: '', finalUrl: '', selected: true, tier: 'basic', tags: [], note: '' },
+    { id: '4', filename: 'IMG_6082.JPG', rawFilename: 'IMG_6082.CR2', previewUrl: '', finalUrl: '', selected: true, tier: 'beauty_pro', tags: ['Xóa vật thừa'], note: '' },
+  ];
+  const summary = calculateGallerySelection(demoPhotos, 3);
+  assert.equal(summary.selectedCount, 4);
+  assert.equal(summary.includedCount, 3);
+  assert.equal(summary.extraBeautyProCount, 1);
+  assert.equal(summary.surchargeTotal, 12000);
+  assert.ok(summary.retouchBriefText.includes('IMG_6082.CR2'));
+
+  const scripts = generateRawFilterScripts('NS261201', demoPhotos);
+  assert.ok(scripts.powershell.includes('IMG_6041.CR2'));
+  assert.ok(scripts.python.includes('IMG_6082.CR2'));
+});
+
+test('normalizeImageUrl converts Google Drive share links into direct embeddable image URLs', () => {
+  assert.equal(
+    normalizeImageUrl('https://drive.google.com/file/d/1AbCdEfGhIjKlMnOpQrStUvWxYz/view?usp=sharing'),
+    'https://lh3.googleusercontent.com/d/1AbCdEfGhIjKlMnOpQrStUvWxYz',
+  );
+  assert.equal(
+    normalizeImageUrl('https://drive.google.com/open?id=9876543210_abc'),
+    'https://lh3.googleusercontent.com/d/9876543210_abc',
+  );
+  assert.equal(
+    normalizeImageUrl('https://example.com/photo.jpg'),
+    'https://example.com/photo.jpg',
+  );
+});
+
+test('buildVietQrUrl, resolvePaymentQrUrl and detectInAppBrowser produce valid outputs', () => {
+  const url = buildVietQrUrl(DEFAULT_STUDIO_SETTINGS.bank, 39000, 'NS261209', 'COC');
+  assert.ok(url.includes('img.vietqr.io/image/970454-99ZP26308M81220299-compact2.png'));
+  assert.ok(url.includes('amount=39000'));
+  assert.ok(url.includes('COC%20NS261209'));
+
+  const resolvedCustom = resolvePaymentQrUrl(DEFAULT_STUDIO_SETTINGS.bank, 39000, 'NS261209', 'COC');
+  assert.equal(resolvedCustom, '/assets/aistudio/tknh_4643ae47.jpg');
+
+  const resolvedFallback = resolvePaymentQrUrl(
+    { ...DEFAULT_STUDIO_SETTINGS.bank, qrImageUrl: '' },
+    39000,
+    'NS261209',
+    'COC',
+  );
+  assert.equal(resolvedFallback, url);
+
+  assert.equal(detectInAppBrowser('Mozilla/5.0 Zalo/24.0'), 'Zalo');
+  assert.equal(detectInAppBrowser('Mozilla/5.0 Chrome/120.0'), null);
+});
