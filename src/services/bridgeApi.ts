@@ -33,10 +33,19 @@ let runtimeAdminKeyOverride = '';
 
 export function normalizeWorkerBaseUrl(rawUrl: string | undefined | null): string {
   const trimmed = (rawUrl || '').trim();
-  if (!trimmed) return '';
+  if (!trimmed || /\s/.test(trimmed)) return '';
+  const withScheme = /^https?:\/\//i.test(trimmed)
+    ? trimmed
+    : trimmed.includes('.') || trimmed.startsWith('localhost')
+      ? `https://${trimmed}`
+      : '';
+  if (!withScheme) return '';
   try {
-    const parsed = new URL(trimmed);
+    const parsed = new URL(withScheme);
     if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return '';
+    if (!parsed.hostname || (!parsed.hostname.includes('.') && parsed.hostname !== 'localhost')) {
+      return '';
+    }
     return `${parsed.origin}${parsed.pathname}`.replace(/\/+$/, '');
   } catch {
     return '';

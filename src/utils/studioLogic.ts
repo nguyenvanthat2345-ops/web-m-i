@@ -1,5 +1,5 @@
-import { ADDONS, TIME_SLOTS } from '../data/catalog';
-import {
+import { ADDONS, TIME_SLOTS } from '../data/catalog.ts';
+import type {
   BankConfig,
   BookedSlot,
   DateOverride,
@@ -10,7 +10,7 @@ import {
   SeasonalCampaign,
   SeasonId,
   TimeSlotId,
-} from '../types/studio';
+} from '../types/studio.ts';
 
 export function formatVnd(amount: number): string {
   const safe = Math.max(0, Math.round(amount));

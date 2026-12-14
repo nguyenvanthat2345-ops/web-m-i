@@ -7,8 +7,8 @@ import path from 'path';
 import { fileURLToPath } from 'url';
 import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
 import type { Content, FunctionDeclaration } from '@google/genai';
-import { ADDONS, ADMIN_EMAIL, DEFAULT_CUSTOM_PROMOS, DEFAULT_SEASONAL_CAMPAIGNS, PACKAGES } from './src/data/catalog';
-import { calculateQuote } from './src/utils/studioLogic';
+import { ADDONS, ADMIN_EMAIL, DEFAULT_CUSTOM_PROMOS, DEFAULT_SEASONAL_CAMPAIGNS, PACKAGES } from './src/data/catalog.ts';
+import { calculateQuote } from './src/utils/studioLogic.ts';
 
 const ROOT_DIR = path.dirname(fileURLToPath(import.meta.url));
 const ENV_FILE_PATH = path.resolve(ROOT_DIR, '.env');

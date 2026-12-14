@@ -1,5 +1,5 @@
-import { DEFAULT_AI_PERSONA } from '../types/ai';
-import {
+import { DEFAULT_AI_PERSONA } from '../types/ai.ts';
+import type {
   AddonItem,
   BookingRecord,
   CustomPromoCode,
@@ -13,7 +13,7 @@ import {
   StudioSettings,
   TimeSlotDef,
   UiUxConfig,
-} from '../types/studio';
+} from '../types/studio.ts';
 
 export const BRAND_LOGO_URL = '/assets/aistudio/logo_f1f774b8.png';
 export const DEFAULT_HERO_SHOWCASE_URL = '/assets/showcase/hero_courtyard_portrait.jpg';
