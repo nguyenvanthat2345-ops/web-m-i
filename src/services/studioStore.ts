@@ -60,12 +60,26 @@ const STORAGE_KEYS = {
 const DELETED_AI_IMAGE_RE =
   /(\/src\/assets\/images\/|\/assets\/showcase\/|hero_courtyard_portrait|portfolio_duo_cafe|portfolio_school_sport|portfolio_solo_aodai)/i;
 
+const LEGACY_AI_PORTFOLIO_TITLES = new Set([
+  'nắng chiều áo dài bên tường vàng',
+  'buổi chiều đôi bạn thân góc cửa sổ',
+  'tan học & giải đấu sân trường hoàng hôn',
+  'hành lang giờ tan trường nắng vàng',
+]);
+
 function stripDeletedAiPath(url?: string): string {
   if (!url) return '';
   if (DELETED_AI_IMAGE_RE.test(url)) {
     return '';
   }
   return url;
+}
+
+function isLegacyAiPortfolioItem(item: { title?: unknown; imageUrl?: unknown }): boolean {
+  const url = typeof item.imageUrl === 'string' ? item.imageUrl.trim() : '';
+  if (!url || DELETED_AI_IMAGE_RE.test(url)) return true;
+  const title = typeof item.title === 'string' ? item.title.trim().toLowerCase() : '';
+  return LEGACY_AI_PORTFOLIO_TITLES.has(title);
 }
 
 const LEGACY_DEMO_CODES = new Set(['NS261201', 'NS261202', 'NS261203']);
@@ -219,7 +233,7 @@ export function loadLocalState(): LocalStudioState {
   const siteContent = sanitizeLegacySiteContent(rawSite);
 
   const portfolio = readLocal<PortfolioItem[]>(STORAGE_KEYS.portfolio, PORTFOLIO_ITEMS).filter(
-    (item) => !DELETED_AI_IMAGE_RE.test(item.imageUrl || ''),
+    (item) => !isLegacyAiPortfolioItem(item),
   );
 
   const packages = readLocal<PhotoPackage[]>(STORAGE_KEYS.packages, PACKAGES).map((pkg) =>
@@ -442,6 +456,9 @@ export async function fetchPublicStudioData(): Promise<{
           const list: PortfolioItem[] = [];
           portSnap.forEach((d) => {
             const data = d.data();
+            if (isLegacyAiPortfolioItem({ title: data.title, imageUrl: data.imageUrl })) {
+              return;
+            }
             const url = stripDeletedAiPath(data.imageUrl);
             if (url) {
               list.push({
