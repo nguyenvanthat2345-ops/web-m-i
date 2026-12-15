@@ -260,8 +260,10 @@ export function resolveDaySlots(
     }
   }
 
+  // Only deposit-confirmed or further-progressed bookings lock public calendar slots
+  // (prevents unauthenticated/spam unpaid pending bookings from DoS-ing the studio schedule).
   const activeBookingsOnDate = bookedSlots.filter(
-    (b) => b.date === dateStr && b.status !== 'cancelled',
+    (b) => b.date === dateStr && b.status !== 'cancelled' && b.status !== 'pending',
   );
 
   return TIME_SLOTS.map((slot) => {

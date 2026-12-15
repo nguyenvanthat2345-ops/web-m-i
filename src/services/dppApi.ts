@@ -36,7 +36,7 @@ async function buildAdminHeaders(): Promise<Record<string, string>> {
     if (user) {
       const token = await user.getIdToken();
       if (token) {
-        headers.Authorization = `Bearer ${token}`;
+        headers['X-Firebase-Id-Token'] = token;
       }
     }
   } catch {

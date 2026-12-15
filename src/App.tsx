@@ -106,6 +106,11 @@ export default function App() {
     return window.location.pathname;
   }, []);
 
+  const currentHostname = useMemo(() => {
+    if (typeof window === 'undefined') return '';
+    return window.location.hostname;
+  }, []);
+
   const modeConfig = useMemo(
     () =>
       resolveAppModeConfig(
@@ -113,8 +118,9 @@ export default function App() {
         import.meta.env.PROD,
         urlParams,
         currentPathname,
+        currentHostname,
       ),
-    [urlParams, currentPathname],
+    [urlParams, currentPathname, currentHostname],
   );
 
   const initialRoute: AppRoute = resolveInitialRoute(modeConfig, urlParams, currentPathname);
@@ -681,15 +687,33 @@ export default function App() {
       )}
 
       {!showingDesktopAdmin ? (
-        <Navbar
-          activeRoute={route}
-          brandName={siteContent.brandName}
-          logoUrl={siteContent.logoUrl}
-          chatUnreadCount={customerUnreadChat}
-          sticky={uiUx.stickyNavbar}
-          buttonStyle={uiUx.buttonStyle}
-          onNavigate={handleNavigate}
-        />
+        <>
+          {modeConfig.isDesktopAdminShell && (
+            <div className="border-b border-hairline bg-surface px-4 py-2 text-xs text-ink">
+              <div className="mx-auto flex max-w-6xl items-center justify-between gap-3">
+                <span className="font-mono-num text-ink-secondary">
+                  Đang xem trước giao diện khách hàng
+                </span>
+                <button
+                  type="button"
+                  onClick={() => handleNavigate('admin')}
+                  className="rounded-lg bg-season px-3 py-1 font-semibold text-[var(--accent-on)] transition-opacity hover:opacity-90"
+                >
+                  Quay lại Admin
+                </button>
+              </div>
+            </div>
+          )}
+          <Navbar
+            activeRoute={route}
+            brandName={siteContent.brandName}
+            logoUrl={siteContent.logoUrl}
+            chatUnreadCount={customerUnreadChat}
+            sticky={uiUx.stickyNavbar}
+            buttonStyle={uiUx.buttonStyle}
+            onNavigate={handleNavigate}
+          />
+        </>
       ) : (
         <header className="sticky top-0 z-40 border-b border-hairline bg-surface/95 backdrop-blur-sm">
           <div className="mx-auto flex max-w-[1440px] items-center justify-between gap-4 px-4 py-3 sm:px-6">
@@ -701,7 +725,7 @@ export default function App() {
                 className="h-7 w-7 shrink-0 rounded-full border border-hairline bg-white object-cover"
               />
               <span className="font-mono-num truncate text-sm font-bold tracking-tight text-ink">
-                {siteContent.brandName} · Admin Desktop Studio
+                {siteContent.brandName} · Admin Studio
               </span>
             </div>
             <div className="flex shrink-0 items-center gap-3 text-xs text-ink-muted">
@@ -711,6 +735,13 @@ export default function App() {
                   Đang ngoại tuyến
                 </span>
               )}
+              <button
+                type="button"
+                onClick={() => handleNavigate('home', 'top')}
+                className="rounded-lg border border-hairline bg-canvas px-2.5 py-1 font-medium text-ink transition-colors hover:bg-subtle"
+              >
+                Xem web khách
+              </button>
               <span className="hidden font-mono-num sm:inline">Firebase: nostaldern-drive</span>
             </div>
           </div>

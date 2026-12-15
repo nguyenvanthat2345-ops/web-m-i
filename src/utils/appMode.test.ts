@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
+  isGoogleAdminPlatformHost,
   normalizeBuildMode,
   resolveAppModeConfig,
   resolveInitialRoute,
@@ -58,4 +59,25 @@ test('hybrid cloud build serves public home by default and unlocks hidden Admin 
   const viaPath = resolveAppModeConfig('hybrid', true, new URLSearchParams(), '/admin-studio');
   assert.equal(viaPath.isDesktopAdminShell, true);
   assert.equal(resolveInitialRoute(viaPath, new URLSearchParams(), '/admin-studio'), 'admin');
+});
+
+test('Google platform hosts always boot straight into Admin Studio while Render stays public customer web', () => {
+  const googleDevHost = 'ais-dev-kystg4c7zdg76sjxdwej65-1025333949761.asia-southeast1.run.app';
+  const googlePreHost = 'ais-pre-kystg4c7zdg76sjxdwej65-1025333949761.asia-southeast1.run.app';
+  const firebaseHost = 'nostaldern-drive.web.app';
+  const renderHost = 'nostaldern-studio.onrender.com';
+
+  assert.equal(isGoogleAdminPlatformHost(googleDevHost), true);
+  assert.equal(isGoogleAdminPlatformHost(googlePreHost), true);
+  assert.equal(isGoogleAdminPlatformHost(firebaseHost), true);
+  assert.equal(isGoogleAdminPlatformHost(renderHost), false);
+
+  const googleCfg = resolveAppModeConfig('public', true, new URLSearchParams(), '/', googlePreHost);
+  assert.equal(googleCfg.isDesktopAdminShell, true);
+  assert.equal(googleCfg.adminAllowed, true);
+  assert.equal(resolveInitialRoute(googleCfg, new URLSearchParams(), '/'), 'admin');
+
+  const renderCfg = resolveAppModeConfig('hybrid', true, new URLSearchParams(), '/', renderHost);
+  assert.equal(renderCfg.isDesktopAdminShell, false);
+  assert.equal(resolveInitialRoute(renderCfg, new URLSearchParams(), '/'), 'home');
 });

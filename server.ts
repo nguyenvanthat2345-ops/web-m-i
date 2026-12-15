@@ -45,9 +45,9 @@ const GOOGLE_CERTS_URL =
 let cachedGoogleCerts: Record<string, string> = {};
 let cachedCertsExpiresAt = 0;
 
-async function getGooglePublicCerts(): Promise<Record<string, string>> {
+async function getGooglePublicCerts(forceRefresh = false): Promise<Record<string, string>> {
   const now = Date.now();
-  if (now < cachedCertsExpiresAt && Object.keys(cachedGoogleCerts).length > 0) {
+  if (!forceRefresh && now < cachedCertsExpiresAt && Object.keys(cachedGoogleCerts).length > 0) {
     return cachedGoogleCerts;
   }
   const response = await fetch(GOOGLE_CERTS_URL);
@@ -78,17 +78,28 @@ function isLoopbackRequest(req: Request): boolean {
   return remote === '127.0.0.1' || remote === '::1';
 }
 
+function extractFirebaseIdToken(req: Request): string {
+  const customHeader = req.headers['x-firebase-id-token'];
+  if (typeof customHeader === 'string' && customHeader.trim()) {
+    return customHeader.trim();
+  }
+  const authHeader = req.headers.authorization || '';
+  if (authHeader.startsWith('Bearer ')) {
+    return authHeader.slice(7).trim();
+  }
+  return '';
+}
+
 async function verifyFirebaseAdminBearer(req: Request): Promise<{ ok: boolean; email?: string }> {
   // Desktop Admin local shell running strictly on 127.0.0.1 / ::1
   if (process.env.VITE_APP_MODE === 'admin' && isLoopbackRequest(req)) {
     return { ok: true, email: ADMIN_EMAIL };
   }
 
-  const authHeader = req.headers.authorization || '';
-  if (!authHeader.startsWith('Bearer ')) {
+  const token = extractFirebaseIdToken(req);
+  if (!token) {
     return { ok: false };
   }
-  const token = authHeader.slice(7).trim();
   const parts = token.split('.');
   if (parts.length !== 3 || !FIREBASE_PROJECT_ID) {
     return { ok: false };
@@ -133,8 +144,13 @@ async function verifyFirebaseAdminBearer(req: Request): Promise<{ ok: boolean; e
   }
 
   try {
-    const certs = await getGooglePublicCerts();
-    const cert = certs[header.kid];
+    let certs = await getGooglePublicCerts(false);
+    let cert = certs[header.kid];
+    if (!cert) {
+      // Handle Google public signing key rotation cleanly
+      certs = await getGooglePublicCerts(true);
+      cert = certs[header.kid];
+    }
     if (!cert) return { ok: false };
 
     const verifier = crypto.createVerify('RSA-SHA256');
@@ -149,14 +165,41 @@ async function verifyFirebaseAdminBearer(req: Request): Promise<{ ok: boolean; e
   }
 }
 
+function normalizeHostPort(raw: string): string {
+  return raw.trim().toLowerCase().replace(/:(80|443)$/, '');
+}
+
+function getConfiguredAppHost(): string {
+  const raw = (process.env.APP_URL || '').trim();
+  if (!raw) return '';
+  try {
+    return normalizeHostPort(new URL(raw).host);
+  } catch {
+    return '';
+  }
+}
+
 function sameOriginApiGuard(req: Request, res: Response, next: NextFunction): void {
+  const secFetchSite = (req.headers['sec-fetch-site'] || '').toString().trim().toLowerCase();
+  if (secFetchSite === 'cross-site') {
+    res.status(403).json({ error: 'Yêu cầu cross-site không hợp lệ bị từ chối.' });
+    return;
+  }
+
   const origin = req.headers.origin;
-  const host = (req.headers['x-forwarded-host'] || req.headers.host || '').toString().split(',')[0]?.trim().toLowerCase();
+  const hostRaw = (req.headers['x-forwarded-host'] || req.headers.host || '')
+    .toString()
+    .split(',')[0]
+    ?.trim();
+  const host = hostRaw ? normalizeHostPort(hostRaw) : '';
+  const configuredAppHost = getConfiguredAppHost();
 
   if (typeof origin === 'string' && origin.trim() && host) {
     try {
-      const originHost = new URL(origin).host.toLowerCase();
-      if (originHost !== host) {
+      const originHost = normalizeHostPort(new URL(origin).host);
+      const isAllowed =
+        originHost === host || (Boolean(configuredAppHost) && originHost === configuredAppHost);
+      if (!isAllowed) {
         res.status(403).json({ error: 'Yêu cầu từ nguồn không hợp lệ bị từ chối.' });
         return;
       }
@@ -169,11 +212,10 @@ function sameOriginApiGuard(req: Request, res: Response, next: NextFunction): vo
 }
 
 function getClientIp(req: Request): string {
-  const forwarded =
-    typeof req.headers['x-forwarded-for'] === 'string'
-      ? req.headers['x-forwarded-for'].split(',')[0]?.trim()
-      : undefined;
-  return (forwarded || req.socket.remoteAddress || 'local').replace(/^::ffff:/, '').slice(0, 64);
+  // Rely on Express's trust-proxy-aware req.ip (reads rightmost proxy-appended hop,
+  // immune to client-spoofed leftmost X-Forwarded-For headers).
+  const raw = req.ip || req.socket.remoteAddress || 'local';
+  return raw.replace(/^::ffff:/, '').slice(0, 64);
 }
 
 const adminAuthLockout = new AdminAuthLockoutGuard();
@@ -264,12 +306,7 @@ const rateBuckets = new Map<string, number[]>();
 
 function createRateLimiter(windowMs: number, maxRequests: number, burstMs = 10_000, burstMax = 6) {
   return (req: Request, res: Response, next: NextFunction): void => {
-    const ip =
-      (typeof req.headers['x-forwarded-for'] === 'string'
-        ? req.headers['x-forwarded-for'].split(',')[0]?.trim()
-        : undefined) ||
-      req.socket.remoteAddress ||
-      'local';
+    const ip = getClientIp(req);
     const bucketKey = `${req.path}:${ip}`;
     const now = Date.now();
     if (rateBuckets.size > 400) {
@@ -293,7 +330,8 @@ function createRateLimiter(windowMs: number, maxRequests: number, burstMs = 10_0
   };
 }
 
-const aiPublicRateLimit = createRateLimiter(60_000, 20, 10_000, 5);
+const apiGlobalRateLimit = createRateLimiter(60_000, 90, 10_000, 22);
+const aiPublicRateLimit = createRateLimiter(60_000, 15, 10_000, 4);
 const aiAdminRateLimit = createRateLimiter(60_000, 45, 10_000, 10);
 const quoteRateLimit = createRateLimiter(60_000, 30, 10_000, 8);
 
@@ -740,15 +778,87 @@ function buildSystemInstruction(
     .join('\n\n');
 }
 
+function buildSafeCustomerStudioContext(raw: unknown): Record<string, unknown> {
+  const input = raw && typeof raw === 'object' && !Array.isArray(raw) ? (raw as Record<string, unknown>) : {};
+  const rawSchedule = Array.isArray(input.upcomingSchedule7Days) ? input.upcomingSchedule7Days.slice(0, 7) : [];
+  const safeSchedule = rawSchedule
+    .map((entry) => {
+      if (!entry || typeof entry !== 'object') return null;
+      const item = entry as Record<string, unknown>;
+      const date = typeof item.date === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(item.date) ? item.date : '';
+      if (!date) return null;
+      const slots = Array.isArray(item.availableSlots)
+        ? item.availableSlots.filter(
+            (s): s is 'morning' | 'afternoon' | 'evening' =>
+              s === 'morning' || s === 'afternoon' || s === 'evening',
+          )
+        : [];
+      return { date, availableSlots: slots.slice(0, 3) };
+    })
+    .filter((x): x is { date: string; availableSlots: ('morning' | 'afternoon' | 'evening')[] } => x !== null);
+
+  const rawSeason =
+    input.activeSeason && typeof input.activeSeason === 'object'
+      ? (input.activeSeason as Record<string, unknown>)
+      : {};
+  const rawBank =
+    input.bank && typeof input.bank === 'object' ? (input.bank as Record<string, unknown>) : {};
+
+  return {
+    todayIso: new Date().toISOString().slice(0, 10),
+    brandName: 'Nostaldern',
+    region: 'Châu Thành & Long Xuyên, An Giang',
+    activeSeason: {
+      name: sanitizeAiUserMessage(rawSeason.name, 48) || 'Mùa tiêu chuẩn',
+      promoCode: sanitizeAiUserMessage(rawSeason.promoCode, 24).replace(/[^A-Za-z0-9_-]/g, ''),
+    },
+    bank: {
+      bankName: sanitizeAiUserMessage(rawBank.bankName, 48),
+      bankAccount: sanitizeAiUserMessage(rawBank.bankAccount, 32).replace(/[^A-Za-z0-9]/g, ''),
+      bankAccountName: sanitizeAiUserMessage(rawBank.bankAccountName, 64),
+    },
+    packages: PACKAGES.filter((p) => p.enabled !== false).map((p) => ({
+      id: p.id,
+      name: p.name,
+      category: p.category,
+      price: p.price,
+      isPerStudent: p.isPerStudent,
+      duration: p.duration,
+      retouchCount: p.retouchCount,
+      description: p.description,
+    })),
+    addons: ADDONS.filter((a) => a.enabled !== false).map((a) => ({
+      id: a.id,
+      name: a.name,
+      price: a.price,
+      type: a.type,
+    })),
+    seasonalCampaigns: DEFAULT_SEASONAL_CAMPAIGNS.filter((c) => c.enabled).map((c) => ({
+      id: c.id,
+      name: c.shortName,
+      promoCode: c.promoCode,
+      minOrder: c.minOrder,
+    })),
+    customPromos: DEFAULT_CUSTOM_PROMOS.filter((c) => c.enabled).map((c) => ({
+      code: c.code,
+      label: c.label,
+      discountType: c.discountType,
+      discountValue: c.discountValue,
+      minOrder: c.minOrder,
+    })),
+    upcomingSchedule7Days: safeSchedule,
+  };
+}
+
 function formatGeminiError(error: unknown): { status: number; message: string } {
   const raw = error instanceof Error ? error.message : String(error || 'Lỗi không xác định');
   if (raw.includes('GEMINI_API_KEY')) {
-    return { status: 503, message: raw };
+    return { status: 503, message: 'Trợ lý AI hiện chưa được cấu hình trên máy chủ.' };
   }
   if (raw.includes('429') || raw.includes('RESOURCE_EXHAUSTED')) {
     return {
       status: 429,
-      message: 'API Gemini đang chạm giới hạn lượt gọi. Vui lòng thử lại sau ít phút hoặc kiểm tra quota trong Settings > Secrets.',
+      message: 'Trợ lý AI đang bận do vượt giới hạn lượt gọi. Vui lòng thử lại sau ít phút.',
     };
   }
   if (
@@ -762,12 +872,12 @@ function formatGeminiError(error: unknown): { status: number; message: string } 
     return {
       status: 403,
       message:
-        'Khóa GEMINI_API_KEY chưa hợp lệ hoặc chưa được bật. Hãy kiểm tra lại khóa trong Settings > Secrets (hoặc file .env trên máy tính).',
+        'Khóa kết nối AI trên máy chủ chưa hợp lệ hoặc chưa được bật. Vui lòng kiểm tra cấu hình máy chủ.',
     };
   }
   return {
     status: 500,
-    message: `Trợ lý AI gặp sự cố tạm thời: ${raw.slice(0, 220)}`,
+    message: 'Trợ lý AI đang gặp sự cố tạm thời. Vui lòng thử lại sau ít giây.',
   };
 }
 
@@ -794,6 +904,7 @@ async function startServer() {
   app.use(createSecurityHeadersMiddleware(!isProduction));
 
   // Strict body parsers (small default for JSON chat; larger dedicated parser for photo upload route)
+  app.use('/api', apiGlobalRateLimit);
   app.use('/api/ai/retouch', express.json({ limit: '12mb' }));
   app.use('/api', express.json({ limit: '512kb' }));
   app.use('/api', prototypePollutionGuard);
@@ -916,7 +1027,8 @@ async function startServer() {
         }
         adminAuthLockout.clear(ip);
       }
-      const rawMessages = Array.isArray(body.messages) ? body.messages.slice(-16) : [];
+      const maxHistory = scope === 'admin' ? 16 : 8;
+      const rawMessages = Array.isArray(body.messages) ? body.messages.slice(-maxHistory) : [];
       if (rawMessages.length === 0) {
         res.status(400).json({ error: 'Thiếu nội dung tin nhắn.' });
         return;
@@ -926,9 +1038,9 @@ async function startServer() {
         .map((m) => ({
           role: m.role === 'assistant' ? 'model' : 'user',
           text:
-            m.role === 'assistant'
+            scope === 'admin' && m.role === 'assistant'
               ? String(m.text || '').trim().slice(0, 3000)
-              : sanitizeAiUserMessage(m.text, 2000),
+              : sanitizeAiUserMessage(m.text, scope === 'admin' ? 2000 : m.role === 'assistant' ? 1000 : 800),
         }))
         .filter((m) => m.text.length > 0)
         .map((m) => ({
@@ -941,9 +1053,16 @@ async function startServer() {
         return;
       }
 
+      // Public customer requests NEVER control system persona or arbitrary studioContext
+      // (prevents prompt hijacking / free LLM proxy abuse via curl).
       const studioContext =
-        body.studioContext && typeof body.studioContext === 'object' ? body.studioContext : {};
-      const systemInstruction = buildSystemInstruction(scope, studioContext, body.persona);
+        scope === 'admin'
+          ? body.studioContext && typeof body.studioContext === 'object'
+            ? body.studioContext
+            : {}
+          : buildSafeCustomerStudioContext(body.studioContext);
+      const effectivePersona = scope === 'admin' ? body.persona : undefined;
+      const systemInstruction = buildSystemInstruction(scope, studioContext, effectivePersona);
       const tools = [{ functionDeclarations: scope === 'admin' ? ADMIN_TOOLS : CUSTOMER_TOOLS }];
 
       const ai = getGeminiClient();
@@ -1383,9 +1502,35 @@ async function startServer() {
             : 'Đã mở thư mục RAW trong Canon DPP 4.',
       });
     } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Không thể khởi chạy DPP4.exe';
-      res.status(500).json({ error: `Lỗi khi mở Canon DPP 4: ${msg.slice(0, 180)}` });
+      res.status(500).json({ error: 'Không thể khởi chạy Canon DPP 4 trên máy cục bộ.' });
     }
+  });
+
+  // Clean JSON error handler: prevents Express from leaking HTML stack traces on malformed JSON or runtime errors
+  app.use((err: unknown, req: Request, res: Response, next: NextFunction) => {
+    if (res.headersSent) {
+      next(err);
+      return;
+    }
+    const status =
+      typeof err === 'object' &&
+      err !== null &&
+      'status' in err &&
+      typeof (err as { status?: unknown }).status === 'number'
+        ? (err as { status: number }).status
+        : 500;
+    if (req.path.startsWith('/api/')) {
+      res.status(status >= 400 && status < 600 ? status : 500).json({
+        error:
+          status === 413
+            ? 'Dung lượng yêu cầu vượt quá giới hạn cho phép.'
+            : status === 400
+              ? 'Dữ liệu yêu cầu không hợp lệ.'
+              : 'Máy chủ gặp lỗi tạm thời.',
+      });
+      return;
+    }
+    res.status(status >= 400 && status < 600 ? status : 500).send('Request Error');
   });
 
   if (!isProduction) {

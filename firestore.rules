@@ -410,7 +410,16 @@ service cloud.firestore {
       allow create: if isVerifiedUser() && isValidId(bookingCode) && isValidBookedSlot(incoming()) &&
         incoming().bookingCode == bookingCode &&
         incoming().createdAt == request.time &&
-        (isAdmin() || (incoming().ownerUid == request.auth.uid && incoming().status == 'pending'));
+        (
+          isAdmin() || (
+            incoming().ownerUid == request.auth.uid &&
+            incoming().status == 'pending' &&
+            exists(/databases/$(database)/documents/bookings/$(bookingCode)) &&
+            get(/databases/$(database)/documents/bookings/$(bookingCode)).data.ownerUid == request.auth.uid &&
+            get(/databases/$(database)/documents/bookings/$(bookingCode)).data.date == incoming().date &&
+            get(/databases/$(database)/documents/bookings/$(bookingCode)).data.slotId == incoming().slotId
+          )
+        );
       allow update: if isVerifiedUser() && isValidId(bookingCode) && isValidBookedSlot(incoming()) &&
         incoming().bookingCode == existing().bookingCode &&
         incoming().ownerUid == existing().ownerUid &&
@@ -470,6 +479,7 @@ service cloud.firestore {
           isAdmin() || (
             existing().ownerUid == request.auth.uid &&
             existing().selectionLocked == false &&
+            incoming().photos.size() == existing().photos.size() &&
             incoming().diff(existing()).affectedKeys().hasOnly(['photos', 'selectionLocked', 'updatedAt'])
           )
         );

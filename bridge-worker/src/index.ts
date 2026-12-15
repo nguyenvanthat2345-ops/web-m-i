@@ -45,6 +45,19 @@ const GALLERY_PIN_LOCKOUT_TIERS = [
   { attempts: 12, lockMs: 30 * 60_000 },
 ];
 
+const GALLERY_CODE_GLOBAL_LOCKOUT_TIERS = [
+  { attempts: 10, lockMs: 10 * 60_000 },
+  { attempts: 18, lockMs: 30 * 60_000 },
+];
+
+function maskBankRef(raw: unknown): string {
+  if (typeof raw !== 'string') return '';
+  const clean = raw.trim();
+  if (!clean) return '';
+  if (clean.length <= 4) return '****';
+  return `***${clean.slice(-4)}`;
+}
+
 function getClientIp(request: Request): string {
   const cfIp = request.headers.get('CF-Connecting-IP');
   if (cfIp && cfIp.trim()) return cfIp.trim().slice(0, 64);
@@ -734,13 +747,26 @@ async function handleStreamDriveFile(
     return jsonResponse(
       request,
       env,
-      { ok: false, error: err instanceof Error ? err.message : 'Unable to stream Drive file' },
+      { ok: false, error: 'Unable to stream Drive file' },
       502,
     );
   }
 }
 
 async function handlePaymentWebhook(request: Request, env: WorkerEnv): Promise<Response> {
+  const ip = getClientIp(request);
+  const webhookLockKey = `webhook-auth:${ip}`;
+  const webhookLockedSec = edgeLimiter.getLockoutRemainingSec(webhookLockKey);
+  if (webhookLockedSec > 0) {
+    return jsonResponse(
+      request,
+      env,
+      { ok: false, error: 'Too many invalid webhook attempts' },
+      429,
+      { 'Retry-After': String(webhookLockedSec) },
+    );
+  }
+
   let payload: Record<string, unknown>;
   try {
     payload = stripDangerousKeys((await request.json()) as Record<string, unknown>);
@@ -754,8 +780,15 @@ async function handlePaymentWebhook(request: Request, env: WorkerEnv): Promise<R
     : false;
 
   if (!headerVerified && !payosSigVerified) {
-    return jsonResponse(request, env, { ok: false, error: 'Invalid webhook secret' }, 401);
+    const rec = edgeLimiter.recordFailure(webhookLockKey, ADMIN_LOCKOUT_TIERS);
+    return jsonResponse(
+      request,
+      env,
+      { ok: false, error: 'Invalid webhook secret' },
+      rec.lockedForSec > 0 ? 429 : 401,
+    );
   }
+  edgeLimiter.clearFailures(webhookLockKey);
 
   if (payload.code === '00' && payload.desc === 'success' && !payload.data) {
     return jsonResponse(request, env, { ok: true, message: 'Webhook ping verified' });
@@ -887,7 +920,7 @@ async function handleBookingStatus(
     return jsonResponse(request, env, { ok: false, error: 'Booking not found' }, 404);
   }
 
-  // Return strictly non-PII payment confirmation status (do not leak private Drive folder URLs publicly)
+  // Return strictly non-PII payment confirmation status (mask raw bankRef & never leak Drive URLs)
   return jsonResponse(request, env, {
     ok: true,
     bookingCode,
@@ -895,7 +928,7 @@ async function handleBookingStatus(
     paidAmount: Number(booking.paidAmount ?? 0) || 0,
     depositAmount: Number(booking.depositAmount ?? 0) || 0,
     totalAmount: Number(booking.totalAmount ?? 0) || 0,
-    bankRef: typeof booking.bankRef === 'string' ? booking.bankRef : '',
+    bankRef: maskBankRef(booking.bankRef),
     confirmedAtIso: typeof booking.confirmedAtIso === 'string' ? booking.confirmedAtIso : undefined,
     hasDriveFolder: Boolean(booking.rootFolderId && booking.rawFolderId),
   });
@@ -950,7 +983,11 @@ async function handleGalleryUnlock(request: Request, env: WorkerEnv): Promise<Re
   }
 
   const pinLockKey = `gallery-pin:${ip}:${bookingCode}`;
-  const lockRemaining = edgeLimiter.getLockoutRemainingSec(pinLockKey);
+  const codeGlobalLockKey = `gallery-pin-code:${bookingCode}`;
+  const lockRemaining = Math.max(
+    edgeLimiter.getLockoutRemainingSec(pinLockKey),
+    edgeLimiter.getLockoutRemainingSec(codeGlobalLockKey),
+  );
   if (lockRemaining > 0) {
     return jsonResponse(
       request,
@@ -973,18 +1010,20 @@ async function handleGalleryUnlock(request: Request, env: WorkerEnv): Promise<Re
 
   const storedPin = typeof gallery.pin === 'string' ? gallery.pin.trim() : '';
   if (!timingSafeEqualStr(pin, storedPin)) {
-    const rec = edgeLimiter.recordFailure(pinLockKey, GALLERY_PIN_LOCKOUT_TIERS);
+    const recIp = edgeLimiter.recordFailure(pinLockKey, GALLERY_PIN_LOCKOUT_TIERS);
+    const recCode = edgeLimiter.recordFailure(codeGlobalLockKey, GALLERY_CODE_GLOBAL_LOCKOUT_TIERS);
+    const lockedSec = Math.max(recIp.lockedForSec, recCode.lockedForSec);
     return jsonResponse(
       request,
       env,
       {
         ok: false,
         error:
-          rec.lockedForSec > 0
-            ? `Sai mã PIN quá nhiều lần. Đã tạm khóa ${rec.lockedForSec} giây.`
+          lockedSec > 0
+            ? `Sai mã PIN quá nhiều lần. Đã tạm khóa ${lockedSec} giây.`
             : 'Mã PIN không đúng. Vui lòng kiểm tra lại.',
       },
-      rec.lockedForSec > 0 ? 429 : 403,
+      lockedSec > 0 ? 429 : 403,
     );
   }
 
@@ -1019,6 +1058,7 @@ async function handleGalleryUnlock(request: Request, env: WorkerEnv): Promise<Re
   }
 
   edgeLimiter.clearFailures(pinLockKey);
+  edgeLimiter.clearFailures(codeGlobalLockKey);
 
   const workerOrigin = buildWorkerOrigin(request);
   const signingSecret = getMediaSigningSecret(env);
@@ -1090,7 +1130,11 @@ async function handleGallerySelection(request: Request, env: WorkerEnv): Promise
   }
 
   const pinLockKey = `gallery-pin:${ip}:${bookingCode}`;
-  const lockRemaining = edgeLimiter.getLockoutRemainingSec(pinLockKey);
+  const codeGlobalLockKey = `gallery-pin-code:${bookingCode}`;
+  const lockRemaining = Math.max(
+    edgeLimiter.getLockoutRemainingSec(pinLockKey),
+    edgeLimiter.getLockoutRemainingSec(codeGlobalLockKey),
+  );
   if (lockRemaining > 0) {
     return jsonResponse(
       request,
@@ -1109,6 +1153,7 @@ async function handleGallerySelection(request: Request, env: WorkerEnv): Promise
   const storedPin = typeof gallery.pin === 'string' ? gallery.pin.trim() : '';
   if (!timingSafeEqualStr(pin, storedPin)) {
     edgeLimiter.recordFailure(pinLockKey, GALLERY_PIN_LOCKOUT_TIERS);
+    edgeLimiter.recordFailure(codeGlobalLockKey, GALLERY_CODE_GLOBAL_LOCKOUT_TIERS);
     return jsonResponse(request, env, { ok: false, error: 'Incorrect PIN' }, 403);
   }
 
@@ -1173,6 +1218,11 @@ async function handleGallerySelection(request: Request, env: WorkerEnv): Promise
   const workerOrigin = buildWorkerOrigin(request);
   const signingSecret = getMediaSigningSecret(env);
   const allowDownload = gallery.balancePaid === true || isOwnerAdmin;
+  const previewExpSec = Math.floor(Date.now() / 1000) + 2 * 3600;
+  const previewCryptoKey =
+    !allowDownload && signingSecret
+      ? encodeBase64Url(await derivePreviewAesKeyBytes(signingSecret, bookingCode, previewExpSec))
+      : undefined;
   const signedPhotos = await signGalleryPhotoList(
     workerOrigin,
     bookingCode,
@@ -1180,12 +1230,14 @@ async function handleGallerySelection(request: Request, env: WorkerEnv): Promise
     signingSecret,
     allowDownload,
     2 * 3600,
+    !allowDownload ? previewExpSec : undefined,
   );
 
   return jsonResponse(request, env, {
     ok: true,
     selectionLocked: lockNow,
     photos: signedPhotos,
+    ...(previewCryptoKey ? { previewCryptoKey } : {}),
   });
 }
 
@@ -1274,11 +1326,11 @@ export default {
       }
 
       return jsonResponse(request, env, { ok: false, error: 'Route not found' }, 404);
-    } catch (err) {
+    } catch {
       return jsonResponse(
         request,
         env,
-        { ok: false, error: err instanceof Error ? err.message : 'Internal Worker Error' },
+        { ok: false, error: 'Internal Worker Error' },
         500,
       );
     }

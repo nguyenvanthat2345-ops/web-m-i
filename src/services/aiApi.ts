@@ -10,7 +10,7 @@ import { auth } from './firebase';
 
 const PERSONA_STORAGE_KEY = 'nostaldern_ai_persona_v1';
 
-async function buildApiAuthHeaders(): Promise<Record<string, string>> {
+async function buildApiAuthHeaders(forceRefresh = false): Promise<Record<string, string>> {
   const headers: Record<string, string> = {
     'Content-Type': 'application/json',
     'X-Requested-With': 'NostaldernWeb',
@@ -18,15 +18,36 @@ async function buildApiAuthHeaders(): Promise<Record<string, string>> {
   try {
     const user = auth.currentUser;
     if (user) {
-      const token = await user.getIdToken();
+      const token = await user.getIdToken(forceRefresh);
       if (token) {
-        headers.Authorization = `Bearer ${token}`;
+        // Use a dedicated header instead of Authorization so Google Cloud Run / AI Studio proxy
+        // does not intercept the Firebase ID token as an IAM OIDC bearer token (HTTP 403).
+        headers['X-Firebase-Id-Token'] = token;
       }
     }
   } catch {
     // Public customer requests proceed without auth header
   }
   return headers;
+}
+
+async function postAiJson(url: string, body: unknown): Promise<Response> {
+  const payload = JSON.stringify(body);
+  const headers = await buildApiAuthHeaders(false);
+  let response = await fetch(url, {
+    method: 'POST',
+    headers,
+    body: payload,
+  });
+  if (response.status === 403 && auth.currentUser) {
+    const refreshedHeaders = await buildApiAuthHeaders(true);
+    response = await fetch(url, {
+      method: 'POST',
+      headers: refreshedHeaders,
+      body: payload,
+    });
+  }
+  return response;
 }
 
 export function loadAiPersona(): AiPersonaConfig {
@@ -76,12 +97,7 @@ export interface AiAgentResponse {
 }
 
 export async function sendAiAgentMessage(payload: AiAgentTurnPayload): Promise<AiAgentResponse> {
-  const headers = await buildApiAuthHeaders();
-  const response = await fetch('/api/ai/agent', {
-    method: 'POST',
-    headers,
-    body: JSON.stringify(payload),
-  });
+  const response = await postAiJson('/api/ai/agent', payload);
 
   const data = (await response.json().catch(() => ({}))) as {
     reply?: string;
@@ -104,12 +120,7 @@ export async function analyzePhotoWithAi(params: {
   mimeType: 'image/jpeg' | 'image/png' | 'image/webp';
   instruction: string;
 }): Promise<AiRetouchResult> {
-  const headers = await buildApiAuthHeaders();
-  const response = await fetch('/api/ai/retouch', {
-    method: 'POST',
-    headers,
-    body: JSON.stringify(params),
-  });
+  const response = await postAiJson('/api/ai/retouch', params);
 
   const data = (await response.json().catch(() => ({}))) as Partial<AiRetouchResult> & {
     error?: string;
@@ -134,12 +145,7 @@ export async function requestAiChatReplySuggestion(params: {
   studioContext: Record<string, unknown>;
   persona?: AiPersonaConfig;
 }): Promise<string> {
-  const headers = await buildApiAuthHeaders();
-  const response = await fetch('/api/ai/suggest-reply', {
-    method: 'POST',
-    headers,
-    body: JSON.stringify(params),
-  });
+  const response = await postAiJson('/api/ai/suggest-reply', params);
 
   const data = (await response.json().catch(() => ({}))) as {
     reply?: string;
