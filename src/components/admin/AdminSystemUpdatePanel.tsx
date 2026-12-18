@@ -2,6 +2,8 @@ import {
   AlertTriangle,
   ArrowDownToLine,
   ArrowUpFromLine,
+  Bell,
+  BellRing,
   CheckCircle2,
   Clock,
   ExternalLink,
@@ -10,8 +12,18 @@ import {
   History,
   Loader2,
   RefreshCw,
+  Send,
   ShieldCheck,
+  Smartphone,
 } from 'lucide-react';
+import { useState } from 'react';
+import {
+  enableAdminPhonePush,
+  getRegisteredPushTokenPreview,
+  loadSavedVapidKey,
+  saveVapidKey,
+  sendTestAdminPushViaWorker,
+} from '../../services/pushNotifications';
 import {
   SystemSyncStep,
   SystemUpdateStatus,
@@ -68,6 +80,57 @@ export function AdminSystemUpdatePanel({
   const isUpToDate = Boolean(status?.isUpToDate);
   const needsSync = isSupported && !isUpToDate;
   const safeRepoUrl = sanitizeExternalHref(status?.remoteUrl);
+
+  const [vapidKeyInput, setVapidKeyInput] = useState<string>(() => loadSavedVapidKey());
+  const [registeredPreview, setRegisteredPreview] = useState<string>(() =>
+    getRegisteredPushTokenPreview(),
+  );
+  const [pushBusy, setPushBusy] = useState(false);
+  const [pushFeedback, setPushFeedback] = useState<string | null>(null);
+  const [pushError, setPushError] = useState<string | null>(null);
+
+  const handleEnablePush = async () => {
+    setPushBusy(true);
+    setPushFeedback(null);
+    setPushError(null);
+    try {
+      const res = await enableAdminPhonePush(vapidKeyInput);
+      if (res.ok) {
+        setPushFeedback(res.message);
+        setRegisteredPreview(getRegisteredPushTokenPreview());
+      } else {
+        setPushError(res.message);
+      }
+    } catch (err) {
+      setPushError(err instanceof Error ? err.message : 'Không thể bật thông báo đẩy.');
+    } finally {
+      setPushBusy(false);
+    }
+  };
+
+  const handleSendTestPush = async () => {
+    setPushBusy(true);
+    setPushFeedback(null);
+    setPushError(null);
+    try {
+      const res = await sendTestAdminPushViaWorker();
+      if (res.ok) {
+        if (res.sent > 0) {
+          setPushFeedback(`Đã gửi thông báo thử tới ${res.sent} thiết bị thành công!`);
+        } else {
+          setPushError(
+            'Chưa có thiết bị nào đăng ký nhận thông báo. Hãy bấm "Bật thông báo trên thiết bị này" trước.',
+          );
+        }
+      } else {
+        setPushError(res.error || 'Không thể gửi thông báo thử.');
+      }
+    } catch {
+      setPushError('Lỗi kết nối Cloudflare Worker khi gửi thông báo thử.');
+    } finally {
+      setPushBusy(false);
+    }
+  };
 
   return (
     <div className="space-y-6">
@@ -422,6 +485,91 @@ export function AdminSystemUpdatePanel({
           </div>
         </div>
       )}
+
+      {/* Mobile PWA Push Notifications Card (NL Admin App on Phone) */}
+      <div className="rounded-2xl border border-hairline bg-surface p-6">
+        <div className="flex flex-col justify-between gap-4 sm:flex-row sm:items-start">
+          <div>
+            <div className="flex items-center gap-2 font-mono-num text-xs font-semibold text-season">
+              <Smartphone className="h-4 w-4" />
+              <span>Thông báo về Điện thoại (App NL Admin PWA)</span>
+            </div>
+            <h3 className="mt-1 text-lg font-semibold text-ink">
+              Báo ngay về điện thoại khi có đơn mới, tiền cọc về hoặc khách chốt ảnh
+            </h3>
+            <p className="mt-1 text-xs leading-relaxed text-ink-secondary">
+              Mở <code className="font-mono-num rounded bg-canvas px-1.5 py-0.5">?mode=admin</code>{' '}
+              trên điện thoại → cài ra màn hình chính thành app riêng <strong>NL Admin</strong> →
+              dán Web Push VAPID Key bên dưới và bấm <strong>Bật thông báo trên thiết bị này</strong>.
+            </p>
+          </div>
+          {registeredPreview && (
+            <span className="inline-flex shrink-0 items-center gap-1.5 rounded-full bg-emerald-100 px-3 py-1 text-[11px] font-semibold text-emerald-800">
+              <BellRing className="h-3.5 w-3.5" />
+              {registeredPreview}
+            </span>
+          )}
+        </div>
+
+        <div className="mt-4 grid grid-cols-1 gap-3 lg:grid-cols-12">
+          <div className="lg:col-span-7">
+            <label
+              htmlFor="admin-fcm-vapid-key"
+              className="block text-xs font-medium text-ink-secondary"
+            >
+              Firebase Web Push VAPID Key (lấy miễn phí trong Firebase Console → Cloud Messaging)
+            </label>
+            <input
+              id="admin-fcm-vapid-key"
+              type="text"
+              value={vapidKeyInput}
+              onChange={(e) => {
+                setVapidKeyInput(e.target.value);
+                saveVapidKey(e.target.value);
+              }}
+              placeholder="VD: BPa9x... (chuỗi Web Push certificate public key)"
+              className="font-mono-num mt-1 w-full rounded-xl border border-hairline bg-canvas px-3 py-2 text-xs text-ink"
+            />
+          </div>
+          <div className="flex flex-wrap items-end gap-2 lg:col-span-5">
+            <button
+              type="button"
+              disabled={pushBusy}
+              onClick={() => void handleEnablePush()}
+              className="inline-flex flex-1 items-center justify-center gap-1.5 whitespace-nowrap rounded-xl bg-season px-4 py-2.5 text-xs font-semibold text-[var(--accent-on)] transition-opacity hover:opacity-90 disabled:opacity-60"
+            >
+              {pushBusy ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Bell className="h-3.5 w-3.5" />}
+              Bật thông báo thiết bị này
+            </button>
+            <button
+              type="button"
+              disabled={pushBusy}
+              onClick={() => void handleSendTestPush()}
+              className="inline-flex items-center justify-center gap-1.5 whitespace-nowrap rounded-xl border border-hairline bg-canvas px-3.5 py-2.5 text-xs font-semibold text-ink hover:bg-subtle disabled:opacity-60"
+            >
+              <Send className="h-3.5 w-3.5 text-season" />
+              Gửi thử
+            </button>
+          </div>
+        </div>
+
+        {pushFeedback && (
+          <p
+            role="status"
+            className="mt-3 rounded-xl border border-emerald-300 bg-emerald-50 px-3.5 py-2.5 text-xs font-medium text-emerald-950"
+          >
+            {pushFeedback}
+          </p>
+        )}
+        {pushError && (
+          <p
+            role="alert"
+            className="mt-3 rounded-xl border border-red-300 bg-red-50 px-3.5 py-2.5 text-xs text-red-900"
+          >
+            {pushError}
+          </p>
+        )}
+      </div>
     </div>
   );
 }

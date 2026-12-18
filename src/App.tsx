@@ -21,6 +21,7 @@ import { useOnlineStatus } from './hooks/usePWAInstall';
 import { saveAiPersona } from './services/aiApi';
 import { getSavedCustomerThreadId, subscribeSingleChatThread } from './services/chatStore';
 import { auth, testConnection } from './services/firebase';
+import { notifyAdminEventFireAndForget } from './services/pushNotifications';
 import {
   deleteBookingFromCloud,
   deleteDateOverrideFromCloud,
@@ -539,6 +540,13 @@ export default function App() {
       return;
     }
     registerBookingRecord(verified.booking, true);
+    notifyAdminEventFireAndForget({
+      type: 'new_booking',
+      bookingCode: verified.booking.bookingCode,
+      customerName: verified.booking.customerName,
+      packageName: verified.booking.packageName,
+      date: verified.booking.date,
+    });
   };
 
   const handleCreateBookingFromAdmin = (booking: BookingRecord) => {

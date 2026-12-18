@@ -382,6 +382,19 @@ service cloud.firestore {
       allow list, create, update, delete: if false;
     }
 
+    // Admin Push Notification device tokens (strictly Admin-only)
+    match /admin_push_tokens/{tokenId} {
+      allow get, list: if isAdmin();
+      allow create, update: if isVerifiedUser() && isValidId(tokenId) && isAdmin() &&
+        incoming().keys().hasAll(['token', 'deviceLabel', 'ownerUid', 'updatedAt']) &&
+        incoming().keys().hasOnly(['token', 'deviceLabel', 'ownerUid', 'updatedAt']) &&
+        incoming().token is string && incoming().token.size() >= 20 && incoming().token.size() <= 512 &&
+        incoming().deviceLabel is string && incoming().deviceLabel.size() <= 100 &&
+        incoming().ownerUid == request.auth.uid &&
+        incoming().updatedAt == request.time;
+      allow delete: if isAdmin() && isValidId(tokenId);
+    }
+
     // Public studio configuration (no PII)
     match /studio_settings/{settingId} {
       allow get: if isValidId(settingId);

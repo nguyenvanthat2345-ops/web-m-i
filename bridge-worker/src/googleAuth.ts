@@ -7,6 +7,7 @@ interface CachedToken {
 
 let cachedDriveToken: CachedToken | null = null;
 let cachedFirestoreToken: CachedToken | null = null;
+let cachedFcmToken: CachedToken | null = null;
 
 function base64UrlEncode(data: Uint8Array | string): string {
   const bytes = typeof data === 'string' ? new TextEncoder().encode(data) : data;
@@ -82,7 +83,32 @@ export async function getFirestoreAccessToken(env: WorkerEnv): Promise<string> {
   if (cachedFirestoreToken && cachedFirestoreToken.expiresAtMs - 60_000 > now) {
     return cachedFirestoreToken.accessToken;
   }
+  const token = await signServiceAccountJwtToken(
+    env,
+    'https://www.googleapis.com/auth/datastore',
+  );
+  cachedFirestoreToken = token;
+  return token.accessToken;
+}
 
+/**
+ * Signs an RS256 Service Account JWT for Firebase Cloud Messaging HTTP v1 Push Notifications.
+ */
+export async function getFcmAccessToken(env: WorkerEnv): Promise<string> {
+  const now = Date.now();
+  if (cachedFcmToken && cachedFcmToken.expiresAtMs - 60_000 > now) {
+    return cachedFcmToken.accessToken;
+  }
+  const token = await signServiceAccountJwtToken(
+    env,
+    'https://www.googleapis.com/auth/firebase.messaging',
+  );
+  cachedFcmToken = token;
+  return token.accessToken;
+}
+
+async function signServiceAccountJwtToken(env: WorkerEnv, scope: string): Promise<CachedToken> {
+  const now = Date.now();
   if (!env.FIREBASE_CLIENT_EMAIL || !env.FIREBASE_PRIVATE_KEY || !env.FIREBASE_PROJECT_ID) {
     throw new Error('Missing Firebase Service Account secrets in Cloudflare Worker.');
   }
@@ -94,7 +120,7 @@ export async function getFirestoreAccessToken(env: WorkerEnv): Promise<string> {
   const claimSet = base64UrlEncode(
     JSON.stringify({
       iss: env.FIREBASE_CLIENT_EMAIL,
-      scope: 'https://www.googleapis.com/auth/datastore',
+      scope,
       aud: 'https://oauth2.googleapis.com/token',
       iat,
       exp,
@@ -132,9 +158,8 @@ export async function getFirestoreAccessToken(env: WorkerEnv): Promise<string> {
   }
 
   const json = (await res.json()) as { access_token: string; expires_in?: number };
-  cachedFirestoreToken = {
+  return {
     accessToken: json.access_token,
     expiresAtMs: now + (json.expires_in ?? 3500) * 1000,
   };
-  return cachedFirestoreToken.accessToken;
 }

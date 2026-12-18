@@ -22,6 +22,7 @@ import {
   sortChatThreads,
 } from '../utils/chatLogic';
 import { db } from './firebase';
+import { notifyAdminEventFireAndForget } from './pushNotifications';
 
 const LOCAL_ACTIVE_THREAD_KEY = 'nostaldern_customer_chat_thread_id_v1';
 const LOCAL_THREADS_KEY = 'nostaldern_chat_threads_cache_v1';
@@ -255,6 +256,14 @@ export async function sendChatMessage(params: {
   );
   upsertLocalThread(nextThread);
   broadcastChatUpdate({ type: 'messages_updated', threadId: params.thread.threadId });
+
+  if (params.sender === 'customer') {
+    notifyAdminEventFireAndForget({
+      type: 'new_chat',
+      customerName: params.thread.customerName,
+      preview: cleanText.slice(0, 120),
+    });
+  }
 
   try {
     await setDoc(

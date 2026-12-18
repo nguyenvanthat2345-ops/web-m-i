@@ -1,3 +1,4 @@
+import { sendAdminPushNotification } from './fcmClient';
 import {
   initBookingFolderTree,
   streamFileFromDrive,
@@ -980,6 +981,19 @@ async function handlePaymentWebhook(request: Request, env: WorkerEnv): Promise<R
     break;
   }
 
+  // Send instant push notification to Studio Admin's phone
+  const amountFormatted = parsed.amount.toLocaleString('vi-VN');
+  const pushTitle = finalFullyPaid
+    ? `Thanh toán đủ đơn ${parsed.bookingCode}`
+    : `Đã nhận cọc đơn ${parsed.bookingCode}`;
+  const pushBody = `+${amountFormatted}đ qua ${parsed.provider.toUpperCase()} (${parsed.bankRef}) · Tổng đã thu: ${finalPaid.toLocaleString('vi-VN')}đ`;
+  await sendAdminPushNotification(env, {
+    title: pushTitle,
+    body: pushBody,
+    url: '/?mode=admin',
+    tag: `payment-${parsed.bookingCode}`,
+  }).catch(() => {});
+
   return jsonResponse(request, env, {
     ok: true,
     provider: parsed.provider,
@@ -1322,6 +1336,16 @@ async function handleGallerySelection(request: Request, env: WorkerEnv): Promise
   }
   await patchFirestoreDoc(env, 'galleries', bookingCode, selectionPatch);
 
+  if (lockNow) {
+    const selectedCount = mergedPhotos.filter((p) => p.selected).length;
+    await sendAdminPushNotification(env, {
+      title: `Khách đã chốt ảnh đơn ${bookingCode}`,
+      body: `Đã chọn ${selectedCount} tấm để Retouch. Mở Admin để lọc file RAW & chỉnh màu!`,
+      url: '/?mode=admin',
+      tag: `gallery-lock-${bookingCode}`,
+    }).catch(() => {});
+  }
+
   const workerOrigin = buildWorkerOrigin(request);
   const signingSecret = getMediaSigningSecret(env);
   const allowDownload = gallery.balancePaid === true || isOwnerAdmin;
@@ -1371,6 +1395,69 @@ async function handleAdminListGalleries(request: Request, env: WorkerEnv): Promi
   );
 
   return jsonResponse(request, env, { ok: true, galleries: signedGalleries });
+}
+
+async function handlePublicAdminNotifyEvent(
+  request: Request,
+  env: WorkerEnv,
+): Promise<Response> {
+  const ip = getClientIp(request);
+  const rate = edgeLimiter.checkRate(`notify-event:${ip}`, 15, 10 * 60_000);
+  if (!rate.allowed) {
+    return jsonResponse(request, env, { ok: true, throttled: true });
+  }
+
+  let body: Record<string, unknown>;
+  try {
+    body = stripDangerousKeys((await request.json()) as Record<string, unknown>);
+  } catch {
+    return jsonResponse(request, env, { ok: false, error: 'Invalid JSON' }, 400);
+  }
+
+  const eventType = body.type === 'new_chat' ? 'new_chat' : body.type === 'new_booking' ? 'new_booking' : '';
+  if (!eventType) {
+    return jsonResponse(request, env, { ok: false, error: 'Unsupported event type' }, 400);
+  }
+
+  const customerName =
+    typeof body.customerName === 'string' && body.customerName.trim()
+      ? body.customerName.trim().slice(0, 60)
+      : 'Khách hàng';
+
+  if (eventType === 'new_booking') {
+    const code = normalizeBookingCode(body.bookingCode);
+    const pkgName = typeof body.packageName === 'string' ? body.packageName.trim().slice(0, 80) : '';
+    const dateStr = typeof body.date === 'string' ? body.date.trim().slice(0, 16) : '';
+    await sendAdminPushNotification(env, {
+      title: `Đơn đặt lịch mới ${isValidBookingCode(code) ? code : ''}`.trim(),
+      body: `${customerName}${pkgName ? ` · ${pkgName}` : ''}${dateStr ? ` · Ngày ${dateStr}` : ''}`,
+      url: '/?mode=admin',
+      tag: `booking-${code || Date.now()}`,
+    }).catch(() => {});
+  } else {
+    const preview = typeof body.preview === 'string' ? body.preview.trim().slice(0, 120) : 'Có tin nhắn mới';
+    await sendAdminPushNotification(env, {
+      title: `Tin nhắn mới từ ${customerName}`,
+      body: preview,
+      url: '/?mode=admin',
+      tag: 'live-chat-new',
+    }).catch(() => {});
+  }
+
+  return jsonResponse(request, env, { ok: true });
+}
+
+async function handleAdminTestPush(request: Request, env: WorkerEnv): Promise<Response> {
+  const denied = await requireAdminWithLockout(request, env);
+  if (denied) return denied;
+
+  const result = await sendAdminPushNotification(env, {
+    title: 'Nostaldern Admin · Test thông báo',
+    body: 'Tuyệt vời! Điện thoại của bạn đã kết nối nhận thông báo đơn mới & tiền cọc thành công.',
+    url: '/?mode=admin',
+    tag: 'nostaldern-test-push',
+  });
+  return jsonResponse(request, env, { ok: true, ...result });
 }
 
 export default {
@@ -1430,6 +1517,14 @@ export default {
 
       if (request.method === 'GET' && path === '/api/admin/galleries') {
         return await handleAdminListGalleries(request, env);
+      }
+
+      if (request.method === 'POST' && path === '/api/notify/admin-event') {
+        return await handlePublicAdminNotifyEvent(request, env);
+      }
+
+      if (request.method === 'POST' && path === '/api/admin/push/test') {
+        return await handleAdminTestPush(request, env);
       }
 
       return jsonResponse(request, env, { ok: false, error: 'Route not found' }, 404);
