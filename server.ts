@@ -19,6 +19,12 @@ import {
   validateBase64ImageMagicBytes,
 } from './src/utils/serverSecurity.ts';
 import { calculateQuote } from './src/utils/studioLogic.ts';
+import {
+  classifyDistanceTier,
+  estimateRoadDistanceKm,
+  isShortGoogleMapsUrl,
+  parseCoordsFromInput,
+} from './src/utils/locationHelper.ts';
 
 const execFileAsync = promisify(execFile);
 const ROOT_DIR = path.dirname(fileURLToPath(import.meta.url));
@@ -243,7 +249,7 @@ function createSecurityHeadersMiddleware(isDev: boolean) {
     res.setHeader('X-Permitted-Cross-Domain-Policies', 'none');
     res.setHeader('Origin-Agent-Cluster', '?1');
     res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
-    res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=(), payment=()');
+    res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=(self), payment=()');
     res.setHeader('Cross-Origin-Opener-Policy', 'same-origin-allow-popups');
     if (req.secure || req.headers['x-forwarded-proto'] === 'https') {
       res.setHeader('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
@@ -916,6 +922,79 @@ async function startServer() {
       ok: true,
       aiConfigured: Boolean(resolveGeminiApiKey()),
     });
+  });
+
+  // 0b. Safe Google Maps Shortlink Resolver (allows only official maps.app.goo.gl / goo.gl links)
+  app.post('/api/maps/resolve-link', quoteRateLimit, async (req: Request, res: Response) => {
+    const body = req.body as { url?: unknown };
+    const rawUrl = typeof body.url === 'string' ? body.url.trim().slice(0, 500) : '';
+    const direct = parseCoordsFromInput(rawUrl);
+    if (direct) {
+      const distanceKm = estimateRoadDistanceKm(direct);
+      res.json({
+        ok: true,
+        lat: direct.lat,
+        lng: direct.lng,
+        distanceKm,
+        distanceTier: classifyDistanceTier(distanceKm),
+      });
+      return;
+    }
+
+    if (!isShortGoogleMapsUrl(rawUrl)) {
+      res.status(400).json({ error: 'Chỉ hỗ trợ link rút gọn maps.app.goo.gl hoặc goo.gl/maps.' });
+      return;
+    }
+
+    try {
+      let currentUrl = rawUrl;
+      let coords = null;
+      for (let hop = 0; hop < 4; hop += 1) {
+        const resp = await fetch(currentUrl, {
+          method: 'GET',
+          redirect: 'manual',
+          signal: AbortSignal.timeout(6000),
+          headers: { 'User-Agent': 'Mozilla/5.0' },
+        });
+        const loc = resp.headers.get('location') || '';
+        const candidateUrl = loc ? new URL(loc, currentUrl).toString() : resp.url || currentUrl;
+        coords = parseCoordsFromInput(candidateUrl);
+        if (coords) break;
+        if (resp.status >= 300 && resp.status < 400 && loc) {
+          const parsedNext = new URL(candidateUrl);
+          const nextHost = parsedNext.hostname.toLowerCase();
+          const isGoogleHost =
+            nextHost === 'maps.app.goo.gl' ||
+            nextHost === 'goo.gl' ||
+            nextHost === 'maps.google.com' ||
+            nextHost.endsWith('.google.com');
+          if (!isGoogleHost || parsedNext.protocol !== 'https:') break;
+          currentUrl = candidateUrl;
+          continue;
+        }
+        const html = await resp.text().catch(() => '');
+        coords = parseCoordsFromInput(html.slice(0, 40_000));
+        break;
+      }
+
+      if (!coords) {
+        res.status(422).json({
+          error: 'Chưa tách được tọa độ từ link này. Hãy nhấn giữ điểm trên Google Maps rồi copy dãy số tọa độ (VD: 10.4641, 105.3264) dán vào nhé.',
+        });
+        return;
+      }
+
+      const distanceKm = estimateRoadDistanceKm(coords);
+      res.json({
+        ok: true,
+        lat: coords.lat,
+        lng: coords.lng,
+        distanceKm,
+        distanceTier: classifyDistanceTier(distanceKm),
+      });
+    } catch {
+      res.status(502).json({ error: 'Không thể giải mã link Google Maps lúc này.' });
+    }
   });
 
   // 0. Server-Side Authoritative Quote Verification & HMAC Seal (Anti-Price-Tampering)

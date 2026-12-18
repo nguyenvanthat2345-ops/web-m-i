@@ -1,4 +1,4 @@
-import { CalendarDays, Check, Copy, Info, Minus, Plus, Tag } from 'lucide-react';
+import { CalendarDays, Check, Copy, ExternalLink, Info, LocateFixed, MapPin, Minus, Plus, Tag } from 'lucide-react';
 import { useEffect, useMemo, useState } from 'react';
 import { TIME_SLOTS } from '../data/catalog';
 import { BookingPrefillPayload } from '../types/ai';
@@ -15,6 +15,16 @@ import {
   SiteContent,
   TimeSlotId,
 } from '../types/studio';
+import {
+  buildGoogleMapsPickerUrl,
+  classifyDistanceTier,
+  estimateRoadDistanceKm,
+  formatCoordsLabel,
+  isShortGoogleMapsUrl,
+  LatLng,
+  parseCoordsFromInput,
+  STUDIO_COORDS,
+} from '../utils/locationHelper';
 import {
   calculateQuote,
   formatDateVi,
@@ -133,6 +143,11 @@ export function BookingSection({
   const [customerName, setCustomerName] = useState('');
   const [customerPhone, setCustomerPhone] = useState('');
   const [location, setLocation] = useState('');
+  const [mapInput, setMapInput] = useState('');
+  const [pinnedCoords, setPinnedCoords] = useState<LatLng | null>(null);
+  const [detectedDistanceKm, setDetectedDistanceKm] = useState<number | null>(null);
+  const [resolvingMap, setResolvingMap] = useState(false);
+  const [mapNotice, setMapNotice] = useState<string | null>(null);
   const [notes, setNotes] = useState('');
   const [allowPortfolio, setAllowPortfolio] = useState(true);
   const [acceptedTerms, setAcceptedTerms] = useState(false);
@@ -233,6 +248,111 @@ export function BookingSection({
     }
   };
 
+  const applyResolvedCoordinates = (coords: LatLng, sourceNote?: string) => {
+    const km = estimateRoadDistanceKm(coords);
+    const tier = classifyDistanceTier(km);
+    setPinnedCoords(coords);
+    setDetectedDistanceKm(km);
+    setDistanceTier(tier);
+    const tierText =
+      tier === 'none'
+        ? 'Miễn phí di chuyển (< 7 km)'
+        : tier === 'mid'
+          ? 'Mức 7–12 km (+20.000đ)'
+          : 'Mức > 12 km (+35.000đ)';
+    setMapNotice(
+      `${sourceNote ? `${sourceNote} · ` : ''}Cách Studio ~${km} km → Tự động chọn: ${tierText}.`,
+    );
+    if (!location.trim()) {
+      setLocation(`Điểm hẹn Google Maps (${formatCoordsLabel(coords)})`);
+    }
+  };
+
+  const handleMapInputChange = async (rawValue: string) => {
+    setMapInput(rawValue);
+    setMapNotice(null);
+    const trimmed = rawValue.trim();
+    if (!trimmed) {
+      setPinnedCoords(null);
+      setDetectedDistanceKm(null);
+      return;
+    }
+
+    const direct = parseCoordsFromInput(trimmed);
+    if (direct) {
+      applyResolvedCoordinates(direct, `Đã nhận tọa độ ${formatCoordsLabel(direct)}`);
+      return;
+    }
+
+    if (isShortGoogleMapsUrl(trimmed)) {
+      setResolvingMap(true);
+      try {
+        const res = await fetch('/api/maps/resolve-link', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ url: trimmed }),
+        });
+        const data = (await res.json().catch(() => ({}))) as {
+          ok?: boolean;
+          lat?: number;
+          lng?: number;
+          error?: string;
+        };
+        if (res.ok && data.ok && typeof data.lat === 'number' && typeof data.lng === 'number') {
+          applyResolvedCoordinates(
+            { lat: data.lat, lng: data.lng },
+            'Đã tách tọa độ từ link Google Maps',
+          );
+        } else {
+          setPinnedCoords(null);
+          setDetectedDistanceKm(null);
+          setMapNotice(
+            data.error ||
+              'Chưa đọc được link rút gọn. Hãy nhấn giữ điểm trên Google Maps rồi copy dãy số tọa độ dán vào đây nhé.',
+          );
+        }
+      } catch {
+        setMapNotice('Không kết nối được máy chủ để giải mã link rút gọn. Bạn có thể dán thẳng dãy số tọa độ.');
+      } finally {
+        setResolvingMap(false);
+      }
+    } else if (/^https?:\/\//i.test(trimmed)) {
+      setPinnedCoords(null);
+      setDetectedDistanceKm(null);
+      setMapNotice(
+        'Link chưa chứa tọa độ. Trên Google Maps, hãy nhấn giữ vào điểm muốn chụp rồi chạm dãy số tọa độ để sao chép dán vào đây.',
+      );
+    }
+  };
+
+  const handleUseCurrentGps = () => {
+    if (typeof navigator === 'undefined' || !navigator.geolocation) {
+      setMapNotice('Trình duyệt không hỗ trợ lấy vị trí GPS. Hãy mở Google Maps để chép tọa độ.');
+      return;
+    }
+    setResolvingMap(true);
+    setMapNotice(null);
+    navigator.geolocation.getCurrentPosition(
+      (pos) => {
+        setResolvingMap(false);
+        const coords: LatLng = {
+          lat: Number(pos.coords.latitude.toFixed(6)),
+          lng: Number(pos.coords.longitude.toFixed(6)),
+        };
+        const label = formatCoordsLabel(coords);
+        setMapInput(label);
+        applyResolvedCoordinates(coords, 'Đã lấy vị trí GPS hiện tại');
+      },
+      () => {
+        setResolvingMap(false);
+        setMapNotice(
+          'Chưa được cấp quyền vị trí GPS. Bạn có thể bấm “Mở Google Maps” bên cạnh để lấy tọa độ dán vào.',
+        );
+      },
+      { enableHighAccuracy: true, timeout: 8000 },
+    );
+  };
+
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
     setFormError(null);
@@ -305,12 +425,19 @@ export function BookingSection({
               ? 6
               : 1 + (addonQuantities['extra-person'] ?? 0);
 
+    const cleanedLocation = location.trim();
+    const locationHasCoords = Boolean(parseCoordsFromInput(cleanedLocation));
+    const finalLocation =
+      pinnedCoords && !locationHasCoords
+        ? `${cleanedLocation} (GPS: ${formatCoordsLabel(pinnedCoords)})`
+        : cleanedLocation;
+
     const newBooking: BookingRecord = {
       bookingCode: generateBookingCode(),
       ownerUid: 'guest-local',
       customerName: customerName.trim(),
       customerPhone: cleanedPhone,
-      location: location.trim(),
+      location: finalLocation,
       date: selectedDate,
       slotId: selectedSlotId,
       slotLabel: slotDef ? `${slotDef.label} · ${slotDef.timeRange}` : selectedSlotId,
@@ -902,10 +1029,86 @@ export function BookingSection({
                   type="text"
                   required
                   value={location}
-                  onChange={(e) => setLocation(e.target.value)}
+                  onChange={(e) => {
+                    const val = e.target.value;
+                    setLocation(val);
+                    const inlineCoords = parseCoordsFromInput(val);
+                    if (inlineCoords) {
+                      setMapInput(formatCoordsLabel(inlineCoords));
+                      applyResolvedCoordinates(inlineCoords, 'Đã nhận tọa độ trong địa điểm');
+                    }
+                  }}
                   placeholder="VD: Cổng trường THPT Châu Thành, hoặc quán cafe ở Long Xuyên"
                   className="mt-1.5 w-full rounded-xl border border-hairline bg-canvas px-3.5 py-2.5 text-sm text-ink placeholder:text-ink-muted focus:border-season focus:outline-none"
                 />
+
+                {/* Google Maps Coordinate Pin & Auto-Distance Helper */}
+                <div className="mt-2.5 rounded-xl border border-hairline bg-canvas p-3.5">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-ink">
+                      <MapPin className="h-3.5 w-3.5 text-season" />
+                      Ghim tọa độ Google Maps &amp; Tự đo khoảng cách (tùy chọn)
+                    </span>
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <a
+                        href={buildGoogleMapsPickerUrl(STUDIO_COORDS)}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="inline-flex items-center gap-1 rounded-lg border border-hairline bg-surface px-2.5 py-1 text-[11px] font-semibold text-ink hover:bg-subtle"
+                      >
+                        <ExternalLink className="h-3 w-3 text-season" />
+                        Mở Google Maps
+                      </a>
+                      <button
+                        type="button"
+                        disabled={resolvingMap}
+                        onClick={handleUseCurrentGps}
+                        className="inline-flex items-center gap-1 rounded-lg border border-hairline bg-surface px-2.5 py-1 text-[11px] font-semibold text-ink hover:bg-subtle disabled:opacity-50"
+                      >
+                        <LocateFixed className="h-3 w-3 text-season" />
+                        Lấy vị trí hiện tại
+                      </button>
+                    </div>
+                  </div>
+
+                  <p className="mt-1.5 text-[11px] leading-relaxed text-ink-secondary">
+                    Mở Google Maps → <strong>nhấn giữ</strong> vào điểm muốn chụp (hoặc chuột phải
+                    trên máy tính) → chạm vào dãy số tọa độ (VD:{' '}
+                    <code className="font-mono-num rounded bg-subtle px-1 py-0.5 text-[10px]">
+                      10.464109, 105.326460
+                    </code>
+                    ) để sao chép và dán vào ô dưới (hoặc dán link Chia sẻ).
+                  </p>
+
+                  <input
+                    id="booking-map-coords"
+                    type="text"
+                    value={mapInput}
+                    onChange={(e) => void handleMapInputChange(e.target.value)}
+                    placeholder="Dán tọa độ (VD: 10.464109, 105.326460) hoặc link Google Maps..."
+                    aria-label="Dán tọa độ hoặc link Google Maps"
+                    className="font-mono-num mt-2 w-full rounded-lg border border-hairline bg-surface px-3 py-2 text-xs text-ink placeholder:text-ink-muted focus:border-season focus:outline-none"
+                  />
+
+                  {resolvingMap && (
+                    <p className="mt-1.5 text-[11px] text-ink-muted">
+                      Đang xác định tọa độ &amp; đo khoảng cách từ Studio...
+                    </p>
+                  )}
+
+                  {mapNotice && (
+                    <p
+                      role="status"
+                      className={`mt-1.5 text-[11px] font-medium ${
+                        pinnedCoords && detectedDistanceKm !== null
+                          ? 'text-emerald-800'
+                          : 'text-amber-800'
+                      }`}
+                    >
+                      {mapNotice}
+                    </p>
+                  )}
+                </div>
               </div>
 
               <div className="mt-4">

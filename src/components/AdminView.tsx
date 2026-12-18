@@ -15,6 +15,7 @@ import {
   Lock,
   LogIn,
   LogOut,
+  MapPin,
   MessageSquare,
   Palette,
   PanelLeftClose,
@@ -62,6 +63,10 @@ import {
 import { countTotalUnreadForAdmin } from '../utils/chatLogic';
 import { compressImageFile, normalizeImageUrl } from '../utils/mediaHelper';
 import { downloadAgreementPdf } from '../utils/pdfAgreement';
+import {
+  buildGoogleMapsDirectionsUrl,
+  parseCoordsFromInput,
+} from '../utils/locationHelper';
 import {
   calculateDeposit,
   calculateGallerySelection,
@@ -2172,6 +2177,24 @@ export function AdminView({
                                 <p className="mt-1 font-mono-num text-[11px] text-ink-muted">
                                   {formatDateVi(b.date)} · {b.slotId} · PIN {b.galleryPin}
                                 </p>
+                                <p className="mt-1 text-[11px] text-ink-secondary">
+                                  {b.location}
+                                </p>
+                                {(() => {
+                                  const coords = parseCoordsFromInput(b.location);
+                                  if (!coords) return null;
+                                  return (
+                                    <a
+                                      href={buildGoogleMapsDirectionsUrl(coords)}
+                                      target="_blank"
+                                      rel="noopener noreferrer"
+                                      className="mt-1 inline-flex items-center gap-1 text-[11px] font-semibold text-season underline underline-offset-2"
+                                    >
+                                      <MapPin className="h-3 w-3" />
+                                      Chỉ đường Google Maps
+                                    </a>
+                                  );
+                                })()}
                                 <p className="mt-1 text-[11px] text-ink-muted">
                                   Đã cọc: <strong>{formatVnd(b.paidAmount)}</strong> /{' '}
                                   {formatVnd(b.depositAmount)} ·{' '}
