@@ -6,6 +6,7 @@ import {
   CheckCircle2,
   ChevronLeft,
   ChevronRight,
+  Columns2,
   Copy,
   Download,
   ExternalLink,
@@ -45,6 +46,8 @@ import {
   wrapSignedCache,
 } from '../utils/antiTamper';
 import { sanitizeExternalHref } from '../utils/mediaHelper';
+import { GalleryCompareModal } from './GalleryCompareModal';
+import { GalleryPhotoboothModal } from './GalleryPhotoboothModal';
 import { WatermarkedProofCanvas } from './WatermarkedProofCanvas';
 import {
   calculateGallerySelection,
@@ -106,6 +109,8 @@ export function GalleryView({
   const [shareCopied, setShareCopied] = useState(false);
   const [activePhotoId, setActivePhotoId] = useState<string | null>(null);
   const [lightboxPhotoId, setLightboxPhotoId] = useState<string | null>(null);
+  const [compareOpen, setCompareOpen] = useState(false);
+  const [photoboothOpen, setPhotoboothOpen] = useState(false);
   const [zipProgress, setZipProgress] = useState<string | null>(null);
   const [qrBalanceError, setQrBalanceError] = useState(false);
   const [checkingPayment, setCheckingPayment] = useState(false);
@@ -1047,6 +1052,26 @@ export function GalleryView({
                     </button>
                   ))}
                 </div>
+                {visiblePhotos.length >= 2 && (
+                  <button
+                    type="button"
+                    onClick={() => setCompareOpen(true)}
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-hairline bg-surface px-2.5 py-1.5 text-xs font-semibold text-ink hover:border-season"
+                  >
+                    <Columns2 className="h-3.5 w-3.5 text-season" />
+                    So sánh 2 ảnh
+                  </button>
+                )}
+                {visiblePhotos.length >= 4 && (
+                  <button
+                    type="button"
+                    onClick={() => setPhotoboothOpen(true)}
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-hairline bg-surface px-2.5 py-1.5 text-xs font-semibold text-ink hover:border-season"
+                  >
+                    <Sparkles className="h-3.5 w-3.5 text-season" />
+                    Photobooth 4 ô
+                  </button>
+                )}
                 {activeGallery.balancePaid && (
                   <button
                     type="button"
@@ -1572,6 +1597,31 @@ export function GalleryView({
             </div>
           </div>
         </div>
+      )}
+
+      {activeGallery && (
+        <>
+          <GalleryCompareModal
+            open={compareOpen}
+            onClose={() => setCompareOpen(false)}
+            photos={visiblePhotos}
+            bookingCode={activeGallery.bookingCode}
+            previewCryptoKey={activeGallery.previewCryptoKey}
+            balancePaid={activeGallery.balancePaid}
+            selectionLocked={activeGallery.selectionLocked}
+            watermarkTampered={watermarkTampered}
+            onToggleSelect={(photoId) =>
+              updatePhoto(photoId, (p) => ({ ...p, selected: !p.selected }))
+            }
+          />
+          <GalleryPhotoboothModal
+            open={photoboothOpen}
+            onClose={() => setPhotoboothOpen(false)}
+            photos={visiblePhotos}
+            bookingCode={activeGallery.bookingCode}
+            balancePaid={activeGallery.balancePaid}
+          />
+        </>
       )}
     </section>
   );

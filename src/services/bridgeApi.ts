@@ -397,6 +397,53 @@ export async function fetchBookingStatusFromWorker(
   }
 }
 
+export interface TrackedBookingSnapshot {
+  bookingCode: string;
+  customerName: string;
+  packageName: string;
+  date: string;
+  slotId: string;
+  slotLabel: string;
+  location: string;
+  status: string;
+  totalAmount: number;
+  depositAmount: number;
+  paidAmount: number;
+  galleryPin: string;
+  hasDriveFolder: boolean;
+  selectionLocked: boolean;
+  balancePaid: boolean;
+}
+
+export async function trackBookingViaWorker(
+  bookingCode: string,
+  last4Phone: string,
+): Promise<TrackedBookingSnapshot> {
+  const { workerUrl } = getBridgeConfig();
+  if (!workerUrl) {
+    throw new Error('Chưa cấu hình Cloudflare Worker URL để tra cứu đơn trực tuyến.');
+  }
+
+  const res = await fetch(`${workerUrl}/api/booking/track`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      bookingCode: bookingCode.trim().toUpperCase(),
+      last4Phone: last4Phone.replace(/\D/g, '').slice(-4),
+    }),
+  });
+
+  const json = (await res.json().catch(() => ({}))) as {
+    ok?: boolean;
+    error?: string;
+    booking?: TrackedBookingSnapshot;
+  };
+  if (!res.ok || !json.ok || !json.booking) {
+    throw new Error(json.error || `Không thể tra cứu đơn hàng (HTTP ${res.status})`);
+  }
+  return json.booking;
+}
+
 export async function unlockGalleryViaWorker(
   bookingCode: string,
   pin: string,

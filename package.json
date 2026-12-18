@@ -11,7 +11,7 @@
     "build:admin": "vite build --mode admin",
     "preview": "vite preview",
     "clean": "rm -rf dist dev-dist server.js",
-    "test": "tsx --test src/services/bridgeApi.test.ts src/utils/antiTamper.test.ts src/utils/appMode.test.ts src/utils/chatLogic.test.ts src/utils/locationHelper.test.ts src/utils/mediaHelper.test.ts src/utils/photoRetouchCanvas.test.ts src/utils/proofCrypto.test.ts src/utils/serverSecurity.test.ts src/utils/studioLogic.test.ts src/utils/uiUxHelpers.test.ts bridge-worker/src/workerLogic.test.ts",
+    "test": "tsx --test src/data/spotPresets.test.ts src/services/bridgeApi.test.ts src/utils/antiTamper.test.ts src/utils/appMode.test.ts src/utils/chatLogic.test.ts src/utils/locationHelper.test.ts src/utils/mediaHelper.test.ts src/utils/photoRetouchCanvas.test.ts src/utils/proofCrypto.test.ts src/utils/serverSecurity.test.ts src/utils/studioLogic.test.ts src/utils/uiUxHelpers.test.ts bridge-worker/src/workerLogic.test.ts",
     "lint": "tsc --noEmit && eslint ."
   },
   "dependencies": {

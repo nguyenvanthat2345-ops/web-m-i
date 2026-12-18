@@ -1,6 +1,13 @@
-import { CalendarDays, Check, Copy, ExternalLink, Info, LocateFixed, MapPin, Minus, Plus, Tag } from 'lucide-react';
+import { CalendarDays, Check, Copy, ExternalLink, Info, LocateFixed, MapPin, Minus, Plus, Sparkles, Tag } from 'lucide-react';
 import { useEffect, useMemo, useState } from 'react';
 import { TIME_SLOTS } from '../data/catalog';
+import {
+  AN_GIANG_SHOOTING_SPOTS,
+  QuizBudget,
+  QuizGroupSize,
+  QuizVibe,
+  recommendPackageFromQuiz,
+} from '../data/spotPresets';
 import { BookingPrefillPayload } from '../types/ai';
 import {
   AddonItem,
@@ -110,6 +117,11 @@ export function BookingSection({
 
   const [categoryFilter, setCategoryFilter] = useState<'all' | PackageCategory>('all');
   const [quoteCopied, setQuoteCopied] = useState(false);
+  const [quizOpen, setQuizOpen] = useState(false);
+  const [quizGroup, setQuizGroup] = useState<QuizGroupSize>('solo');
+  const [quizVibe, setQuizVibe] = useState<QuizVibe>('casual');
+  const [quizBudget, setQuizBudget] = useState<QuizBudget>('mid');
+  const [quizResultNote, setQuizResultNote] = useState<string | null>(null);
 
   const [selectedPkgId, setSelectedPkgId] = useState<string>(
     initialPackageId && visiblePackages.some((p) => p.id === initialPackageId)
@@ -148,6 +160,7 @@ export function BookingSection({
   const [detectedDistanceKm, setDetectedDistanceKm] = useState<number | null>(null);
   const [resolvingMap, setResolvingMap] = useState(false);
   const [mapNotice, setMapNotice] = useState<string | null>(null);
+  const [spotTip, setSpotTip] = useState<{ bestTime: string; outfitTip: string } | null>(null);
   const [notes, setNotes] = useState('');
   const [allowPortfolio, setAllowPortfolio] = useState(true);
   const [acceptedTerms, setAcceptedTerms] = useState(false);
@@ -543,13 +556,134 @@ export function BookingSection({
             })}
           </div>
 
-          <a
-            href="#booking"
-            className="font-mono-num shrink-0 whitespace-nowrap text-xs font-semibold text-season underline underline-offset-4 hover:opacity-80"
-          >
-            Đi tới chọn ngày &amp; đặt lịch →
-          </a>
+          <div className="flex flex-wrap items-center gap-3">
+            <button
+              type="button"
+              onClick={() => setQuizOpen((v) => !v)}
+              className="inline-flex items-center gap-1.5 rounded-xl border border-season/40 bg-season-soft px-3 py-1.5 text-xs font-semibold text-season transition-colors hover:opacity-90"
+            >
+              <Sparkles className="h-3.5 w-3.5" />
+              {quizOpen ? 'Ẩn gợi ý nhanh' : 'Gợi ý gói trong 15 giây'}
+            </button>
+            <a
+              href="#booking"
+              className="font-mono-num shrink-0 whitespace-nowrap text-xs font-semibold text-season underline underline-offset-4 hover:opacity-80"
+            >
+              Đi tới chọn ngày &amp; đặt lịch →
+            </a>
+          </div>
         </div>
+
+        {/* 15-Second Smart Package Recommender Quiz */}
+        {quizOpen && (
+          <div className="mt-5 rounded-2xl border border-season/30 bg-surface p-5">
+            <div className="grid grid-cols-1 gap-4 md:grid-cols-4">
+              <div>
+                <p className="text-xs font-semibold text-ink">1. Đi mấy người?</p>
+                <div className="mt-2 flex flex-wrap gap-1.5">
+                  {(
+                    [
+                      ['solo', '1 mình'],
+                      ['duo_squad', '2–4 bạn'],
+                      ['class', 'Nhóm / Lớp'],
+                    ] as const
+                  ).map(([val, label]) => (
+                    <button
+                      key={val}
+                      type="button"
+                      onClick={() => setQuizGroup(val)}
+                      className={`rounded-lg px-2.5 py-1.5 text-xs font-medium ${
+                        quizGroup === val
+                          ? 'bg-season text-[var(--accent-on)]'
+                          : 'border border-hairline bg-canvas text-ink-secondary'
+                      }`}
+                    >
+                      {label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <div>
+                <p className="text-xs font-semibold text-ink">2. Chụp dịp gì?</p>
+                <div className="mt-2 flex flex-wrap gap-1.5">
+                  {(
+                    [
+                      ['casual', 'Ngoại cảnh / Áo dài'],
+                      ['night_reels', 'Phố đêm / Reels'],
+                      ['sport', 'Thể thao'],
+                      ['yearbook', 'Kỷ yếu'],
+                    ] as const
+                  ).map(([val, label]) => (
+                    <button
+                      key={val}
+                      type="button"
+                      onClick={() => setQuizVibe(val)}
+                      className={`rounded-lg px-2.5 py-1.5 text-xs font-medium ${
+                        quizVibe === val
+                          ? 'bg-season text-[var(--accent-on)]'
+                          : 'border border-hairline bg-canvas text-ink-secondary'
+                      }`}
+                    >
+                      {label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <div>
+                <p className="text-xs font-semibold text-ink">3. Ngân sách?</p>
+                <div className="mt-2 flex flex-wrap gap-1.5">
+                  {(
+                    [
+                      ['low', 'Tiết kiệm'],
+                      ['mid', 'Cân bằng'],
+                      ['high', 'Chụp kỹ'],
+                    ] as const
+                  ).map(([val, label]) => (
+                    <button
+                      key={val}
+                      type="button"
+                      onClick={() => setQuizBudget(val)}
+                      className={`rounded-lg px-2.5 py-1.5 text-xs font-medium ${
+                        quizBudget === val
+                          ? 'bg-season text-[var(--accent-on)]'
+                          : 'border border-hairline bg-canvas text-ink-secondary'
+                      }`}
+                    >
+                      {label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <div className="flex flex-col justify-end">
+                <button
+                  type="button"
+                  onClick={() => {
+                    const rec = recommendPackageFromQuiz(quizGroup, quizVibe, quizBudget);
+                    const matched = visiblePackages.find((p) => p.id === rec.packageId);
+                    if (matched) {
+                      setSelectedPkgId(matched.id);
+                      setCategoryFilter('all');
+                      setQuizResultNote(
+                        `Gợi ý cho bạn: ${matched.name} (${formatVnd(matched.price)}) — ${rec.reason}`,
+                      );
+                    }
+                  }}
+                  className="rounded-xl bg-season px-4 py-2.5 text-xs font-semibold text-[var(--accent-on)] transition-opacity hover:opacity-90"
+                >
+                  Chọn gói phù hợp ngay
+                </button>
+              </div>
+            </div>
+            {quizResultNote && (
+              <p role="status" className="mt-3 text-xs font-semibold text-season">
+                {quizResultNote}
+              </p>
+            )}
+          </div>
+        )}
 
         {/* 13 Official Packages grouped cleanly */}
         <div className="mt-8 space-y-10">
@@ -1041,6 +1175,32 @@ export function BookingSection({
                   placeholder="VD: Cổng trường THPT Châu Thành, hoặc quán cafe ở Long Xuyên"
                   className="mt-1.5 w-full rounded-xl border border-hairline bg-canvas px-3.5 py-2.5 text-sm text-ink placeholder:text-ink-muted focus:border-season focus:outline-none"
                 />
+
+                {/* 1-Tap Popular Shooting Spots in Chau Thanh & Long Xuyen */}
+                <div className="mt-2 flex flex-wrap items-center gap-1.5">
+                  <span className="text-[11px] text-ink-muted">Gợi ý điểm đẹp:</span>
+                  {AN_GIANG_SHOOTING_SPOTS.map((spot) => (
+                    <button
+                      key={spot.id}
+                      type="button"
+                      onClick={() => {
+                        setLocation(spot.name);
+                        setMapInput(formatCoordsLabel(spot.coords));
+                        applyResolvedCoordinates(spot.coords, `Đã chọn ${spot.area}`);
+                        setSpotTip({ bestTime: spot.bestTime, outfitTip: spot.outfitTip });
+                      }}
+                      className="rounded-lg border border-hairline bg-canvas px-2.5 py-1 text-[11px] font-medium text-ink-secondary transition-colors hover:border-season hover:text-ink"
+                    >
+                      {spot.name}
+                    </button>
+                  ))}
+                </div>
+                {spotTip && (
+                  <p className="mt-1.5 rounded-lg bg-season-soft px-3 py-1.5 text-[11px] text-ink">
+                    <strong>Mẹo góc chụp:</strong> Giờ đẹp {spotTip.bestTime} · Trang phục:{' '}
+                    {spotTip.outfitTip}.
+                  </p>
+                )}
 
                 {/* Google Maps Coordinate Pin & Auto-Distance Helper */}
                 <div className="mt-2.5 rounded-xl border border-hairline bg-canvas p-3.5">

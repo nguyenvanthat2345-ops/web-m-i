@@ -96,6 +96,9 @@ const LazyShareQrModal = lazy(() =>
 const LazyTermsModal = lazy(() =>
   import('./components/TermsModal').then((mod) => ({ default: mod.TermsModal })),
 );
+const LazyOrderTrackerModal = lazy(() =>
+  import('./components/OrderTrackerModal').then((mod) => ({ default: mod.OrderTrackerModal })),
+);
 
 export default function App() {
   const initialLocal = useMemo(() => loadLocalState(), []);
@@ -154,6 +157,7 @@ export default function App() {
   const [liveChatInitialDraft, setLiveChatInitialDraft] = useState<string>('');
   const [shareQrOpen, setShareQrOpen] = useState(false);
   const [termsOpen, setTermsOpen] = useState(false);
+  const [trackerOpen, setTrackerOpen] = useState(false);
   const [galleryPreload, setGalleryPreload] = useState<{ code: string; pin: string }>({
     code: urlParams.get('id') || '',
     pin: '',
@@ -771,6 +775,7 @@ export default function App() {
             sticky={uiUx.stickyNavbar}
             buttonStyle={uiUx.buttonStyle}
             onNavigate={handleNavigate}
+            onOpenTracker={() => setTrackerOpen(true)}
           />
         </>
       ) : (
@@ -1315,6 +1320,22 @@ export default function App() {
       {termsOpen && (
         <Suspense fallback={null}>
           <LazyTermsModal siteContent={siteContent} onClose={() => setTermsOpen(false)} />
+        </Suspense>
+      )}
+
+      {/* Order Progress Tracker Modal */}
+      {trackerOpen && (
+        <Suspense fallback={null}>
+          <LazyOrderTrackerModal
+            open={trackerOpen}
+            onClose={() => setTrackerOpen(false)}
+            bookings={bookings}
+            galleries={galleries}
+            onOpenGallery={(code, pin) => {
+              setGalleryPreload({ code, pin });
+              handleNavigate('gallery');
+            }}
+          />
         </Suspense>
       )}
     </div>

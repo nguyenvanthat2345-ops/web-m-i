@@ -1460,6 +1460,107 @@ async function handleAdminTestPush(request: Request, env: WorkerEnv): Promise<Re
   return jsonResponse(request, env, { ok: true, ...result });
 }
 
+async function handleTrackBooking(request: Request, env: WorkerEnv): Promise<Response> {
+  const ip = getClientIp(request);
+  const rate = edgeLimiter.checkRate(`booking-track:${ip}`, 25, 10 * 60_000);
+  if (!rate.allowed) {
+    return jsonResponse(
+      request,
+      env,
+      { ok: false, error: 'Thao tác quá nhanh. Vui lòng thử lại sau ít phút.' },
+      429,
+      { 'Retry-After': String(rate.retryAfterSec) },
+    );
+  }
+
+  let body: Record<string, unknown>;
+  try {
+    body = stripDangerousKeys((await request.json()) as Record<string, unknown>);
+  } catch {
+    return jsonResponse(request, env, { ok: false, error: 'Invalid JSON body' }, 400);
+  }
+
+  const bookingCode = normalizeBookingCode(body.bookingCode);
+  const last4Phone = typeof body.last4Phone === 'string' ? body.last4Phone.replace(/\D/g, '') : '';
+  if (!isValidBookingCode(bookingCode) || !/^\d{4}$/.test(last4Phone)) {
+    return jsonResponse(
+      request,
+      env,
+      { ok: false, error: 'Vui lòng nhập đúng mã đơn và 4 số cuối số điện thoại đặt lịch.' },
+      400,
+    );
+  }
+
+  const trackLockKey = `booking-track:${ip}:${bookingCode}`;
+  const lockRemaining = edgeLimiter.getLockoutRemainingSec(trackLockKey);
+  if (lockRemaining > 0) {
+    return jsonResponse(
+      request,
+      env,
+      {
+        ok: false,
+        error: `Bạn đã nhập sai quá nhiều lần. Vui lòng thử lại sau ${lockRemaining} giây.`,
+        retryAfterSec: lockRemaining,
+      },
+      429,
+      { 'Retry-After': String(lockRemaining) },
+    );
+  }
+
+  const booking = await getFirestoreDoc(env, 'bookings', bookingCode);
+  if (!booking) {
+    edgeLimiter.recordFailure(trackLockKey, GALLERY_PIN_LOCKOUT_TIERS);
+    return jsonResponse(
+      request,
+      env,
+      { ok: false, error: 'Không tìm thấy đơn hàng hoặc 4 số cuối SĐT chưa khớp.' },
+      404,
+    );
+  }
+
+  const storedPhoneDigits =
+    typeof booking.customerPhone === 'string' ? booking.customerPhone.replace(/\D/g, '') : '';
+  const storedLast4 = storedPhoneDigits.slice(-4);
+  if (storedLast4.length !== 4 || !timingSafeEqualStr(last4Phone, storedLast4)) {
+    edgeLimiter.recordFailure(trackLockKey, GALLERY_PIN_LOCKOUT_TIERS);
+    return jsonResponse(
+      request,
+      env,
+      { ok: false, error: 'Không tìm thấy đơn hàng hoặc 4 số cuối SĐT chưa khớp.' },
+      403,
+    );
+  }
+
+  edgeLimiter.clearFailures(trackLockKey);
+  const gallery = await getFirestoreDoc(env, 'galleries', bookingCode);
+
+  return jsonResponse(request, env, {
+    ok: true,
+    booking: {
+      bookingCode,
+      customerName: typeof booking.customerName === 'string' ? booking.customerName : '',
+      packageName: typeof booking.packageName === 'string' ? booking.packageName : '',
+      date: typeof booking.date === 'string' ? booking.date : '',
+      slotId: typeof booking.slotId === 'string' ? booking.slotId : '',
+      slotLabel: typeof booking.slotLabel === 'string' ? booking.slotLabel : '',
+      location: typeof booking.location === 'string' ? booking.location : '',
+      status: typeof booking.status === 'string' ? booking.status : 'pending',
+      totalAmount: Number(booking.totalAmount) || 0,
+      depositAmount: Number(booking.depositAmount) || 0,
+      paidAmount: Number(booking.paidAmount) || 0,
+      galleryPin:
+        typeof booking.galleryPin === 'string'
+          ? booking.galleryPin
+          : typeof gallery?.pin === 'string'
+            ? gallery.pin
+            : '',
+      hasDriveFolder: Boolean(booking.driveFolderId || gallery?.driveFolderId),
+      selectionLocked: Boolean(gallery?.selectionLocked),
+      balancePaid: Boolean(gallery?.balancePaid),
+    },
+  });
+}
+
 export default {
   async fetch(request: Request, env: WorkerEnv): Promise<Response> {
     if (request.method === 'OPTIONS') {
@@ -1505,6 +1606,10 @@ export default {
       if (request.method === 'GET' && path.startsWith('/api/booking/status/')) {
         const code = decodeURIComponent(path.slice('/api/booking/status/'.length));
         return await handleBookingStatus(request, env, code);
+      }
+
+      if (request.method === 'POST' && path === '/api/booking/track') {
+        return await handleTrackBooking(request, env);
       }
 
       if (request.method === 'POST' && path === '/api/gallery/unlock') {

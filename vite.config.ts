@@ -87,9 +87,24 @@ export default defineConfig(({command, mode}) => {
           skipWaiting: true,
           clientsClaim: true,
           cleanupOutdatedCaches: true,
-          globPatterns: ['**/*.{js,css,html,ico,png,svg,woff,woff2}'],
-          maximumFileSizeToCacheInBytes: 4 * 1024 * 1024,
+          // Precache only core app shell & small icons; large showcase images load lazily via CacheFirst runtimeCaching
+          globPatterns: ['**/*.{js,css,html,ico,svg,woff,woff2}'],
+          maximumFileSizeToCacheInBytes: 2 * 1024 * 1024,
           runtimeCaching: [
+            {
+              urlPattern: /\/assets\/.*\.(?:png|jpe?g|webp|avif)$/i,
+              handler: 'CacheFirst',
+              options: {
+                cacheName: 'nostaldern-local-images',
+                expiration: {
+                  maxEntries: 40,
+                  maxAgeSeconds: 60 * 60 * 24 * 30,
+                },
+                cacheableResponse: {
+                  statuses: [0, 200],
+                },
+              },
+            },
             {
               urlPattern: /^https:\/\/fonts\.googleapis\.com\/.*/i,
               handler: 'CacheFirst',

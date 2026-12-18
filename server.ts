@@ -7,6 +7,7 @@ import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import { promisify } from 'util';
+import zlib from 'zlib';
 import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
 import type { Content, FunctionDeclaration } from '@google/genai';
 import { ADDONS, ADMIN_EMAIL, DEFAULT_CUSTOM_PROMOS, DEFAULT_SEASONAL_CAMPAIGNS, PACKAGES } from './src/data/catalog.ts';
@@ -2012,6 +2013,72 @@ self.addEventListener('activate', (event) => {
     });
     app.use(vite.middlewares);
   } else {
+    // Lightweight in-memory Gzip cache for production JS/CSS/HTML/JSON (~70% smaller transfer on 4G)
+    const gzipCache = new Map<string, { buf: Buffer; mime: string }>();
+    const COMPRESSIBLE_MIME: Record<string, string> = {
+      '.js': 'application/javascript; charset=utf-8',
+      '.mjs': 'application/javascript; charset=utf-8',
+      '.css': 'text/css; charset=utf-8',
+      '.html': 'text/html; charset=utf-8',
+      '.svg': 'image/svg+xml',
+      '.json': 'application/json; charset=utf-8',
+      '.webmanifest': 'application/manifest+json; charset=utf-8',
+    };
+
+    app.use((req: Request, res: Response, next: NextFunction) => {
+      if (req.method !== 'GET') {
+        next();
+        return;
+      }
+      const acceptEnc = String(req.headers['accept-encoding'] || '');
+      if (!acceptEnc.includes('gzip')) {
+        next();
+        return;
+      }
+      const reqPath = req.path === '/' ? '/index.html' : req.path;
+      const ext = path.extname(reqPath).toLowerCase();
+      const mime = COMPRESSIBLE_MIME[ext];
+      if (!mime) {
+        next();
+        return;
+      }
+      const fullPath = path.resolve(distDir, reqPath.replace(/^\/+/, ''));
+      if (!fullPath.startsWith(distDir + path.sep) || !fs.existsSync(fullPath)) {
+        next();
+        return;
+      }
+      try {
+        if (!fs.statSync(fullPath).isFile()) {
+          next();
+          return;
+        }
+        const isImmutable = /[\\/]assets[\\/].*-[A-Za-z0-9_-]{8,}\.(js|css)$/.test(fullPath);
+        let entry = isImmutable ? gzipCache.get(fullPath) : undefined;
+        if (!entry) {
+          const rawBuf = fs.readFileSync(fullPath);
+          if (rawBuf.byteLength < 1024) {
+            next();
+            return;
+          }
+          entry = { buf: zlib.gzipSync(rawBuf, { level: 6 }), mime };
+          if (isImmutable && gzipCache.size < 120) {
+            gzipCache.set(fullPath, entry);
+          }
+        }
+        res.setHeader('Content-Type', entry.mime);
+        res.setHeader('Content-Encoding', 'gzip');
+        res.setHeader('Vary', 'Accept-Encoding');
+        if (isImmutable) {
+          res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+        } else {
+          res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+        }
+        res.send(entry.buf);
+      } catch {
+        next();
+      }
+    });
+
     app.use(
       express.static(distDir, {
         setHeaders(res, filePath) {

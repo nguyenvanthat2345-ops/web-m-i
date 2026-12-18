@@ -1,4 +1,4 @@
-import { Menu, X } from 'lucide-react';
+import { Menu, Search, X } from 'lucide-react';
 import { useState } from 'react';
 import { BRAND_LOGO_URL } from '../data/catalog';
 import { AppViewRoute } from '../utils/appMode';
@@ -13,6 +13,7 @@ interface NavbarProps {
   sticky?: boolean;
   buttonStyle?: 'solid' | 'outline' | 'pill';
   onNavigate: (route: AppRoute, sectionId?: string) => void;
+  onOpenTracker?: () => void;
 }
 
 export function Navbar({
@@ -23,6 +24,7 @@ export function Navbar({
   sticky = true,
   buttonStyle = 'solid',
   onNavigate,
+  onOpenTracker,
 }: NavbarProps) {
   const [mobileOpen, setMobileOpen] = useState(false);
 
@@ -110,8 +112,21 @@ export function Navbar({
           </button>
         </nav>
 
-        {/* Zone 3: 1 Primary CTA */}
+        {/* Zone 3: Tracker + Primary CTA */}
         <div className="flex shrink-0 items-center gap-2">
+          {onOpenTracker && (
+            <button
+              type="button"
+              onClick={() => {
+                setMobileOpen(false);
+                onOpenTracker();
+              }}
+              className="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-full border border-hairline bg-white px-3 py-2 text-xs font-medium text-ink transition-colors hover:border-ink/40 hover:bg-canvas"
+            >
+              <Search className="h-3.5 w-3.5 text-season" />
+              <span className="hidden sm:inline">Tra cứu đơn</span>
+            </button>
+          )}
           <button
             type="button"
             onClick={() => handleNav('home', 'booking')}
@@ -171,6 +186,19 @@ export function Navbar({
             >
               {chatLabel}
             </button>
+            {onOpenTracker && (
+              <button
+                type="button"
+                onClick={() => {
+                  setMobileOpen(false);
+                  onOpenTracker();
+                }}
+                className="flex items-center gap-2 py-1.5 text-left text-season"
+              >
+                <Search className="h-4 w-4" />
+                Tra cứu tiến độ đơn
+              </button>
+            )}
             <button
               type="button"
               onClick={() => handleNav('home', 'booking')}
