@@ -1442,4 +1442,33 @@ export default {
       );
     }
   },
+
+  async scheduled(
+    _controller: { scheduledTime?: number; cron?: string },
+    env: WorkerEnv,
+    ctx: { waitUntil(promise: Promise<unknown>): void },
+  ): Promise<void> {
+    const rawTarget = (env.KEEPALIVE_HEALTH_URL || 'https://nostaldern-studio.onrender.com/api/health').trim();
+    let safeUrl = '';
+    try {
+      const parsed = new URL(rawTarget);
+      if (parsed.protocol === 'https:') {
+        safeUrl = parsed.toString();
+      }
+    } catch {
+      return;
+    }
+    if (!safeUrl) return;
+
+    ctx.waitUntil(
+      fetch(safeUrl, {
+        method: 'GET',
+        headers: {
+          'User-Agent': 'nostaldern-keepalive/1.0',
+          'Cache-Control': 'no-cache',
+        },
+        signal: AbortSignal.timeout(15_000),
+      }).catch(() => undefined),
+    );
+  },
 };

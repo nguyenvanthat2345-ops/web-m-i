@@ -61,7 +61,7 @@ using System.Windows.Forms;
 
 internal static class Program
 {
-    private const string LocalAdminUrl = "http://localhost:3100";
+    private const string LocalAdminUrl = "http://localhost:3000/?mode=admin";
     private const string MutexName = "NostaldernAdminStudio_Tray_Mutex_v2";
     private const string QuitEventName = "NostaldernAdminStudio_Quit_Event_v2";
 
@@ -144,7 +144,7 @@ internal static class Program
             if (stopMode)
             {
                 SignalTrayExit();
-                StopPort3100Server();
+                StopPort3000Server();
                 return;
             }
 
@@ -799,7 +799,7 @@ internal static class Program
                     }
 
                     setProgress("Phat hien ban moi " + shortSha + "! Dang tam dung may chu cuc bo...", 10);
-                    StopPort3100Server();
+                    StopPort3000Server();
                     if (Interlocked.CompareExchange(ref cancelled, 0, 0) != 0) return;
 
                     string pkgJsonPath = Path.Combine(_projectRootDir, "package.json");
@@ -1038,12 +1038,12 @@ internal static class Program
             {
                 _modeLabelItem.Text = _mode == "cloud"
                     ? ("Che do: Cloud Online" + (string.IsNullOrEmpty(_cloudUrl) ? " (Chua dan link)" : ""))
-                    : "Che do: Local (127.0.0.1:3100)";
+                    : "Che do: Local (localhost:3000)";
             }
             if (_toggleModeItem != null)
             {
                 _toggleModeItem.Text = _mode == "cloud"
-                    ? "Chuyen sang che do Local (3100)"
+                    ? "Chuyen sang che do Local (3000)"
                     : "Chuyen sang che do Cloud Online";
             }
             if (_autoUpdateStatusItem != null)
@@ -1056,7 +1056,7 @@ internal static class Program
             {
                 _trayIcon.Text = _mode == "cloud"
                     ? "Nostaldern Admin Studio (Cloud)"
-                    : "Nostaldern Admin Studio (Local 3100)";
+                    : "Nostaldern Admin Studio (Local 3000)";
             }
         }
         catch { }
@@ -1151,7 +1151,7 @@ internal static class Program
                 _mode = "local";
                 SaveConfig();
                 UpdateTrayLabels();
-                ShowBalloon("Nostaldern Admin Studio", "Da chuyen sang che do Local (cong 3100).");
+                ShowBalloon("Nostaldern Admin Studio", "Da chuyen sang che do Local (cong 3000).");
             }
             else
             {
@@ -1165,7 +1165,7 @@ internal static class Program
                     SaveConfig();
                     UpdateTrayLabels();
                 }
-                StopPort3100Server();
+                StopPort3000Server();
                 ShowBalloon("Nostaldern Admin Studio", "Da chuyen sang che do Cloud Online.");
             }
         };
@@ -1211,7 +1211,7 @@ internal static class Program
             }
         };
 
-        ToolStripMenuItem restartItem = new ToolStripMenuItem("Khoi dong lai may chu Local (3100)");
+        ToolStripMenuItem restartItem = new ToolStripMenuItem("Khoi dong lai may chu Local (3000)");
         restartItem.Click += delegate
         {
             if (_mode == "cloud")
@@ -1222,11 +1222,11 @@ internal static class Program
             }
             ThreadPool.QueueUserWorkItem(delegate
             {
-                StopPort3100Server();
+                StopPort3000Server();
                 Thread.Sleep(400);
                 if (EnsureLocalServerRunning(true))
                 {
-                    ShowBalloon("Nostaldern Admin Studio", "Da khoi dong lai may chu Local tren cong 3100.");
+                    ShowBalloon("Nostaldern Admin Studio", "Da khoi dong lai may chu Local tren cong 3000.");
                 }
             });
         };
@@ -1350,7 +1350,7 @@ internal static class Program
     {
         LoadConfig();
         List<string> lines = new List<string>();
-        lines.Add("Che do dang chay: " + (_mode == "cloud" ? "Cloud Online" : "Local (127.0.0.1:3100)"));
+        lines.Add("Che do dang chay: " + (_mode == "cloud" ? "Cloud Online" : "Local (localhost:3000)"));
 
         if (!string.IsNullOrEmpty(_projectRootDir))
         {
@@ -1458,7 +1458,7 @@ internal static class Program
         }
         catch { }
 
-        StopPort3100Server();
+        StopPort3000Server();
 
         try
         {
@@ -1526,7 +1526,7 @@ internal static class Program
         if (showErrorDialog)
         {
             string logTail = ReadLogTail(_logPath);
-            string msg = "Khong the khoi dong may chu Local tren cong 3100.\n\nThu muc du an:\n" + _projectRootDir;
+            string msg = "Khong the khoi dong may chu Local tren cong 3000.\n\nThu muc du an:\n" + _projectRootDir;
             if (!string.IsNullOrEmpty(logTail)) msg += "\n\nChi tiet loi:\n" + logTail;
             MessageBox.Show(msg, "Nostaldern Admin Studio", MessageBoxButtons.OK, MessageBoxIcon.Error);
         }
@@ -1534,7 +1534,7 @@ internal static class Program
         return false;
     }
 
-    private static void StopPort3100Server()
+    private static void StopPort3000Server()
     {
         try
         {
@@ -1552,7 +1552,7 @@ internal static class Program
         try
         {
             ProcessStartInfo ps = new ProcessStartInfo("powershell.exe",
-                "-NoProfile -ExecutionPolicy Bypass -Command \"try { (Get-NetTCPConnection -LocalPort 3100 -State Listen -ErrorAction Stop | Select-Object -ExpandProperty OwningProcess -Unique) | ForEach-Object { Stop-Process -Id $_ -Force -ErrorAction SilentlyContinue } } catch {}\"");
+                "-NoProfile -ExecutionPolicy Bypass -Command \"try { (Get-NetTCPConnection -LocalPort 3000 -State Listen -ErrorAction Stop | Select-Object -ExpandProperty OwningProcess -Unique) | ForEach-Object { Stop-Process -Id $_ -Force -ErrorAction SilentlyContinue } } catch {}\"");
             ps.CreateNoWindow = true;
             ps.UseShellExecute = false;
             Process p = Process.Start(ps);

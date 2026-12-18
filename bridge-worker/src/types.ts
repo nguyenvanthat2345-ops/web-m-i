@@ -20,6 +20,7 @@ export interface WorkerEnv {
   ALLOWED_ORIGINS?: string;
   DRIVE_ROOT_FOLDER_NAME?: string;
   ADMIN_EMAIL?: string;
+  KEEPALIVE_HEALTH_URL?: string;
 }
 
 export type DriveFolderKind = 'raw' | 'retouch';

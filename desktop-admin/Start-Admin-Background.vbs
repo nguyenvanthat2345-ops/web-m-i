@@ -6,7 +6,7 @@ Set shell = CreateObject("WScript.Shell")
 
 scriptDir = fso.GetParentFolderName(WScript.ScriptFullName)
 rootDir = fso.GetParentFolderName(scriptDir)
-adminUrl = "http://127.0.0.1:3100"
+adminUrl = "http://localhost:3000/api/health"
 viteBin = rootDir & "\node_modules\.bin\vite.cmd"
 logPath = scriptDir & "\admin-server.log"
 

@@ -13,7 +13,7 @@ if exist "%SCRIPT_DIR%\NostaldernAdmin.exe" (
 powershell -NoProfile -ExecutionPolicy Bypass -Command ^
     "Get-Process -Name 'NostaldernAdmin' -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue; " ^
     "$pids = @(); " ^
-    "try { $pids += (Get-NetTCPConnection -LocalPort 3100 -State Listen -ErrorAction Stop | Select-Object -ExpandProperty OwningProcess -Unique) } catch {}; " ^
+    "try { $pids += (Get-NetTCPConnection -LocalPort 3000 -State Listen -ErrorAction Stop | Select-Object -ExpandProperty OwningProcess -Unique) } catch {}; " ^
     "foreach ($id in ($pids | Sort-Object -Unique)) { Stop-Process -Id $id -Force -ErrorAction SilentlyContinue }; " ^
     "$paths = @(" ^
     "  (Join-Path ([Environment]::GetFolderPath('Desktop')) 'Nostaldern Admin Studio.lnk')," ^

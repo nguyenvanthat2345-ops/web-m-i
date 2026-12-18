@@ -5,7 +5,7 @@
   "type": "module",
   "scripts": {
     "dev": "tsx server.ts",
-    "admin": "tsx server.ts --port=3100 --host=127.0.0.1 --mode=admin",
+    "admin": "tsx server.ts --port=3000 --host=0.0.0.0 --mode=admin",
     "start": "node server.ts",
     "build": "vite build",
     "build:admin": "vite build --mode admin",

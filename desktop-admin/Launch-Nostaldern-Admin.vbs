@@ -6,7 +6,7 @@ Set shell = CreateObject("WScript.Shell")
 
 scriptDir = fso.GetParentFolderName(WScript.ScriptFullName)
 rootDir = fso.GetParentFolderName(scriptDir)
-adminUrl = "http://localhost:3100"
+adminUrl = "http://localhost:3000/?mode=admin"
 viteBin = rootDir & "\node_modules\.bin\vite.cmd"
 logPath = scriptDir & "\admin-server.log"
 
@@ -80,7 +80,7 @@ If Not IsServerReady(adminUrl) Then
     Next
 
     If Not ready Then
-        MsgBox "Khong the khoi dong Nostaldern Admin Desktop tren cong 3100." & vbCrLf & vbCrLf & _
+        MsgBox "Khong the khoi dong Nostaldern Admin Desktop tren cong 3000." & vbCrLf & vbCrLf & _
                "Hay xem file log: " & logPath & vbCrLf & _
                "Hoac mo Terminal trong thu muc du an va chay: npm run admin", _
                vbCritical, "Nostaldern Admin Studio"
