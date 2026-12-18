@@ -1,7 +1,17 @@
-import { Plus, RotateCcw, Trash2 } from 'lucide-react';
+import { ExternalLink, MapPin, Plus, RotateCcw, Trash2 } from 'lucide-react';
 import { useState } from 'react';
 import { ADDONS as DEFAULT_ADDONS, PACKAGES as DEFAULT_PACKAGES } from '../../data/catalog';
 import { AddonItem, PackageCategory, PhotoPackage } from '../../types/studio';
+import {
+  buildGoogleMapsDirectionsUrl,
+  buildGoogleMapsPickerUrl,
+  estimateRoadDistanceKm,
+  formatCoordsLabel,
+  isShortGoogleMapsUrl,
+  parseCoordsFromInput,
+  STUDIO_COORDS,
+} from '../../utils/locationHelper';
+import { sanitizeExternalHref } from '../../utils/mediaHelper';
 import { formatVnd } from '../../utils/studioLogic';
 
 interface AdminPricingPanelProps {
@@ -35,15 +45,61 @@ export function AdminPricingPanel({
   const [newDuration, setNewDuration] = useState('45 phút');
   const [newRetouch, setNewRetouch] = useState(8);
   const [newDesc, setNewDesc] = useState('');
+  const [newLocation, setNewLocation] = useState('');
+  const [newMapUrl, setNewMapUrl] = useState('');
   const [selectedPkgId, setSelectedPkgId] = useState(packages[0]?.id || '');
 
   const editingPkg = packages.find((p) => p.id === selectedPkgId) ?? packages[0];
+
+  const renderLocationHint = (locName?: string, mapRaw?: string) => {
+    const coords = parseCoordsFromInput(mapRaw) || parseCoordsFromInput(locName);
+    const shortUrl = isShortGoogleMapsUrl(mapRaw) || isShortGoogleMapsUrl(locName);
+    if (coords) {
+      const km = estimateRoadDistanceKm(coords);
+      return (
+        <p className="mt-1 flex flex-wrap items-center gap-2 text-[11px] text-[#4A6B5D]">
+          <span>
+            ✓ Đã nhận tọa độ <span className="font-mono-num">{formatCoordsLabel(coords)}</span> (~{km} km từ studio)
+          </span>
+          <a
+            href={buildGoogleMapsDirectionsUrl(coords)}
+            target="_blank"
+            rel="noopener noreferrer"
+            className="inline-flex items-center gap-1 font-semibold underline"
+          >
+            Xem Maps <ExternalLink className="h-3 w-3" />
+          </a>
+        </p>
+      );
+    }
+    if (shortUrl) {
+      const safe = sanitizeExternalHref(mapRaw || locName || '');
+      return (
+        <p className="mt-1 flex flex-wrap items-center gap-2 text-[11px] text-ink-secondary">
+          <span>✓ Đã lưu link rút gọn Google Maps (khách sẽ bấm mở để lấy tọa độ chi tiết).</span>
+          {safe && (
+            <a
+              href={safe}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="inline-flex items-center gap-1 font-semibold text-season underline"
+            >
+              Mở link <ExternalLink className="h-3 w-3" />
+            </a>
+          )}
+        </p>
+      );
+    }
+    return null;
+  };
 
   const handleAddPackage = (e: React.FormEvent) => {
     e.preventDefault();
     if (!newName.trim()) return;
     const cat = CATEGORIES.find((c) => c.id === newCategory) ?? CATEGORIES[0];
     const id = `pkg-${Date.now()}`;
+    const trimmedLoc = newLocation.trim();
+    const trimmedMap = newMapUrl.trim();
     onUpsertPackage({
       id,
       category: newCategory,
@@ -54,10 +110,14 @@ export function AdminPricingPanel({
       price: Math.max(0, Number(newPrice) || 0),
       description: newDesc.trim() || 'Full ảnh gốc lọc lỗi · Chụp tại Châu Thành / Long Xuyên',
       enabled: true,
+      ...(trimmedLoc ? { defaultLocation: trimmedLoc } : {}),
+      ...(trimmedMap ? { defaultMapUrl: trimmedMap } : {}),
     });
     setSelectedPkgId(id);
     setNewName('');
     setNewDesc('');
+    setNewLocation('');
+    setNewMapUrl('');
   };
 
   return (
@@ -267,6 +327,61 @@ export function AdminPricingPanel({
                     className="mt-1 w-full rounded-xl border border-hairline bg-surface px-3 py-2 text-sm text-ink"
                   />
                 </div>
+                <div className="sm:col-span-2 rounded-xl border border-hairline bg-surface p-3.5">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-ink">
+                      <MapPin className="h-3.5 w-3.5 text-season" />
+                      Địa điểm tích hợp sẵn (tùy chọn)
+                    </span>
+                    <a
+                      href={buildGoogleMapsPickerUrl(STUDIO_COORDS)}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="inline-flex items-center gap-1 text-[11px] font-semibold text-season hover:underline"
+                    >
+                      Mở Google Maps <ExternalLink className="h-3 w-3" />
+                    </a>
+                  </div>
+                  <div className="mt-2.5 grid grid-cols-1 gap-3 sm:grid-cols-2">
+                    <div>
+                      <label
+                        htmlFor="edit-pkg-loc"
+                        className="block text-[11px] font-medium text-ink-secondary"
+                      >
+                        Tên địa điểm gợi ý
+                      </label>
+                      <input
+                        id="edit-pkg-loc"
+                        type="text"
+                        value={editingPkg.defaultLocation || ''}
+                        onChange={(e) =>
+                          onUpsertPackage({ ...editingPkg, defaultLocation: e.target.value })
+                        }
+                        placeholder="VD: Bờ hồ Nguyễn Du Long Xuyên"
+                        className="mt-1 w-full rounded-lg border border-hairline bg-canvas px-3 py-1.5 text-xs text-ink"
+                      />
+                    </div>
+                    <div>
+                      <label
+                        htmlFor="edit-pkg-map"
+                        className="block text-[11px] font-medium text-ink-secondary"
+                      >
+                        Link Google Maps hoặc tọa độ
+                      </label>
+                      <input
+                        id="edit-pkg-map"
+                        type="text"
+                        value={editingPkg.defaultMapUrl || ''}
+                        onChange={(e) =>
+                          onUpsertPackage({ ...editingPkg, defaultMapUrl: e.target.value })
+                        }
+                        placeholder="VD: 10.386391, 105.435184 hoặc link maps"
+                        className="mt-1 w-full rounded-lg border border-hairline bg-canvas px-3 py-1.5 text-xs text-ink"
+                      />
+                    </div>
+                  </div>
+                  {renderLocationHint(editingPkg.defaultLocation, editingPkg.defaultMapUrl)}
+                </div>
               </div>
             </div>
           )}
@@ -361,6 +476,57 @@ export function AdminPricingPanel({
               placeholder="Chụp tại phố hoa, tặng full ảnh gốc..."
               className="mt-1 w-full rounded-xl border border-hairline bg-canvas px-3 py-2 text-sm text-ink"
             />
+          </div>
+          <div className="sm:col-span-2 lg:col-span-3 rounded-xl border border-hairline bg-canvas p-3.5">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-ink">
+                <MapPin className="h-3.5 w-3.5 text-season" />
+                Gắn sẵn địa điểm cho gói (tùy chọn — dán tên hoặc link Google Maps)
+              </span>
+              <a
+                href={buildGoogleMapsPickerUrl(STUDIO_COORDS)}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="inline-flex items-center gap-1 text-[11px] font-semibold text-season hover:underline"
+              >
+                Mở Google Maps <ExternalLink className="h-3 w-3" />
+              </a>
+            </div>
+            <div className="mt-2.5 grid grid-cols-1 gap-3 sm:grid-cols-2">
+              <div>
+                <label
+                  htmlFor="new-pkg-loc"
+                  className="block text-[11px] font-medium text-ink-secondary"
+                >
+                  Tên địa điểm gợi ý
+                </label>
+                <input
+                  id="new-pkg-loc"
+                  type="text"
+                  value={newLocation}
+                  onChange={(e) => setNewLocation(e.target.value)}
+                  placeholder="VD: Cafe sân vườn Châu Thành"
+                  className="mt-1 w-full rounded-lg border border-hairline bg-surface px-3 py-2 text-xs text-ink"
+                />
+              </div>
+              <div>
+                <label
+                  htmlFor="new-pkg-map"
+                  className="block text-[11px] font-medium text-ink-secondary"
+                >
+                  Link Google Maps hoặc tọa độ
+                </label>
+                <input
+                  id="new-pkg-map"
+                  type="text"
+                  value={newMapUrl}
+                  onChange={(e) => setNewMapUrl(e.target.value)}
+                  placeholder="VD: 10.464109, 105.326461 hoặc https://maps.app.goo.gl/..."
+                  className="mt-1 w-full rounded-lg border border-hairline bg-surface px-3 py-2 text-xs text-ink"
+                />
+              </div>
+            </div>
+            {renderLocationHint(newLocation, newMapUrl)}
           </div>
         </div>
         <div className="mt-4 flex justify-end">

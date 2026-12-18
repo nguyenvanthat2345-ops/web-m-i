@@ -281,6 +281,26 @@ export function BookingSection({
     }
   };
 
+  const applyPackageDefaultLocation = (pkg: PhotoPackage) => {
+    const loc = pkg.defaultLocation?.trim() || '';
+    const mapRaw = pkg.defaultMapUrl?.trim() || '';
+    if (!loc && !mapRaw) return;
+
+    const coords = parseCoordsFromInput(mapRaw) || parseCoordsFromInput(loc);
+    if (loc) {
+      setLocation(loc);
+    } else if (coords) {
+      setLocation(`Điểm hẹn Google Maps (${formatCoordsLabel(coords)})`);
+    }
+
+    if (coords) {
+      setMapInput(formatCoordsLabel(coords));
+      applyResolvedCoordinates(coords, `Địa điểm của gói ${pkg.name}`);
+    } else if (mapRaw) {
+      setMapInput(mapRaw);
+    }
+  };
+
   const handleMapInputChange = async (rawValue: string) => {
     setMapInput(rawValue);
     setMapNotice(null);
@@ -665,6 +685,7 @@ export function BookingSection({
                     const matched = visiblePackages.find((p) => p.id === rec.packageId);
                     if (matched) {
                       setSelectedPkgId(matched.id);
+                      applyPackageDefaultLocation(matched);
                       setCategoryFilter('all');
                       setQuizResultNote(
                         `Gợi ý cho bạn: ${matched.name} (${formatVnd(matched.price)}) — ${rec.reason}`,
@@ -710,6 +731,7 @@ export function BookingSection({
                         type="button"
                         onClick={() => {
                           setSelectedPkgId(pkg.id);
+                          applyPackageDefaultLocation(pkg);
                         }}
                         aria-pressed={isSelected}
                         className={`flex flex-col justify-between rounded-2xl border p-5 text-left transition-all ${
@@ -757,6 +779,14 @@ export function BookingSection({
                           <p className="mt-2 text-xs leading-relaxed text-ink-secondary">
                             {pkg.description}
                           </p>
+                          {(pkg.defaultLocation || pkg.defaultMapUrl) && (
+                            <p className="mt-2 inline-flex items-center gap-1.5 rounded-lg bg-season-soft px-2.5 py-1 text-[11px] font-medium text-ink">
+                              <MapPin className="h-3 w-3 shrink-0 text-season" />
+                              <span className="truncate">
+                                {pkg.defaultLocation?.trim() || 'Đã gắn sẵn điểm hẹn Google Maps'}
+                              </span>
+                            </p>
+                          )}
                         </div>
 
                         <div className="mt-4 flex items-baseline justify-between border-t border-hairline pt-3">

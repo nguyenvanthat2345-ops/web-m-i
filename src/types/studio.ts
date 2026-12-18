@@ -24,6 +24,8 @@ export interface PhotoPackage {
   description: string;
   seasonalOnly?: SeasonId;
   enabled?: boolean;
+  defaultLocation?: string;
+  defaultMapUrl?: string;
 }
 
 export interface AddonItem {
