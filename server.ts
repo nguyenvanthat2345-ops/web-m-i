@@ -1,4 +1,4 @@
-import { spawn } from 'child_process';
+import { execFile, spawn } from 'child_process';
 import crypto from 'crypto';
 import dotenv from 'dotenv';
 import express from 'express';
@@ -6,6 +6,7 @@ import type { NextFunction, Request, Response } from 'express';
 import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
+import { promisify } from 'util';
 import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
 import type { Content, FunctionDeclaration } from '@google/genai';
 import { ADDONS, ADMIN_EMAIL, DEFAULT_CUSTOM_PROMOS, DEFAULT_SEASONAL_CAMPAIGNS, PACKAGES } from './src/data/catalog.ts';
@@ -19,6 +20,7 @@ import {
 } from './src/utils/serverSecurity.ts';
 import { calculateQuote } from './src/utils/studioLogic.ts';
 
+const execFileAsync = promisify(execFile);
 const ROOT_DIR = path.dirname(fileURLToPath(import.meta.url));
 const ENV_FILE_PATH = path.resolve(ROOT_DIR, '.env');
 dotenv.config({ path: ENV_FILE_PATH });
@@ -452,7 +454,7 @@ const ADMIN_TOOLS: FunctionDeclaration[] = [
         tabId: {
           type: Type.STRING,
           description:
-            'Một trong các giá trị: "overview", "chat", "ai_studio", "photos", "promos", "pricing", "site", "seasons", "schedule", "kanban", "gallery_raw", "qr_bank".',
+            'Một trong các giá trị: "overview", "chat", "ai_studio", "photos", "promos", "pricing", "site", "seasons", "schedule", "kanban", "gallery_raw", "qr_bank", "system_update".',
         },
       },
       required: ['tabId'],
@@ -651,6 +653,7 @@ function mapFunctionCallToAction(
       'kanban',
       'gallery_raw',
       'qr_bank',
+      'system_update',
     ];
     const tabId = String(args.tabId || 'overview');
     if (!validTabs.includes(tabId)) return null;
@@ -1499,8 +1502,371 @@ async function startServer() {
             ? `Đã lọc ${copiedCount} file RAW và mở thư mục trong Canon DPP 4.`
             : 'Đã mở thư mục RAW trong Canon DPP 4.',
       });
-    } catch (err) {
+    } catch {
       res.status(500).json({ error: 'Không thể khởi chạy Canon DPP 4 trên máy cục bộ.' });
+    }
+  });
+
+  // 5. Local Desktop Admin System Status & Two-Way GitHub Sync (Loopback + Admin/Dev Only)
+  async function runGitCommand(args: string[]): Promise<string> {
+    const { stdout } = await execFileAsync('git', args, {
+      cwd: ROOT_DIR,
+      timeout: 30_000,
+      windowsHide: true,
+    });
+    return stdout.trim();
+  }
+
+  const SENSITIVE_GIT_FILE_RE = /(?:^|\/)(?:\.env(?:\..+)?|\.dev\.vars)$/i;
+
+  function parseChangedFilesFromPorcelain(porcelain: string): string[] {
+    if (!porcelain) return [];
+    return porcelain
+      .split(/\r?\n/)
+      .map((line) => line.trimEnd())
+      .filter(Boolean)
+      .map((line) => {
+        const rawPath = line.slice(3).trim();
+        const arrowIdx = rawPath.lastIndexOf(' -> ');
+        return (arrowIdx >= 0 ? rawPath.slice(arrowIdx + 4) : rawPath).replace(/^"|"$/g, '');
+      })
+      .filter((filePath) => Boolean(filePath) && !SENSITIVE_GIT_FILE_RE.test(filePath));
+  }
+
+  async function collectGitUpdateStatus(doFetch: boolean) {
+    const checkedAtIso = new Date().toISOString();
+    if (!fs.existsSync(path.join(ROOT_DIR, '.git'))) {
+      return {
+        ok: true,
+        supported: false,
+        reason: 'Thư mục dự án chưa được liên kết với GitHub (.git).',
+        branch: 'main',
+        remoteUrl: '',
+        localSha: '',
+        localMessage: '',
+        localDateIso: '',
+        remoteSha: '',
+        remoteMessage: '',
+        behindCount: 0,
+        aheadCount: 0,
+        localChangedCount: 0,
+        localChangedFiles: [] as string[],
+        isUpToDate: true,
+        recentCommits: [] as { sha: string; message: string; dateIso: string }[],
+        checkedAtIso,
+      };
+    }
+
+    const branch = (await runGitCommand(['rev-parse', '--abbrev-ref', 'HEAD']).catch(() => 'main')) || 'main';
+    const remoteBranch = branch === 'master' ? 'origin/master' : 'origin/main';
+    const remoteUrl = await runGitCommand(['remote', 'get-url', 'origin']).catch(() => '');
+
+    let fetchError = '';
+    if (doFetch) {
+      try {
+        await runGitCommand(['fetch', 'origin', '--quiet']);
+      } catch (err) {
+        fetchError = err instanceof Error ? err.message : 'Không kết nối được GitHub';
+      }
+    }
+
+    const [
+      behindRaw,
+      aheadRaw,
+      localSha,
+      localMessage,
+      localDateIso,
+      remoteSha,
+      remoteMessage,
+      porcelain,
+      logRaw,
+    ] = await Promise.all([
+      runGitCommand(['rev-list', '--count', `HEAD..${remoteBranch}`]).catch(() => '0'),
+      runGitCommand(['rev-list', '--count', `${remoteBranch}..HEAD`]).catch(() => '0'),
+      runGitCommand(['rev-parse', '--short', 'HEAD']).catch(() => ''),
+      runGitCommand(['log', '-1', '--pretty=%s', 'HEAD']).catch(() => ''),
+      runGitCommand(['log', '-1', '--pretty=%cI', 'HEAD']).catch(() => ''),
+      runGitCommand(['rev-parse', '--short', remoteBranch]).catch(() => ''),
+      runGitCommand(['log', '-1', '--pretty=%s', remoteBranch]).catch(() => ''),
+      runGitCommand(['status', '--porcelain']).catch(() => ''),
+      runGitCommand(['log', '-5', '--pretty=%h||%s||%cI', 'HEAD']).catch(() => ''),
+    ]);
+
+    const behindCount = Math.max(0, Number.parseInt(behindRaw, 10) || 0);
+    const aheadCount = Math.max(0, Number.parseInt(aheadRaw, 10) || 0);
+    const localChangedFiles = parseChangedFilesFromPorcelain(porcelain);
+    const localChangedCount = localChangedFiles.length;
+    const recentCommits = logRaw
+      ? logRaw
+          .split(/\r?\n/)
+          .filter(Boolean)
+          .map((line) => {
+            const [sha = '', message = '', dateIso = ''] = line.split('||');
+            return { sha: sha.slice(0, 12), message: message.slice(0, 140), dateIso };
+          })
+      : [];
+
+    const isUpToDate = behindCount === 0 && aheadCount === 0 && localChangedCount === 0;
+
+    return {
+      ok: true,
+      supported: true,
+      ...(fetchError ? { reason: `Không thể liên hệ GitHub lúc này (${fetchError.slice(0, 80)})` } : {}),
+      branch,
+      remoteUrl: remoteUrl.replace(/\.git$/i, ''),
+      localSha: localSha.slice(0, 12),
+      localMessage: localMessage.slice(0, 140),
+      localDateIso,
+      remoteSha: remoteSha.slice(0, 12),
+      remoteMessage: remoteMessage.slice(0, 140),
+      latestMessage: remoteMessage.slice(0, 140),
+      behindCount,
+      aheadCount,
+      localChangedCount,
+      localChangedFiles: localChangedFiles.slice(0, 30),
+      isUpToDate,
+      recentCommits,
+      checkedAtIso,
+    };
+  }
+
+  let updateInProgress = false;
+
+  app.get('/api/admin/system/update-status', aiAdminRateLimit, requireVerifiedAdmin, async (req: Request, res: Response) => {
+    const canRunLocalGit =
+      isLoopbackRequest(req) && (process.env.VITE_APP_MODE === 'admin' || !isProduction);
+    if (!canRunLocalGit) {
+      res.json({
+        ok: true,
+        supported: false,
+        reason: 'Chức năng đồng bộ GitHub trực tiếp chỉ hoạt động trên máy chạy Desktop Admin Local.',
+        branch: 'main',
+        remoteUrl: '',
+        localSha: '',
+        localMessage: '',
+        localDateIso: '',
+        remoteSha: '',
+        remoteMessage: '',
+        behindCount: 0,
+        aheadCount: 0,
+        localChangedCount: 0,
+        localChangedFiles: [],
+        isUpToDate: true,
+        recentCommits: [],
+        checkedAtIso: new Date().toISOString(),
+      });
+      return;
+    }
+
+    try {
+      const status = await collectGitUpdateStatus(true);
+      res.json(status);
+    } catch {
+      res.json({
+        ok: true,
+        supported: false,
+        reason: 'Không thể kiểm tra trạng thái Git trên máy này.',
+        branch: 'main',
+        remoteUrl: '',
+        localSha: '',
+        localMessage: '',
+        localDateIso: '',
+        remoteSha: '',
+        remoteMessage: '',
+        behindCount: 0,
+        aheadCount: 0,
+        localChangedCount: 0,
+        localChangedFiles: [],
+        isUpToDate: true,
+        recentCommits: [],
+        checkedAtIso: new Date().toISOString(),
+      });
+    }
+  });
+
+  app.post('/api/admin/system/update-now', aiAdminRateLimit, requireVerifiedAdmin, async (req: Request, res: Response) => {
+    const canRunLocalGit =
+      isLoopbackRequest(req) && (process.env.VITE_APP_MODE === 'admin' || !isProduction);
+    if (!canRunLocalGit) {
+      res.status(403).json({ error: 'Tính năng đồng bộ & cập nhật chỉ chạy trên Desktop Admin Local.' });
+      return;
+    }
+    if (!fs.existsSync(path.join(ROOT_DIR, '.git'))) {
+      res.status(400).json({ error: 'Thư mục chưa liên kết GitHub (.git).' });
+      return;
+    }
+    if (updateInProgress) {
+      res.status(409).json({ error: 'Đang có tiến trình cập nhật chạy, vui lòng chờ vài giây.' });
+      return;
+    }
+
+    updateInProgress = true;
+    const steps: { label: string; ok: boolean; detail: string }[] = [];
+
+    try {
+      const pkgPath = path.join(ROOT_DIR, 'package.json');
+      const pkgBefore = fs.existsSync(pkgPath) ? fs.readFileSync(pkgPath, 'utf8') : '';
+      const serverBefore = fs.readFileSync(path.join(ROOT_DIR, 'server.ts'), 'utf8');
+
+      const branch = (await runGitCommand(['rev-parse', '--abbrev-ref', 'HEAD'])) || 'main';
+      const remoteBranch = branch === 'master' ? 'origin/master' : 'origin/main';
+
+      // Step 1: Detect & commit local file changes (strictly excluding .env secrets)
+      const porcelainBefore = await runGitCommand(['status', '--porcelain']);
+      const changedFiles = parseChangedFilesFromPorcelain(porcelainBefore);
+      let committedLocalCount = 0;
+
+      if (changedFiles.length > 0) {
+        await runGitCommand(['add', '-A']);
+        await runGitCommand(['reset', '--', '.env', '.env.local', '.dev.vars']).catch(() => '');
+        const stagedRaw = await runGitCommand(['diff', '--cached', '--name-only']);
+        const stagedFiles = stagedRaw
+          .split(/\r?\n/)
+          .map((s) => s.trim())
+          .filter((s) => Boolean(s) && !SENSITIVE_GIT_FILE_RE.test(s));
+
+        if (stagedFiles.length > 0) {
+          const stamp = new Date().toISOString().replace('T', ' ').slice(0, 19);
+          await runGitCommand([
+            'commit',
+            '-m',
+            `chore(admin-sync): update ${stagedFiles.length} file(s) [${stamp}]`,
+          ]);
+          committedLocalCount = stagedFiles.length;
+          steps.push({
+            label: 'Đóng gói file code thay đổi trên máy',
+            ok: true,
+            detail: `Đã đóng gói ${committedLocalCount} file an toàn (bỏ qua .env).`,
+          });
+        } else {
+          steps.push({
+            label: 'Kiểm tra file thay đổi trên máy',
+            ok: true,
+            detail: 'Không có file code hợp lệ mới cần đóng gói.',
+          });
+        }
+      } else {
+        steps.push({
+          label: 'Kiểm tra file thay đổi trên máy',
+          ok: true,
+          detail: 'Không có file thay đổi cục bộ chưa lưu.',
+        });
+      }
+
+      // Step 2: Fetch & pull latest commits from GitHub
+      await runGitCommand(['fetch', 'origin']);
+      const behindRaw = await runGitCommand(['rev-list', '--count', `HEAD..${remoteBranch}`]).catch(() => '0');
+      const behindCount = Math.max(0, Number.parseInt(behindRaw, 10) || 0);
+      let pulledCount = 0;
+
+      if (behindCount > 0) {
+        try {
+          await runGitCommand(['pull', '--rebase', 'origin', branch]);
+          pulledCount = behindCount;
+          steps.push({
+            label: 'Tải file code mới nhất từ GitHub',
+            ok: true,
+            detail: `Đã tải và hợp nhất ${behindCount} bản cập nhật mới từ GitHub.`,
+          });
+        } catch (pullErr) {
+          await runGitCommand(['rebase', '--abort']).catch(() => '');
+          const errDetail = pullErr instanceof Error ? pullErr.message.slice(0, 120) : 'Xung đột file';
+          steps.push({
+            label: 'Tải file code mới nhất từ GitHub',
+            ok: false,
+            detail: `Có xung đột khi hợp nhất (${errDetail}). Đã hoàn tác an toàn.`,
+          });
+          res.status(409).json({
+            ok: false,
+            error: 'Phát hiện xung đột code giữa máy cục bộ và GitHub. Hãy kiểm tra git status trước khi đồng bộ lại.',
+            steps,
+          });
+          return;
+        }
+      } else {
+        steps.push({
+          label: 'Tải file code mới nhất từ GitHub',
+          ok: true,
+          detail: 'Code trên máy đã có đầy đủ bản mới nhất từ GitHub.',
+        });
+      }
+
+      // Step 3: Push local commits up to GitHub (if ahead)
+      const aheadRaw = await runGitCommand(['rev-list', '--count', `${remoteBranch}..HEAD`]).catch(() => '0');
+      const aheadCount = Math.max(0, Number.parseInt(aheadRaw, 10) || 0);
+      let pushedCount = 0;
+
+      if (aheadCount > 0) {
+        await runGitCommand(['push', 'origin', branch]);
+        pushedCount = aheadCount;
+        steps.push({
+          label: 'Tải dữ liệu & code mới lên GitHub',
+          ok: true,
+          detail: `Đã đẩy thành công ${pushedCount} bản cập nhật lên nhánh ${branch} trên GitHub.`,
+        });
+      } else {
+        steps.push({
+          label: 'Tải dữ liệu & code mới lên GitHub',
+          ok: true,
+          detail: 'GitHub đã đồng bộ trùng khớp với máy hiện tại.',
+        });
+      }
+
+      // Step 4: Auto-install dependencies if package.json changed
+      const pkgAfter = fs.existsSync(pkgPath) ? fs.readFileSync(pkgPath, 'utf8') : '';
+      const serverAfter = fs.readFileSync(path.join(ROOT_DIR, 'server.ts'), 'utf8');
+      const depsChanged = pkgBefore !== pkgAfter;
+      const serverChanged = serverBefore !== serverAfter;
+
+      if (depsChanged) {
+        const npmBin = process.platform === 'win32' ? 'npm.cmd' : 'npm';
+        await execFileAsync(npmBin, ['install'], {
+          cwd: ROOT_DIR,
+          timeout: 180_000,
+          windowsHide: true,
+        });
+        steps.push({
+          label: 'Cập nhật thư viện hệ thống',
+          ok: true,
+          detail: 'Đã tự động cài bổ sung các gói mới trong package.json.',
+        });
+      }
+
+      const freshStatus = await collectGitUpdateStatus(false);
+      const summaryParts: string[] = [];
+      if (pushedCount > 0) summaryParts.push(`đã tải ${committedLocalCount || pushedCount} thay đổi lên GitHub`);
+      if (pulledCount > 0) summaryParts.push(`đã tải ${pulledCount} bản mới về máy`);
+      if (depsChanged) summaryParts.push('đã đồng bộ thư viện');
+
+      res.json({
+        ok: true,
+        updated: pushedCount > 0 || pulledCount > 0 || depsChanged,
+        pushedCount,
+        pulledCount,
+        committedLocalCount,
+        depsChanged,
+        restartRequired: depsChanged || serverChanged,
+        steps,
+        status: freshStatus,
+        message:
+          summaryParts.length > 0
+            ? `Đồng bộ hoàn tất (${summaryParts.join(', ')}). Đang tải lại giao diện mới nhất...`
+            : 'Hệ thống và GitHub đã đồng bộ mới nhất! Đang tải lại giao diện...',
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Không thể đồng bộ với GitHub';
+      steps.push({
+        label: 'Lỗi đồng bộ',
+        ok: false,
+        detail: msg.slice(0, 160),
+      });
+      res.status(500).json({
+        ok: false,
+        error: `Cập nhật thất bại: ${msg.slice(0, 180)}`,
+        steps,
+      });
+    } finally {
+      updateInProgress = false;
     }
   });
 

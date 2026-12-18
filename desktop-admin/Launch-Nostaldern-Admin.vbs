@@ -6,7 +6,7 @@ Set shell = CreateObject("WScript.Shell")
 
 scriptDir = fso.GetParentFolderName(WScript.ScriptFullName)
 rootDir = fso.GetParentFolderName(scriptDir)
-adminUrl = "http://127.0.0.1:3100"
+adminUrl = "http://localhost:3100"
 viteBin = rootDir & "\node_modules\.bin\vite.cmd"
 logPath = scriptDir & "\admin-server.log"
 
@@ -34,11 +34,11 @@ End Function
 
 Function FindAppBrowser()
     Dim candidates(4), i, expanded
-    candidates(0) = "%ProgramFiles(x86)%\Microsoft\Edge\Application\msedge.exe"
-    candidates(1) = "%ProgramFiles%\Microsoft\Edge\Application\msedge.exe"
-    candidates(2) = "%ProgramFiles%\Google\Chrome\Application\chrome.exe"
-    candidates(3) = "%ProgramFiles(x86)%\Google\Chrome\Application\chrome.exe"
-    candidates(4) = "%LOCALAPPDATA%\Google\Chrome\Application\chrome.exe"
+    candidates(0) = "%ProgramFiles%\Google\Chrome\Application\chrome.exe"
+    candidates(1) = "%ProgramFiles(x86)%\Google\Chrome\Application\chrome.exe"
+    candidates(2) = "%LOCALAPPDATA%\Google\Chrome\Application\chrome.exe"
+    candidates(3) = "%ProgramFiles(x86)%\Microsoft\Edge\Application\msedge.exe"
+    candidates(4) = "%ProgramFiles%\Microsoft\Edge\Application\msedge.exe"
 
     For i = 0 To UBound(candidates)
         expanded = shell.ExpandEnvironmentStrings(candidates(i))

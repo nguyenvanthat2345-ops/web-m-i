@@ -61,7 +61,7 @@ using System.Windows.Forms;
 
 internal static class Program
 {
-    private const string LocalAdminUrl = "http://127.0.0.1:3100";
+    private const string LocalAdminUrl = "http://localhost:3100";
     private const string MutexName = "NostaldernAdminStudio_Tray_Mutex_v2";
     private const string QuitEventName = "NostaldernAdminStudio_Quit_Event_v2";
 
@@ -1611,11 +1611,11 @@ internal static class Program
     {
         string[] candidates = new string[]
         {
-            Environment.ExpandEnvironmentVariables(@"%ProgramFiles(x86)%\Microsoft\Edge\Application\msedge.exe"),
-            Environment.ExpandEnvironmentVariables(@"%ProgramFiles%\Microsoft\Edge\Application\msedge.exe"),
             Environment.ExpandEnvironmentVariables(@"%ProgramFiles%\Google\Chrome\Application\chrome.exe"),
             Environment.ExpandEnvironmentVariables(@"%ProgramFiles(x86)%\Google\Chrome\Application\chrome.exe"),
-            Environment.ExpandEnvironmentVariables(@"%LOCALAPPDATA%\Google\Chrome\Application\chrome.exe")
+            Environment.ExpandEnvironmentVariables(@"%LOCALAPPDATA%\Google\Chrome\Application\chrome.exe"),
+            Environment.ExpandEnvironmentVariables(@"%ProgramFiles(x86)%\Microsoft\Edge\Application\msedge.exe"),
+            Environment.ExpandEnvironmentVariables(@"%ProgramFiles%\Microsoft\Edge\Application\msedge.exe")
         };
 
         string browserPath = null;

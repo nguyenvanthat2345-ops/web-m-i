@@ -50,7 +50,8 @@ export type AdminSectionId =
   | 'schedule'
   | 'kanban'
   | 'gallery_raw'
-  | 'qr_bank';
+  | 'qr_bank'
+  | 'system_update';
 
 interface AdminOverviewPanelProps {
   settings: StudioSettings;

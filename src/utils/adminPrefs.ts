@@ -22,6 +22,7 @@ const VALID_ADMIN_TABS = new Set<AdminSectionId>([
   'kanban',
   'gallery_raw',
   'qr_bank',
+  'system_update',
 ]);
 
 export const DEFAULT_DPP_EXE_PATH =

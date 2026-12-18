@@ -21,6 +21,7 @@ import {
   PanelLeftOpen,
   Plus,
   QrCode,
+  RefreshCw,
   RotateCcw,
   Search,
   ShieldCheck,
@@ -34,6 +35,12 @@ import { useEffect, useRef, useState } from 'react';
 import { DEFAULT_SEASONAL_CAMPAIGNS, TIME_SLOTS } from '../data/catalog';
 import { subscribeAllChatThreadsForAdmin } from '../services/chatStore';
 import { isVerifiedAdminUser, signInWithGoogle, signOutUser } from '../services/firebase';
+import {
+  fetchSystemUpdateStatus,
+  runSystemSyncAndUpdate,
+  SystemSyncStep,
+  SystemUpdateStatus,
+} from '../services/systemUpdateApi';
 import {
   AddonItem,
   BookingRecord,
@@ -74,6 +81,7 @@ import { AdminPhotosPanel } from './admin/AdminPhotosPanel';
 import { AdminPricingPanel } from './admin/AdminPricingPanel';
 import { AdminPromosPanel } from './admin/AdminPromosPanel';
 import { AdminSitePanel } from './admin/AdminSitePanel';
+import { AdminSystemUpdatePanel } from './admin/AdminSystemUpdatePanel';
 import { CanonDppCard } from './admin/CanonDppCard';
 import { PWAInstallButton } from './PWAInstallButton';
 import { QrStudioPanel } from './QrStudioPanel';
@@ -198,6 +206,17 @@ export function AdminView({
   );
   const [chatThreads, setChatThreads] = useState<ChatThread[]>([]);
   const [confirmDeleteBookingCode, setConfirmDeleteBookingCode] = useState<string | null>(null);
+  const [systemStatus, setSystemStatus] = useState<SystemUpdateStatus | null>(null);
+  const [checkingSystem, setCheckingSystem] = useState(false);
+  const [autoPullEnabled, setAutoPullEnabled] = useState<boolean>(() => {
+    if (typeof window === 'undefined') return false;
+    return window.localStorage.getItem('nostaldern_admin_auto_update') === '1';
+  });
+  const [updatingSystem, setUpdatingSystem] = useState(false);
+  const [updateNotice, setUpdateNotice] = useState<string | null>(null);
+  const [updateError, setUpdateError] = useState<string | null>(null);
+  const [syncSteps, setSyncSteps] = useState<SystemSyncStep[]>([]);
+  const [reloadingSoon, setReloadingSoon] = useState(false);
 
   const setActiveTab = (nextTab: AdminSectionId) => {
     setActiveTabState(nextTab);
@@ -284,6 +303,74 @@ export function AdminView({
     if (!hasAccess || screenLocked) return;
     return subscribeAllChatThreadsForAdmin(isRealAdmin, setChatThreads);
   }, [hasAccess, isRealAdmin, screenLocked]);
+
+  const handleToggleAutoPull = (enabled: boolean) => {
+    setAutoPullEnabled(enabled);
+    if (typeof window !== 'undefined') {
+      window.localStorage.setItem('nostaldern_admin_auto_update', enabled ? '1' : '0');
+    }
+  };
+
+  // Two-way GitHub Sync & Auto-Update (push local changes -> pull latest code -> install deps -> reload)
+  const triggerSystemUpdateNow = async () => {
+    if (updatingSystem) return;
+    setUpdatingSystem(true);
+    setUpdateNotice(null);
+    setUpdateError(null);
+    setSyncSteps([]);
+    try {
+      const result = await runSystemSyncAndUpdate();
+      setSyncSteps(result.steps);
+      if (result.status) {
+        setSystemStatus(result.status);
+      }
+      if (!result.ok) {
+        setUpdateError(result.error || 'Không thể đồng bộ và cập nhật từ GitHub.');
+        return;
+      }
+      setUpdateNotice(
+        result.message || 'Đã đồng bộ xong với GitHub! Đang tự động tải lại giao diện mới nhất...',
+      );
+      setReloadingSoon(true);
+      window.setTimeout(() => {
+        window.location.reload();
+      }, 1500);
+    } catch {
+      setUpdateError('Mất kết nối máy chủ Admin Local khi đang đồng bộ.');
+    } finally {
+      setUpdatingSystem(false);
+    }
+  };
+
+  const checkSystemUpdateStatus = async (allowAutoPull = false) => {
+    if (checkingSystem) return;
+    setCheckingSystem(true);
+    setUpdateError(null);
+    try {
+      const data = await fetchSystemUpdateStatus();
+      if (data) {
+        setSystemStatus(data);
+        if (allowAutoPull && autoPullEnabled && data.supported && !data.isUpToDate) {
+          void triggerSystemUpdateNow();
+        }
+      }
+    } catch {
+      // Ignore offline check errors
+    } finally {
+      setCheckingSystem(false);
+    }
+  };
+
+  useEffect(() => {
+    if (!hasAccess || screenLocked) return;
+    void checkSystemUpdateStatus(true);
+    const timer = window.setInterval(() => {
+      void checkSystemUpdateStatus(true);
+    }, 180_000);
+    return () => {
+      window.clearInterval(timer);
+    };
+  }, [hasAccess, screenLocked, autoPullEnabled]);
 
   const unreadChatCount = countTotalUnreadForAdmin(chatThreads);
 
@@ -679,6 +766,17 @@ export function AdminView({
         { id: 'kanban', label: 'Đơn đặt lịch', count: bookings.length, icon: Kanban },
         { id: 'gallery_raw', label: 'Gallery & Canon DPP 4', icon: FolderCode },
         { id: 'qr_bank', label: 'QR Studio & Ngân hàng', icon: QrCode },
+        {
+          id: 'system_update',
+          label: 'Hệ thống & Cập nhật',
+          count:
+            systemStatus?.supported && !systemStatus.isUpToDate
+              ? (systemStatus.behindCount || 0) +
+                (systemStatus.aheadCount || 0) +
+                (systemStatus.localChangedCount || 0)
+              : undefined,
+          icon: RefreshCw,
+        },
       ],
     },
   ];
@@ -756,6 +854,74 @@ export function AdminView({
           )}
         </div>
       </div>
+
+      {/* Global System Update & Sync Notification Banner */}
+      {systemStatus?.supported && (!systemStatus.isUpToDate || updateNotice || updateError) && (
+        <div
+          role="status"
+          className={`mt-4 flex flex-wrap items-center justify-between gap-3 rounded-2xl border px-4 py-3 text-xs ${
+            updateError
+              ? 'border-red-300 bg-red-50 text-red-900'
+              : updateNotice
+                ? 'border-emerald-300 bg-emerald-50 text-emerald-950'
+                : 'border-amber-300 bg-amber-50 text-amber-950'
+          }`}
+        >
+          <div className="min-w-0 flex-1">
+            {updateError ? (
+              <p className="font-semibold">{updateError}</p>
+            ) : updateNotice ? (
+              <p className="font-semibold">{updateNotice}</p>
+            ) : (
+              <p>
+                <strong className="text-amber-900">
+                  Hệ thống chưa đồng bộ mới nhất:
+                </strong>{' '}
+                {systemStatus.behindCount > 0 && (
+                  <span>
+                    Có <strong>{systemStatus.behindCount} bản mới</strong> từ GitHub
+                    {systemStatus.remoteMessage ? ` (“${systemStatus.remoteMessage}”)` : ''}
+                    {systemStatus.localChangedCount > 0 || systemStatus.aheadCount > 0 ? ' · ' : ''}
+                  </span>
+                )}
+                {(systemStatus.localChangedCount > 0 || systemStatus.aheadCount > 0) && (
+                  <span>
+                    Có{' '}
+                    <strong>
+                      {systemStatus.localChangedCount > 0
+                        ? `${systemStatus.localChangedCount} file thay đổi`
+                        : `${systemStatus.aheadCount} bản lưu cục bộ`}
+                    </strong>{' '}
+                    chờ tải lên GitHub.
+                  </span>
+                )}
+              </p>
+            )}
+          </div>
+          <div className="flex shrink-0 flex-wrap items-center gap-2.5">
+            {activeTab !== 'system_update' && (
+              <button
+                type="button"
+                onClick={() => setActiveTab('system_update')}
+                className="rounded-xl border border-hairline bg-surface px-3 py-1.5 text-xs font-semibold text-ink hover:bg-subtle"
+              >
+                Xem chi tiết
+              </button>
+            )}
+            {!systemStatus.isUpToDate && (
+              <button
+                type="button"
+                disabled={updatingSystem}
+                onClick={() => void triggerSystemUpdateNow()}
+                className="inline-flex items-center gap-1.5 rounded-xl bg-season px-3.5 py-1.5 text-xs font-semibold text-[var(--accent-on)] transition-opacity hover:opacity-90 disabled:opacity-60"
+              >
+                <RefreshCw className={`h-3.5 w-3.5 ${updatingSystem ? 'animate-spin' : ''}`} />
+                {updatingSystem ? 'Đang đồng bộ...' : 'Cập nhật & Đồng bộ ngay'}
+              </button>
+            )}
+          </div>
+        </div>
+      )}
 
       {/* Mobile Compact Section Picker */}
       <div className="mt-4 lg:hidden">
@@ -2503,6 +2669,23 @@ export function AdminView({
                 </div>
               </div>
             </div>
+          )}
+
+          {/* TAB 13: SYSTEM STATUS & TWO-WAY GITHUB AUTO-UPDATER */}
+          {activeTab === 'system_update' && (
+            <AdminSystemUpdatePanel
+              status={systemStatus}
+              checking={checkingSystem}
+              updating={updatingSystem}
+              autoPullEnabled={autoPullEnabled}
+              syncSteps={syncSteps}
+              updateMessage={updateNotice}
+              updateError={updateError}
+              reloadingSoon={reloadingSoon}
+              onToggleAutoPull={handleToggleAutoPull}
+              onCheckNow={() => void checkSystemUpdateStatus(false)}
+              onUpdateNow={() => void triggerSystemUpdateNow()}
+            />
           )}
         </div>
       </div>
