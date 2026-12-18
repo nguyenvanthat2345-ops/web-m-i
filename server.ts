@@ -187,10 +187,8 @@ function sameOriginApiGuard(req: Request, res: Response, next: NextFunction): vo
   }
 
   const origin = req.headers.origin;
-  const hostRaw = (req.headers['x-forwarded-host'] || req.headers.host || '')
-    .toString()
-    .split(',')[0]
-    ?.trim();
+  // Use the HTTP Host header (and configured APP_URL) rather than raw X-Forwarded-Host which can be spoofed
+  const hostRaw = (req.headers.host || '').toString().split(',')[0]?.trim();
   const host = hostRaw ? normalizeHostPort(hostRaw) : '';
   const configuredAppHost = getConfiguredAppHost();
 

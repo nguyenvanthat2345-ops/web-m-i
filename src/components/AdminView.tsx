@@ -63,6 +63,7 @@ import {
   generateBookingCode,
   generatePin,
   generateRawFilterScripts,
+  getTodayVnIso,
 } from '../utils/studioLogic';
 import { loadAdminPrefs, saveAdminPrefs } from '../utils/adminPrefs';
 import { isLocalhostHostname } from '../utils/uiUxHelpers';
@@ -218,7 +219,7 @@ export function AdminView({
   const [manualName, setManualName] = useState('');
   const [manualPhone, setManualPhone] = useState('');
   const [manualLocation, setManualLocation] = useState('Phố đi bộ / Ngoại cảnh');
-  const [manualDate, setManualDate] = useState(() => new Date().toISOString().slice(0, 10));
+  const [manualDate, setManualDate] = useState(() => getTodayVnIso());
   const [manualSlotId, setManualSlotId] = useState<TimeSlotId>('afternoon');
   const [manualPackageId, setManualPackageId] = useState<string>(packages[0]?.id ?? 'solo-standard');
   const [manualNotes, setManualNotes] = useState('');

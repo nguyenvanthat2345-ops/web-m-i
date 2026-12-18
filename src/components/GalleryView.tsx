@@ -148,27 +148,12 @@ export function GalleryView({
 
   const bridgeActive = isBridgeConfigured();
 
-  // Realtime Firestore subscription on unlocked gallery (e.g. instant balancePaid unlock via webhook)
-  useEffect(() => {
-    if (!activeGallery) return;
-    const unsub = subscribeGalleryRealtime(activeGallery.bookingCode, (patch) => {
-      const merged: GalleryRecord = {
-        ...activeGallery,
-        ...(patch.driveFolderUrl ? { driveFolderUrl: patch.driveFolderUrl } : {}),
-        ...(patch.rootFolderId ? { rootFolderId: patch.rootFolderId } : {}),
-        ...(patch.rawFolderId ? { rawFolderId: patch.rawFolderId } : {}),
-        ...(patch.retouchFolderId ? { retouchFolderId: patch.retouchFolderId } : {}),
-        ...(patch.selectionLocked !== undefined ? { selectionLocked: patch.selectionLocked } : {}),
-        ...(patch.balancePaid !== undefined ? { balancePaid: patch.balancePaid } : {}),
-        ...(patch.photos ? { photos: patch.photos } : {}),
-      };
-      setRemoteGallery(merged);
-      onUpdateGallery(merged);
-    });
-    return () => unsub();
-  }, [activeGallery?.bookingCode]);
+  const refreshFromWorkerRef = useRef<(manual?: boolean) => Promise<void>>(async () => {});
+  const commitGalleryChangeRef = useRef<
+    (next: GalleryRecord, persistSelectionToCloud?: boolean) => Promise<void>
+  >(async () => {});
 
-  // Poll Worker when waiting for Round 2 balance payment webhook (guests without Google Auth)
+  // Poll Worker when waiting for Round 2 balance payment webhook or cloud gallery changes
   const refreshFromWorker = useCallback(
     async (manual = false) => {
       if (!activeGallery || !unlockedPin || !bridgeActive) return;
@@ -187,6 +172,60 @@ export function GalleryView({
     },
     [activeGallery, bridgeActive, onUpdateGallery, unlockedPin],
   );
+  refreshFromWorkerRef.current = refreshFromWorker;
+
+  // Realtime Firestore subscription on unlocked gallery (e.g. instant balancePaid unlock via webhook).
+  // When Worker Bridge is active, NEVER overwrite signed Worker media URLs with unsigned Firestore photo URLs;
+  // instead re-sync freshly signed URLs from the Worker whenever balancePaid or photo count changes.
+  useEffect(() => {
+    const code = activeGallery?.bookingCode;
+    if (!code) return;
+    const unsub = subscribeGalleryRealtime(code, (patch) => {
+      if (bridgeActive) {
+        let shouldRefreshSignedUrls = false;
+        setRemoteGallery((prev) => {
+          if (!prev || prev.bookingCode.toUpperCase() !== code.toUpperCase()) return prev;
+          const balanceChanged =
+            patch.balancePaid !== undefined && patch.balancePaid !== prev.balancePaid;
+          const photoCountChanged =
+            Array.isArray(patch.photos) && patch.photos.length !== prev.photos.length;
+          if (balanceChanged || photoCountChanged) {
+            shouldRefreshSignedUrls = true;
+          }
+          return {
+            ...prev,
+            ...(patch.driveFolderUrl ? { driveFolderUrl: patch.driveFolderUrl } : {}),
+            ...(patch.rootFolderId ? { rootFolderId: patch.rootFolderId } : {}),
+            ...(patch.rawFolderId ? { rawFolderId: patch.rawFolderId } : {}),
+            ...(patch.retouchFolderId ? { retouchFolderId: patch.retouchFolderId } : {}),
+            ...(patch.selectionLocked !== undefined ? { selectionLocked: patch.selectionLocked } : {}),
+            ...(patch.balancePaid !== undefined ? { balancePaid: patch.balancePaid } : {}),
+          };
+        });
+        if (shouldRefreshSignedUrls) {
+          void refreshFromWorkerRef.current(false);
+        }
+        return;
+      }
+
+      setRemoteGallery((prev) => {
+        if (!prev || prev.bookingCode.toUpperCase() !== code.toUpperCase()) return prev;
+        const merged: GalleryRecord = {
+          ...prev,
+          ...(patch.driveFolderUrl ? { driveFolderUrl: patch.driveFolderUrl } : {}),
+          ...(patch.rootFolderId ? { rootFolderId: patch.rootFolderId } : {}),
+          ...(patch.rawFolderId ? { rawFolderId: patch.rawFolderId } : {}),
+          ...(patch.retouchFolderId ? { retouchFolderId: patch.retouchFolderId } : {}),
+          ...(patch.selectionLocked !== undefined ? { selectionLocked: patch.selectionLocked } : {}),
+          ...(patch.balancePaid !== undefined ? { balancePaid: patch.balancePaid } : {}),
+          ...(patch.photos ? { photos: patch.photos } : {}),
+        };
+        onUpdateGallery(merged);
+        return merged;
+      });
+    });
+    return () => unsub();
+  }, [activeGallery?.bookingCode, bridgeActive, onUpdateGallery]);
 
   useEffect(() => {
     if (!activeGallery || !activeGallery.selectionLocked || activeGallery.balancePaid || !bridgeActive) {
@@ -252,13 +291,12 @@ export function GalleryView({
           photos: nextPhotos,
           updatedAtIso: new Date().toISOString(),
         };
-        setRemoteGallery(nextGallery);
-        onUpdateGallery(nextGallery);
+        void commitGalleryChangeRef.current(nextGallery, true);
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [activeGallery, lightboxPhotoId, onUpdateGallery, visiblePhotos]);
+  }, [activeGallery, lightboxPhotoId, visiblePhotos]);
 
   // Live 1s countdown while PIN brute-force lock is active
   useEffect(() => {
@@ -435,6 +473,7 @@ export function GalleryView({
       }
     }
   };
+  commitGalleryChangeRef.current = commitGalleryChange;
 
   const updatePhoto = (photoId: string, updater: (p: GalleryPhoto) => GalleryPhoto) => {
     if (!activeGallery || activeGallery.selectionLocked) return;
@@ -485,6 +524,23 @@ export function GalleryView({
 
     try {
       const files: { name: string; input: Blob }[] = [];
+      const usedEntryNames = new Set<string>();
+      const buildUniqueZipPath = (photo: GalleryPhoto): string => {
+        const folderPrefix = photo.folderType === 'retouch' ? '02_Retouch' : '01_Anh_Goc';
+        const baseName = photo.filename || `${photo.id}.jpg`;
+        let candidate = `${folderPrefix}/${baseName}`;
+        let counter = 2;
+        while (usedEntryNames.has(candidate.toLowerCase())) {
+          const dotIdx = baseName.lastIndexOf('.');
+          const stem = dotIdx > 0 ? baseName.slice(0, dotIdx) : baseName;
+          const ext = dotIdx > 0 ? baseName.slice(dotIdx) : '';
+          candidate = `${folderPrefix}/${stem}_${counter}${ext}`;
+          counter += 1;
+        }
+        usedEntryNames.add(candidate.toLowerCase());
+        return candidate;
+      };
+
       const chunkSize = 3;
       for (let i = 0; i < listToZip.length; i += chunkSize) {
         const batch = listToZip.slice(i, i + chunkSize);
@@ -494,7 +550,7 @@ export function GalleryView({
             const res = await fetch(url);
             if (!res.ok) throw new Error(`HTTP ${res.status}`);
             const blob = await res.blob();
-            return { name: photo.filename, input: blob };
+            return { name: buildUniqueZipPath(photo), input: blob };
           }),
         );
         files.push(...blobs);

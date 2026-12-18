@@ -333,6 +333,7 @@ export interface PortfolioItem {
   location: string;
   imageUrl: string;
   aspect: 'portrait' | 'landscape';
+  sortOrder?: number;
 }
 
 export type ChatSenderRole = 'customer' | 'admin';

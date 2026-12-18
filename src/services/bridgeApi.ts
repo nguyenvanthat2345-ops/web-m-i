@@ -1,5 +1,5 @@
 import { DrivePhotoKind, GalleryPhoto, GalleryRecord } from '../types/studio';
-import { auth } from './firebase';
+import { auth, isVerifiedAdminUser } from './firebase';
 
 export interface DriveFolderResult {
   bookingCode: string;
@@ -115,13 +115,47 @@ export function clearSavedAdminBridgeConfig(): BridgeConfigState {
 }
 
 export function getBridgeConfig(): BridgeConfigState {
-  const envObj = (import.meta as unknown as { env?: Record<string, string | undefined> }).env ?? {};
-  const envUrl = normalizeWorkerBaseUrl(envObj.VITE_BRIDGE_WORKER_URL);
-  const envKey = (envObj.VITE_ADMIN_UPLOAD_KEY || '').trim();
+  // Read ONLY the public Worker base URL via static property access so Vite never
+  // bundles or exposes secret environment variables into public client assets.
+  const rawEnvUrl =
+    typeof import.meta !== 'undefined' && import.meta.env
+      ? (import.meta.env.VITE_BRIDGE_WORKER_URL as string | undefined)
+      : undefined;
+  const envUrl = normalizeWorkerBaseUrl(rawEnvUrl);
   return {
     workerUrl: normalizeWorkerBaseUrl(runtimeWorkerUrlOverride) || envUrl,
-    adminKey: runtimeAdminKeyOverride.trim() || envKey,
+    adminKey: runtimeAdminKeyOverride.trim(),
   };
+}
+
+export function canAuthenticateAdminWorker(overrideConfig?: BridgeConfigState): boolean {
+  const cfg = overrideConfig ?? getBridgeConfig();
+  if (!cfg.workerUrl) return false;
+  return isVerifiedAdminUser(auth.currentUser) || Boolean(cfg.adminKey);
+}
+
+async function buildAdminWorkerAuthHeaders(
+  adminKey: string,
+  extraHeaders?: Record<string, string>,
+): Promise<Record<string, string>> {
+  const headers: Record<string, string> = { ...(extraHeaders ?? {}) };
+  const user = auth.currentUser;
+  if (user && isVerifiedAdminUser(user)) {
+    const idToken = await user.getIdToken().catch(() => '');
+    if (idToken) {
+      headers.Authorization = `Bearer ${idToken}`;
+    }
+  }
+  const cleanKey = adminKey.trim();
+  if (cleanKey) {
+    headers['X-Admin-Key'] = cleanKey;
+  }
+  if (!headers.Authorization && !headers['X-Admin-Key']) {
+    throw new Error(
+      'Cần đăng nhập Google Admin (hoặc nhập X-Admin-Key tại máy Admin) để thao tác Google Drive 5 TB.',
+    );
+  }
+  return headers;
 }
 
 export function setRuntimeBridgeConfig(workerUrl: string, adminKey: string): BridgeConfigState {
@@ -182,9 +216,6 @@ export function resolvePhotoDownloadUrl(photo: GalleryPhoto, workerBaseUrl?: str
   if (isSignedWorkerMediaUrl(photo.finalUrl)) {
     return photo.finalUrl;
   }
-  if (photo.finalUrl && !photo.finalUrl.includes('/api/drive/file/')) {
-    return photo.finalUrl;
-  }
   const base = normalizeWorkerBaseUrl(workerBaseUrl) || getBridgeConfig().workerUrl;
   if (photo.driveFileId && base && photo.finalUrl) {
     return buildDriveFileUrl(base, photo.driveFileId, {
@@ -223,16 +254,13 @@ export async function initDriveFolderViaWorker(payload: {
   if (!workerUrl) {
     throw new Error('Chưa cấu hình VITE_BRIDGE_WORKER_URL cho Cloudflare Worker.');
   }
-  if (!adminKey) {
-    throw new Error('Chỉ Admin mới có quyền tạo thư mục Google Drive 5 TB (cần X-Admin-Key).');
-  }
+  const headers = await buildAdminWorkerAuthHeaders(adminKey, {
+    'Content-Type': 'application/json',
+  });
 
   const res = await fetch(`${workerUrl}/api/drive/init-folder`, {
     method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      'X-Admin-Key': adminKey,
-    },
+    headers,
     body: JSON.stringify(payload),
   });
   const json = (await res.json().catch(() => ({}))) as {
@@ -276,9 +304,7 @@ export async function uploadPhotoToDriveViaWorker(params: {
   if (!workerUrl) {
     throw new Error('Chưa cấu hình VITE_BRIDGE_WORKER_URL cho Cloudflare Worker.');
   }
-  if (!adminKey) {
-    throw new Error('Chưa nhập X-Admin-Key (VITE_ADMIN_UPLOAD_KEY) để xác thực tải ảnh.');
-  }
+  const headers = await buildAdminWorkerAuthHeaders(adminKey);
 
   const form = new FormData();
   form.append('bookingCode', params.bookingCode);
@@ -294,7 +320,7 @@ export async function uploadPhotoToDriveViaWorker(params: {
 
   const res = await fetch(`${workerUrl}/api/drive/upload`, {
     method: 'POST',
-    headers: { 'X-Admin-Key': adminKey },
+    headers,
     body: form,
   });
 
@@ -323,14 +349,14 @@ export async function deletePhotoFromDriveViaWorker(
   photoId: string,
 ): Promise<void> {
   const { workerUrl, adminKey } = getBridgeConfig();
-  if (!workerUrl || !adminKey) return;
+  if (!workerUrl || !canAuthenticateAdminWorker({ workerUrl, adminKey })) return;
 
+  const headers = await buildAdminWorkerAuthHeaders(adminKey, {
+    'Content-Type': 'application/json',
+  });
   const res = await fetch(`${workerUrl}/api/drive/photo`, {
     method: 'DELETE',
-    headers: {
-      'Content-Type': 'application/json',
-      'X-Admin-Key': adminKey,
-    },
+    headers,
     body: JSON.stringify({ bookingCode, photoId }),
   });
 
@@ -471,12 +497,13 @@ export async function saveGallerySelectionViaWorker(
 
 export async function fetchAdminGalleriesViaWorker(): Promise<GalleryRecord[]> {
   const { workerUrl, adminKey } = getBridgeConfig();
-  if (!workerUrl || !adminKey) {
-    throw new Error('Cần nhập URL Cloudflare Worker và X-Admin-Key để đồng bộ.');
+  if (!workerUrl) {
+    throw new Error('Chưa nhập URL Cloudflare Worker để đồng bộ.');
   }
+  const headers = await buildAdminWorkerAuthHeaders(adminKey);
 
   const res = await fetch(`${workerUrl}/api/admin/galleries`, {
-    headers: { 'X-Admin-Key': adminKey },
+    headers,
   });
   const json = (await res.json().catch(() => ({}))) as {
     ok?: boolean;

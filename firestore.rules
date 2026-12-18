@@ -138,8 +138,23 @@ service cloud.firestore {
           'aiQuickPrompts', 'announcementEnabled', 'announcementText', 'reducedMotion'
         ]) &&
         (!('themeMode' in data.uiUx) || data.uiUx.themeMode in ['light', 'dark']) &&
+        (!('borderRadius' in data.uiUx) || data.uiUx.borderRadius in ['sharp', 'balanced', 'soft']) &&
+        (!('spacingDensity' in data.uiUx) || data.uiUx.spacingDensity in ['compact', 'comfortable', 'airy']) &&
+        (!('heroLayout' in data.uiUx) || data.uiUx.heroLayout in ['split', 'reversed', 'centered']) &&
+        (!('buttonStyle' in data.uiUx) || data.uiUx.buttonStyle in ['solid', 'outline', 'pill']) &&
+        (!('fontScale' in data.uiUx) || data.uiUx.fontScale in ['sm', 'md', 'lg']) &&
+        (!('accentOverride' in data.uiUx) || (data.uiUx.accentOverride is string && data.uiUx.accentOverride.size() <= 16)) &&
+        (!('stickyNavbar' in data.uiUx) || data.uiUx.stickyNavbar is bool) &&
+        (!('showHighlightsStrip' in data.uiUx) || data.uiUx.showHighlightsStrip is bool) &&
         (!('showProcessFaq' in data.uiUx) || data.uiUx.showProcessFaq is bool) &&
-        (!('aiQuickPrompts' in data.uiUx) || (data.uiUx.aiQuickPrompts is list && data.uiUx.aiQuickPrompts.size() <= 6))
+        (!('showMobileQuickBar' in data.uiUx) || data.uiUx.showMobileQuickBar is bool) &&
+        (!('showAiWidget' in data.uiUx) || data.uiUx.showAiWidget is bool) &&
+        (!('aiWidgetPosition' in data.uiUx) || data.uiUx.aiWidgetPosition in ['left', 'right']) &&
+        (!('aiGreetingOverride' in data.uiUx) || (data.uiUx.aiGreetingOverride is string && data.uiUx.aiGreetingOverride.size() <= 300)) &&
+        (!('aiQuickPrompts' in data.uiUx) || (data.uiUx.aiQuickPrompts is list && data.uiUx.aiQuickPrompts.size() <= 6)) &&
+        (!('announcementEnabled' in data.uiUx) || data.uiUx.announcementEnabled is bool) &&
+        (!('announcementText' in data.uiUx) || (data.uiUx.announcementText is string && data.uiUx.announcementText.size() <= 200)) &&
+        (!('reducedMotion' in data.uiUx) || data.uiUx.reducedMotion is bool)
       )) &&
       data.updatedAt == request.time;
     }
@@ -149,7 +164,7 @@ service cloud.firestore {
         'id', 'title', 'category', 'categoryLabel', 'exif', 'location', 'imageUrl', 'aspect', 'updatedAt'
       ]) &&
       data.keys().hasOnly([
-        'id', 'title', 'category', 'categoryLabel', 'exif', 'location', 'imageUrl', 'aspect', 'updatedAt'
+        'id', 'title', 'category', 'categoryLabel', 'exif', 'location', 'imageUrl', 'aspect', 'sortOrder', 'updatedAt'
       ]) &&
       isValidId(data.id) &&
       data.title is string && data.title.size() >= 1 && data.title.size() <= 140 &&
@@ -160,6 +175,26 @@ service cloud.firestore {
       data.imageUrl is string && data.imageUrl.size() >= 1 && data.imageUrl.size() <= 500 &&
       data.imageUrl.matches('^(https://|/assets/).+$') &&
       data.aspect in ['portrait', 'landscape'] &&
+      (!('sortOrder' in data) || (data.sortOrder is number && data.sortOrder >= 0 && data.sortOrder <= 10000)) &&
+      data.updatedAt == request.time;
+    }
+
+    function isValidAddonItem(data) {
+      return data.keys().hasAll([
+        'id', 'name', 'price', 'unitLabel', 'type', 'description', 'updatedAt'
+      ]) &&
+      data.keys().hasOnly([
+        'id', 'name', 'price', 'unitLabel', 'type', 'maxQty', 'description', 'enabled', 'sortOrder', 'updatedAt'
+      ]) &&
+      isValidId(data.id) &&
+      data.name is string && data.name.size() >= 1 && data.name.size() <= 100 &&
+      data.price is number && data.price >= 0 && data.price <= 50000000 &&
+      data.unitLabel is string && data.unitLabel.size() <= 40 &&
+      data.type in ['toggle', 'quantity', 'distance'] &&
+      (!('maxQty' in data) || (data.maxQty is number && data.maxQty >= 1 && data.maxQty <= 100)) &&
+      data.description is string && data.description.size() <= 300 &&
+      (!('enabled' in data) || data.enabled is bool) &&
+      (!('sortOrder' in data) || (data.sortOrder is number && data.sortOrder >= 0 && data.sortOrder <= 1000)) &&
       data.updatedAt == request.time;
     }
 
@@ -387,6 +422,14 @@ service cloud.firestore {
       allow delete: if isAdmin() && isValidId(packageId);
     }
 
+    // Public add-on services (no PII)
+    match /addons/{addonId} {
+      allow get: if isValidId(addonId);
+      allow list: if request.query.limit <= 50;
+      allow create, update: if isVerifiedUser() && isValidId(addonId) && isValidAddonItem(incoming()) && incoming().id == addonId && isAdmin();
+      allow delete: if isAdmin() && isValidId(addonId);
+    }
+
     // Public seasonal themes & promos catalog (no PII)
     match /seasonal_campaigns/{seasonId} {
       allow get: if isValidId(seasonId);
@@ -403,35 +446,36 @@ service cloud.firestore {
       allow delete: if isAdmin() && isValidId(dateStr);
     }
 
-    // PII-free booked slot index for public calendar collision checking
-    match /booked_slots/{bookingCode} {
-      allow get: if isValidId(bookingCode);
+    // PII-free booked slot index for public calendar collision checking.
+    // New docs are keyed by `{date}_{slotId}` to enforce atomic anti-double-booking at the database level.
+    match /booked_slots/{slotKey} {
+      allow get: if isValidId(slotKey);
       allow list: if request.query.limit <= 200;
-      allow create: if isVerifiedUser() && isValidId(bookingCode) && isValidBookedSlot(incoming()) &&
-        incoming().bookingCode == bookingCode &&
+      allow create: if isVerifiedUser() && isValidId(slotKey) && isValidBookedSlot(incoming()) &&
+        (slotKey == incoming().date + '_' + incoming().slotId || slotKey == incoming().bookingCode) &&
         incoming().createdAt == request.time &&
+        (isAdmin() || (incoming().ownerUid == request.auth.uid && incoming().status == 'pending'));
+      allow update: if isVerifiedUser() && isValidId(slotKey) && isValidBookedSlot(incoming()) &&
         (
-          isAdmin() || (
+          (
+            isAdmin() &&
+            incoming().createdAt == existing().createdAt
+          ) || (
+            // Allow re-booking a previously cancelled `{date}_{slotId}` slot atomically
+            slotKey == incoming().date + '_' + incoming().slotId &&
+            existing().status == 'cancelled' &&
             incoming().ownerUid == request.auth.uid &&
             incoming().status == 'pending' &&
-            exists(/databases/$(database)/documents/bookings/$(bookingCode)) &&
-            get(/databases/$(database)/documents/bookings/$(bookingCode)).data.ownerUid == request.auth.uid &&
-            get(/databases/$(database)/documents/bookings/$(bookingCode)).data.date == incoming().date &&
-            get(/databases/$(database)/documents/bookings/$(bookingCode)).data.slotId == incoming().slotId
+            incoming().createdAt == request.time
           )
         );
-      allow update: if isVerifiedUser() && isValidId(bookingCode) && isValidBookedSlot(incoming()) &&
-        incoming().bookingCode == existing().bookingCode &&
-        incoming().ownerUid == existing().ownerUid &&
-        incoming().createdAt == existing().createdAt &&
-        isAdmin();
-      allow delete: if isAdmin() && isValidId(bookingCode);
+      allow delete: if isAdmin() && isValidId(slotKey);
     }
 
     // Customer bookings (strict PII isolation)
     match /bookings/{bookingCode} {
       allow get: if isVerifiedUser() && isValidId(bookingCode) && (isAdmin() || existing().ownerUid == request.auth.uid);
-      allow list: if isVerifiedUser() && (isAdmin() || resource.data.ownerUid == request.auth.uid);
+      allow list: if isVerifiedUser() && request.query.limit <= 200 && (isAdmin() || resource.data.ownerUid == request.auth.uid);
       allow create: if isVerifiedUser() && isValidId(bookingCode) && isValidBooking(incoming()) &&
         incoming().bookingCode == bookingCode &&
         incoming().createdAt == request.time &&
@@ -467,22 +511,17 @@ service cloud.firestore {
     }
 
     // 2-Way Client Galleries
+    // Customer selection writes MUST go through Cloudflare Worker `/api/gallery/selection`
+    // which validates per-photo fields strictly; direct client SDK writes are Admin-only.
     match /galleries/{bookingCode} {
       allow get: if isVerifiedUser() && isValidId(bookingCode) && (isAdmin() || existing().ownerUid == request.auth.uid);
-      allow list: if isVerifiedUser() && (isAdmin() || resource.data.ownerUid == request.auth.uid);
+      allow list: if isVerifiedUser() && request.query.limit <= 200 && (isAdmin() || resource.data.ownerUid == request.auth.uid);
       allow create: if isVerifiedUser() && isValidId(bookingCode) && isValidGallery(incoming()) &&
         incoming().bookingCode == bookingCode && isAdmin();
       allow update: if isVerifiedUser() && isValidId(bookingCode) && isValidGallery(incoming()) &&
         incoming().bookingCode == existing().bookingCode &&
         incoming().ownerUid == existing().ownerUid &&
-        (
-          isAdmin() || (
-            existing().ownerUid == request.auth.uid &&
-            existing().selectionLocked == false &&
-            incoming().photos.size() == existing().photos.size() &&
-            incoming().diff(existing()).affectedKeys().hasOnly(['photos', 'selectionLocked', 'updatedAt'])
-          )
-        );
+        isAdmin();
       allow delete: if isAdmin() && isValidId(bookingCode);
     }
 

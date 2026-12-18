@@ -63,7 +63,8 @@ if errorlevel 1 (
 git pull --ff-only
 set "GIT_ERR=%ERRORLEVEL%"
 if not "!GIT_ERR!"=="0" (
-    echo   [TU DONG XU LY] Phat hien file trung lap nhu README.md - dang dong bo sach theo GitHub [giu nguyen .env va node_modules]...
+    echo   [TU DONG XU LY] Phat hien thay doi cuc bo - dang sao luu tam vao git stash truoc khi dong bo...
+    git stash push -m "auto-backup-before-update" >nul 2>&1
     git show-ref --verify --quiet refs/remotes/origin/main
     if not errorlevel 1 (
         git reset --hard origin/main
@@ -72,6 +73,7 @@ if not "!GIT_ERR!"=="0" (
         git reset --hard origin/master
         set "GIT_ERR=!ERRORLEVEL!"
     )
+    echo   [LUU Y] Neu ban co sua code cuc bo, ban sao luu van an toan trong: git stash list
 )
 popd
 goto :after_git

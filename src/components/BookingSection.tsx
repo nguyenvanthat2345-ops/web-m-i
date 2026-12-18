@@ -21,7 +21,9 @@ import {
   formatVnd,
   generateBookingCode,
   generatePin,
+  getTodayVnIso,
   getUpcomingDates,
+  isValidVietnamesePhone,
   resolveDaySlots,
 } from '../utils/studioLogic';
 
@@ -251,9 +253,16 @@ export function BookingSection({
       return;
     }
 
-    const cleanedPhone = customerPhone.replace(/\s+/g, '');
-    if (cleanedPhone.length < 9 || !/^[0-9+]+$/.test(cleanedPhone)) {
-      setFormError('Vui lòng nhập số điện thoại / Zalo hợp lệ (tối thiểu 9 chữ số).');
+    if (selectedDate < getTodayVnIso()) {
+      setFormError('Ngày chụp không được nằm trong quá khứ. Vui lòng chọn từ hôm nay trở đi.');
+      return;
+    }
+
+    const cleanedPhone = customerPhone.replace(/[\s.-]+/g, '');
+    if (!isValidVietnamesePhone(cleanedPhone)) {
+      setFormError(
+        'Vui lòng nhập số điện thoại / Zalo Việt Nam hợp lệ (VD: 09xx..., 03xx..., 08xx... gồm 10 số).',
+      );
       return;
     }
 

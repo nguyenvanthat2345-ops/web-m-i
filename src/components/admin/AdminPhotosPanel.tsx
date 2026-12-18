@@ -22,16 +22,19 @@ import {
   Upload,
   X,
 } from 'lucide-react';
-import { DragEvent, useMemo, useState } from 'react';
+import { DragEvent, useEffect, useMemo, useState } from 'react';
 import {
+  canAuthenticateAdminWorker,
   clearSavedAdminBridgeConfig,
   deletePhotoFromDriveViaWorker,
   fetchAdminGalleriesViaWorker,
   formatFileSize,
+  getBridgeConfig,
   hasReadyDriveFolders,
   hydrateAdminBridgeConfig,
   initDriveFolderViaWorker,
   loadSavedAdminBridgeConfig,
+  normalizeWorkerBaseUrl,
   resolvePhotoDownloadUrl,
   resolvePhotoPreviewUrl,
   saveAdminBridgeConfig,
@@ -75,8 +78,9 @@ interface UploadQueueItem {
   id: string;
   filename: string;
   folderType: DrivePhotoKind;
-  status: 'uploading' | 'done' | 'error';
+  status: 'uploading' | 'done' | 'skipped' | 'error';
   error?: string;
+  file?: File;
 }
 
 const CATEGORY_OPTIONS: { id: PackageCategory; label: string }[] = [
@@ -145,9 +149,19 @@ export function AdminPhotosPanel({
   const [formError, setFormError] = useState<string | null>(null);
 
   const activeBridge = useMemo(
-    () => saveAdminBridgeConfig(workerUrlInput, adminKeyInput),
+    () => ({
+      workerUrl: normalizeWorkerBaseUrl(workerUrlInput) || getBridgeConfig().workerUrl,
+      adminKey: adminKeyInput.trim(),
+    }),
     [workerUrlInput, adminKeyInput],
   );
+
+  // Persist bridge config in an effect (never as a side effect inside useMemo)
+  useEffect(() => {
+    saveAdminBridgeConfig(workerUrlInput, adminKeyInput);
+  }, [workerUrlInput, adminKeyInput]);
+
+  const bridgeAuthReady = canAuthenticateAdminWorker(activeBridge);
 
   const handleWorkerUrlChange = (val: string) => {
     setWorkerUrlInput(val);
@@ -330,10 +344,10 @@ export function AdminPhotosPanel({
   const handleInitDriveFolder = async (row: (typeof customerRows)[number]) => {
     setBridgeError(null);
     setBridgeFeedback(null);
-    if (!activeBridge.workerUrl || !activeBridge.adminKey) {
+    if (!activeBridge.workerUrl || !bridgeAuthReady) {
       setShowBridgeConfig(true);
       setBridgeError(
-        'Vui lòng nhập đủ URL Cloudflare Worker và X-Admin-Key phía trên để khởi tạo thư mục Google Drive 5 TB (chỉ dành cho Admin).',
+        'Vui lòng nhập URL Cloudflare Worker và đăng nhập tài khoản Google Admin (hoặc nhập X-Admin-Key) để khởi tạo thư mục Google Drive 5 TB.',
       );
       return;
     }
@@ -418,30 +432,45 @@ export function AdminPhotosPanel({
     setBridgeError(null);
     setBridgeFeedback(null);
 
-    if (!activeBridge.workerUrl || !activeBridge.adminKey) {
+    if (!activeBridge.workerUrl || !bridgeAuthReady) {
       setShowBridgeConfig(true);
       setBridgeError(
-        'Vui lòng nhập đủ URL Cloudflare Worker và X-Admin-Key (hoặc cấu hình trong .env) để đẩy ảnh thẳng lên Google Drive 5 TB.',
+        'Vui lòng nhập URL Cloudflare Worker và đăng nhập Google Admin (hoặc nhập X-Admin-Key tại máy này) để đẩy ảnh thẳng lên Google Drive 5 TB.',
       );
       return;
     }
 
     const files = Array.from(filesInput);
-    const queueBatch: UploadQueueItem[] = files.map((f, idx) => ({
-      id: `${Date.now()}-${idx}-${f.name}`,
-      filename: f.name,
-      folderType,
-      status: 'uploading',
-    }));
-    setUploadQueue((prev) => [...queueBatch, ...prev].slice(0, 30));
-
     let workingGallery = ensureLocalGalleryForRow(selectedCustomer);
+    const existingNamesInFolder = new Set(
+      workingGallery.photos
+        .filter((p) => (p.folderType ?? 'raw') === folderType)
+        .map((p) => p.filename.trim().toLowerCase()),
+    );
+
+    const queueBatch: UploadQueueItem[] = files.map((f, idx) => {
+      const isDuplicate = existingNamesInFolder.has(f.name.trim().toLowerCase());
+      return {
+        id: `${Date.now()}-${idx}-${f.name}`,
+        filename: f.name,
+        folderType,
+        status: isDuplicate ? 'skipped' : 'uploading',
+        ...(isDuplicate ? { error: 'Trùng tên trong thư mục' } : { file: f }),
+      };
+    });
+    setUploadQueue((prev) => [...queueBatch, ...prev].slice(0, 40));
+
     let workingBooking = selectedCustomer.booking;
     let successCount = 0;
+    let skippedCount = 0;
 
     for (let i = 0; i < files.length; i += 1) {
       const file = files[i];
       const itemId = queueBatch[i].id;
+      if (queueBatch[i].status === 'skipped') {
+        skippedCount += 1;
+        continue;
+      }
       try {
         const uploaded = await uploadPhotoToDriveViaWorker({
           bookingCode: selectedCustomer.bookingCode,
@@ -454,6 +483,7 @@ export function AdminPhotosPanel({
           file,
         });
 
+        existingNamesInFolder.add(uploaded.photo.filename.trim().toLowerCase());
         workingGallery = {
           ...workingGallery,
           rootFolderId: uploaded.folders.rootFolderId,
@@ -478,7 +508,7 @@ export function AdminPhotosPanel({
 
         successCount += 1;
         setUploadQueue((prev) =>
-          prev.map((q) => (q.id === itemId ? { ...q, status: 'done' } : q)),
+          prev.map((q) => (q.id === itemId ? { ...q, status: 'done', file: undefined } : q)),
         );
       } catch (err) {
         const msg = err instanceof Error ? err.message : 'Lỗi tải ảnh';
@@ -488,12 +518,25 @@ export function AdminPhotosPanel({
       }
     }
 
-    if (successCount > 0) {
+    if (successCount > 0 || skippedCount > 0) {
       const folderLabel = folderType === 'retouch' ? '02_Retouch' : '01_Anh_Goc';
+      const skipNote = skippedCount > 0 ? ` (bỏ qua ${skippedCount} ảnh trùng tên)` : '';
       setBridgeFeedback(
-        `Đã đẩy thành công ${successCount}/${files.length} ảnh vào thư mục ${folderLabel} của đơn ${selectedCustomer.bookingCode}.`,
+        `Đã đẩy thành công ${successCount}/${files.length} ảnh vào thư mục ${folderLabel} của đơn ${selectedCustomer.bookingCode}${skipNote}.`,
       );
     }
+  };
+
+  const handleRetryFailedUploads = async () => {
+    const failedItems = uploadQueue.filter((q) => q.status === 'error' && q.file);
+    if (failedItems.length === 0) return;
+    setUploadQueue((prev) => prev.filter((q) => !(q.status === 'error' && q.file)));
+    const byFolder: Record<DrivePhotoKind, File[]> = { raw: [], retouch: [] };
+    failedItems.forEach((item) => {
+      if (item.file) byFolder[item.folderType].push(item.file);
+    });
+    if (byFolder.raw.length > 0) await handleUploadFilesToDrive(byFolder.raw, 'raw');
+    if (byFolder.retouch.length > 0) await handleUploadFilesToDrive(byFolder.retouch, 'retouch');
   };
 
   const handleDropZone = (e: DragEvent<HTMLDivElement>, folderType: DrivePhotoKind) => {
@@ -512,7 +555,7 @@ export function AdminPhotosPanel({
       photos: nextPhotos,
       updatedAtIso: new Date().toISOString(),
     });
-    if (activeBridge.workerUrl && activeBridge.adminKey) {
+    if (bridgeAuthReady) {
       try {
         await deletePhotoFromDriveViaWorker(selectedCustomer.bookingCode, photo.id);
       } catch (err) {
@@ -664,7 +707,7 @@ export function AdminPhotosPanel({
               <KeyRound className="h-3.5 w-3.5 text-season" />
               {showBridgeConfig ? 'Ẩn Worker' : 'Kết nối Worker'}
             </button>
-            {activeBridge.workerUrl && activeBridge.adminKey && (
+            {bridgeAuthReady && (
               <button
                 type="button"
                 onClick={handleSyncCloudGalleries}
@@ -699,15 +742,15 @@ export function AdminPhotosPanel({
                 <div className="flex flex-wrap items-center gap-2.5">
                   <span
                     className={`font-mono-num text-xs font-semibold ${
-                      activeBridge.workerUrl && activeBridge.adminKey
-                        ? 'text-emerald-700'
-                        : 'text-amber-700'
+                      bridgeAuthReady ? 'text-emerald-700' : 'text-amber-700'
                     }`}
                   >
-                    {activeBridge.workerUrl && activeBridge.adminKey
-                      ? 'Đã lưu trên máy'
+                    {bridgeAuthReady
+                      ? activeBridge.adminKey
+                        ? 'Đã kết nối (Google Admin / Key)'
+                        : 'Đã kết nối qua Google Admin'
                       : activeBridge.workerUrl
-                        ? 'Thiếu X-Admin-Key'
+                        ? 'Cần đăng nhập Google Admin hoặc nhập Key'
                         : 'Chưa gắn URL Worker'}
                   </span>
                   {hasSavedCredentials && (
@@ -1174,17 +1217,28 @@ export function AdminPhotosPanel({
                     {/* Active Upload Queue Progress */}
                     {uploadQueue.length > 0 && (
                       <div className="mt-4 border-t border-hairline pt-3">
-                        <div className="flex items-center justify-between text-[11px] text-ink-muted">
+                        <div className="flex items-center justify-between gap-2 text-[11px] text-ink-muted">
                           <span className="font-semibold text-ink">
                             Tiến trình đẩy ảnh lên Drive 5 TB
                           </span>
-                          <button
-                            type="button"
-                            onClick={() => setUploadQueue([])}
-                            className="underline hover:text-ink"
-                          >
-                            Xóa nhật ký
-                          </button>
+                          <div className="flex items-center gap-3">
+                            {uploadQueue.some((q) => q.status === 'error' && q.file) && (
+                              <button
+                                type="button"
+                                onClick={() => void handleRetryFailedUploads()}
+                                className="font-semibold text-season underline hover:opacity-80"
+                              >
+                                Thử lại file lỗi
+                              </button>
+                            )}
+                            <button
+                              type="button"
+                              onClick={() => setUploadQueue([])}
+                              className="underline hover:text-ink"
+                            >
+                              Xóa nhật ký
+                            </button>
+                          </div>
                         </div>
                         <ul className="mt-2 max-h-36 space-y-1.5 overflow-y-auto text-xs">
                           {uploadQueue.map((item) => (
@@ -1200,13 +1254,16 @@ export function AdminPhotosPanel({
                                 className={`shrink-0 font-mono-num text-[11px] font-semibold ${
                                   item.status === 'done'
                                     ? 'text-emerald-700'
-                                    : item.status === 'error'
-                                      ? 'text-red-700'
-                                      : 'text-season'
+                                    : item.status === 'skipped'
+                                      ? 'text-amber-700'
+                                      : item.status === 'error'
+                                        ? 'text-red-700'
+                                        : 'text-season'
                                 }`}
                               >
                                 {item.status === 'uploading' && 'Đang tải lên...'}
                                 {item.status === 'done' && 'Đã lưu Drive'}
+                                {item.status === 'skipped' && (item.error || 'Bỏ qua (trùng)')}
                                 {item.status === 'error' && (item.error || 'Lỗi')}
                               </span>
                             </li>

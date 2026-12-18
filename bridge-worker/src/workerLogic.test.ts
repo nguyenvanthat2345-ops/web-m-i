@@ -5,6 +5,7 @@ import {
   buildRawFilename,
   buildResizedDriveThumbnailUrl,
   buildSignedMediaUrl,
+  computeWebhookPaymentOutcome,
   EdgeSecurityLimiter,
   extractBookingFromTransferText,
   formatBookingFolderName,
@@ -399,11 +400,54 @@ test('Firestore REST value codec round-trips nested gallery photos and metadata'
   const decoded = fromFirestoreDocument({
     name: 'projects/nostaldern-drive/databases/(default)/documents/galleries/NS261201',
     fields: encoded.mapValue.fields,
+    updateTime: '2026-12-18T09:00:00.123456Z',
   });
 
   assert.equal(decoded._docId, 'NS261201');
+  assert.equal(decoded._updateTime, '2026-12-18T09:00:00.123456Z');
   assert.equal(decoded.bookingCode, 'NS261201');
   assert.equal(decoded.paidAmount, 79000);
   assert.equal(decoded.balancePaid, true);
   assert.deepEqual(decoded.photos, original.photos);
+});
+
+test('computeWebhookPaymentOutcome enforces deposit, full payment, and gallery-only balance thresholds', () => {
+  // Normal deposit meeting threshold
+  const dep = computeWebhookPaymentOutcome({
+    prevPaid: 0,
+    incomingAmount: 20000,
+    depositAmount: 20000,
+    totalAmount: 79000,
+    galleryBalanceAmount: 59000,
+    currentStatus: 'pending',
+    paymentKind: 'deposit',
+  });
+  assert.equal(dep.nextPaid, 20000);
+  assert.equal(dep.isDepositMet, true);
+  assert.equal(dep.isFullyPaid, false);
+  assert.equal(dep.nextStatus, 'deposited');
+
+  // Gallery-only (booking missing => totalAmount=0): underpayment MUST NOT unlock balancePaid
+  const underpaidGallery = computeWebhookPaymentOutcome({
+    prevPaid: 0,
+    incomingAmount: 1000,
+    depositAmount: 0,
+    totalAmount: 0,
+    galleryBalanceAmount: 59000,
+    currentStatus: 'pending',
+    paymentKind: 'balance',
+  });
+  assert.equal(underpaidGallery.isFullyPaid, false);
+
+  // Gallery-only full balance payment unlocks balancePaid
+  const paidGallery = computeWebhookPaymentOutcome({
+    prevPaid: 0,
+    incomingAmount: 59000,
+    depositAmount: 0,
+    totalAmount: 0,
+    galleryBalanceAmount: 59000,
+    currentStatus: 'pending',
+    paymentKind: 'balance',
+  });
+  assert.equal(paidGallery.isFullyPaid, true);
 });

@@ -20,8 +20,12 @@ import {
   calculateGallerySelection,
   calculateQuote,
   detectInAppBrowser,
+  generateBookingCode,
   generateDppLaunchBat,
+  generatePin,
   generateRawFilterScripts,
+  getTodayVnIso,
+  isValidVietnamesePhone,
   resolveActiveSeason,
   resolveDaySlots,
   resolvePaymentQrUrl,
@@ -289,4 +293,36 @@ test('default catalog ships cleanly without AI showcase images or seeded demo or
   assert.equal(PORTFOLIO_ITEMS.length, 0);
   assert.equal(SEED_BOOKINGS.length, 0);
   assert.equal(SEED_GALLERIES.length, 0);
+});
+
+test('getTodayVnIso respects UTC+7 Vietnam timezone rollover', () => {
+  // 2026-12-18T18:30:00Z is 2026-12-19 01:30:00 in Vietnam (UTC+7)
+  assert.equal(getTodayVnIso(new Date('2026-12-18T18:30:00Z')), '2026-12-19');
+  // 2026-12-18T16:59:59Z is 2026-12-18 23:59:59 in Vietnam (UTC+7)
+  assert.equal(getTodayVnIso(new Date('2026-12-18T16:59:59Z')), '2026-12-18');
+});
+
+test('isValidVietnamesePhone validates VN mobile/landline formats and rejects garbage', () => {
+  assert.equal(isValidVietnamesePhone('0942 035 977'), true);
+  assert.equal(isValidVietnamesePhone('+84942035977'), true);
+  assert.equal(isValidVietnamesePhone('035-123-4567'), true);
+  assert.equal(isValidVietnamesePhone('0296 385 1234'), true);
+  assert.equal(isValidVietnamesePhone('123456789'), false);
+  assert.equal(isValidVietnamesePhone('094203'), false);
+  assert.equal(isValidVietnamesePhone('094203597799'), false);
+});
+
+test('generateBookingCode and generatePin produce high-entropy valid identifiers', () => {
+  const fixedDate = new Date('2026-12-18T18:00:00Z'); // 2026-12-19 VN
+  const codes = new Set<string>();
+  for (let i = 0; i < 40; i += 1) {
+    const code = generateBookingCode(fixedDate);
+    assert.match(code, /^NS261219[A-Z0-9]{4}$/);
+    codes.add(code);
+  }
+  assert.ok(codes.size >= 38);
+
+  for (let i = 0; i < 20; i += 1) {
+    assert.match(generatePin(), /^[0-9]{4}$/);
+  }
 });

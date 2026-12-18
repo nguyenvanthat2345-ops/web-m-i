@@ -9,7 +9,9 @@ import {
   query,
   serverTimestamp,
   setDoc,
+  updateDoc,
   where,
+  writeBatch,
 } from 'firebase/firestore';
 import {
   ADDONS,
@@ -324,6 +326,7 @@ export async function fetchPublicStudioData(): Promise<{
   portfolio?: PortfolioItem[];
   customPromos?: CustomPromoCode[];
   packages?: PhotoPackage[];
+  addons?: AddonItem[];
 }> {
   const result: {
     settings?: StudioSettings;
@@ -334,6 +337,7 @@ export async function fetchPublicStudioData(): Promise<{
     portfolio?: PortfolioItem[];
     customPromos?: CustomPromoCode[];
     packages?: PhotoPackage[];
+    addons?: AddonItem[];
   } = {};
 
   await Promise.all([
@@ -470,9 +474,11 @@ export async function fetchPublicStudioData(): Promise<{
                 location: data.location || '',
                 imageUrl: url,
                 aspect: data.aspect === 'portrait' ? 'portrait' : 'landscape',
+                ...(typeof data.sortOrder === 'number' ? { sortOrder: data.sortOrder } : {}),
               });
             }
           });
+          list.sort((a, b) => (a.sortOrder ?? 9999) - (b.sortOrder ?? 9999));
           result.portfolio = list;
         }
       } catch (err) {
@@ -610,6 +616,40 @@ export async function fetchPublicStudioData(): Promise<{
         }
       } catch (err) {
         console.warn('Overrides fetch fallback:', err);
+      }
+    })(),
+    (async () => {
+      try {
+        const addonSnap = await getDocs(query(collection(db, 'addons'), limit(50)));
+        if (!addonSnap.empty) {
+          const remoteById = new Map<string, AddonItem & { sortOrder?: number }>();
+          addonSnap.forEach((d) => {
+            const data = d.data();
+            remoteById.set(d.id, {
+              id: data.id || d.id,
+              name: data.name,
+              price: data.price,
+              unitLabel: data.unitLabel || '',
+              type:
+                data.type === 'quantity' || data.type === 'distance' ? data.type : 'toggle',
+              ...(typeof data.maxQty === 'number' ? { maxQty: data.maxQty } : {}),
+              description: data.description || '',
+              enabled: data.enabled !== false,
+              ...(typeof data.sortOrder === 'number' ? { sortOrder: data.sortOrder } : {}),
+            });
+          });
+          const merged = ADDONS.map((a) => remoteById.get(a.id) ?? a);
+          remoteById.forEach((val, key) => {
+            if (!ADDONS.some((a) => a.id === key)) merged.push(val);
+          });
+          result.addons = merged.map(({ ...item }) => {
+            const clean = { ...item } as AddonItem & { sortOrder?: number };
+            delete clean.sortOrder;
+            return clean;
+          });
+        }
+      } catch (err) {
+        console.warn('Addons fetch fallback:', err);
       }
     })(),
     (async () => {
@@ -906,8 +946,69 @@ export async function syncPortfolioItemToCloud(item: PortfolioItem): Promise<boo
       location: item.location.slice(0, 140),
       imageUrl: item.imageUrl.slice(0, 500),
       aspect: item.aspect,
+      ...(typeof item.sortOrder === 'number'
+        ? { sortOrder: Math.max(0, Math.min(10000, Math.round(item.sortOrder))) }
+        : {}),
       updatedAt: serverTimestamp(),
     });
+    return true;
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, path);
+  }
+}
+
+export async function syncPortfolioOrderToCloud(items: PortfolioItem[]): Promise<boolean> {
+  if (!isVerifiedAdminUser(auth.currentUser)) return false;
+  const syncable = items
+    .map((item, idx) => ({ ...item, sortOrder: idx }))
+    .filter((item) => isCloudSyncableUrl(item.imageUrl));
+  if (syncable.length === 0) return true;
+  const path = 'portfolio_items';
+  try {
+    const batch = writeBatch(db);
+    for (const item of syncable.slice(0, 100)) {
+      batch.set(doc(db, 'portfolio_items', item.id), {
+        id: item.id,
+        title: item.title.slice(0, 140),
+        category: item.category,
+        categoryLabel: item.categoryLabel.slice(0, 80),
+        exif: item.exif.slice(0, 120),
+        location: item.location.slice(0, 140),
+        imageUrl: item.imageUrl.slice(0, 500),
+        aspect: item.aspect,
+        sortOrder: item.sortOrder,
+        updatedAt: serverTimestamp(),
+      });
+    }
+    await batch.commit();
+    return true;
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, path);
+  }
+}
+
+export async function syncAddonsToCloud(addons: AddonItem[]): Promise<boolean> {
+  if (!isVerifiedAdminUser(auth.currentUser)) return false;
+  const path = 'addons';
+  try {
+    const batch = writeBatch(db);
+    addons.slice(0, 50).forEach((addon, idx) => {
+      batch.set(doc(db, 'addons', addon.id), {
+        id: addon.id,
+        name: addon.name.slice(0, 100),
+        price: Math.max(0, Math.min(50000000, Math.round(addon.price))),
+        unitLabel: addon.unitLabel.slice(0, 40),
+        type: addon.type,
+        ...(typeof addon.maxQty === 'number'
+          ? { maxQty: Math.max(1, Math.min(100, Math.round(addon.maxQty))) }
+          : {}),
+        description: addon.description.slice(0, 300),
+        enabled: addon.enabled !== false,
+        sortOrder: idx,
+        updatedAt: serverTimestamp(),
+      });
+    });
+    await batch.commit();
     return true;
   } catch (error) {
     handleFirestoreError(error, OperationType.WRITE, path);
@@ -1056,61 +1157,128 @@ export async function deleteDateOverrideFromCloud(dateStr: string): Promise<bool
   }
 }
 
-export async function syncBookingToCloud(booking: BookingRecord): Promise<boolean> {
+function isFirestoreNotFoundError(error: unknown): boolean {
+  if (!error || typeof error !== 'object') return false;
+  const code = (error as { code?: string }).code;
+  const msg = error instanceof Error ? error.message : String(error);
+  return code === 'not-found' || /No document to update/i.test(msg);
+}
+
+export async function syncBookingToCloud(
+  booking: BookingRecord,
+  mode: 'create' | 'update' = 'create',
+): Promise<boolean> {
   const user = auth.currentUser;
   if (!user || !user.emailVerified) return false;
+  const isAdminUser = isVerifiedAdminUser(user);
   const bookingPath = `bookings/${booking.bookingCode}`;
-  const slotPath = `booked_slots/${booking.bookingCode}`;
-  const ownerUid = isVerifiedAdminUser(user) ? booking.ownerUid || user.uid : user.uid;
+  const slotKey = `${booking.date}_${booking.slotId}`;
+  const slotPath = `booked_slots/${slotKey}`;
+  const ownerUid = isAdminUser ? booking.ownerUid || user.uid : user.uid;
+
+  const mutableBookingFields: Record<string, unknown> = {
+    bookingCode: booking.bookingCode,
+    ownerUid,
+    customerName: booking.customerName.slice(0, 100),
+    customerPhone: booking.customerPhone.slice(0, 24),
+    location: booking.location.slice(0, 200),
+    date: booking.date,
+    slotId: booking.slotId,
+    packageId: booking.packageId.slice(0, 64),
+    packageName: booking.packageName.slice(0, 100),
+    addonIds: booking.addonSummary.slice(0, 20),
+    promoCode: booking.promoCode.slice(0, 32),
+    discountAmount: booking.discountAmount,
+    seasonId: booking.seasonId,
+    peopleCount: booking.peopleCount,
+    notes: booking.notes.slice(0, 500),
+    paymentMethod: booking.paymentMethod,
+    bankRef: isAdminUser ? booking.bankRef.slice(0, 80) : '',
+    totalAmount: booking.totalAmount,
+    depositAmount: booking.depositAmount,
+    paidAmount: isAdminUser ? booking.paidAmount : 0,
+    status: isAdminUser ? booking.status : 'pending',
+    allowPortfolio: booking.allowPortfolio,
+    galleryPin: booking.galleryPin,
+    retouchQuota: booking.retouchQuota,
+    ...(isAdminUser && booking.confirmedAtIso
+      ? { confirmedAtIso: booking.confirmedAtIso }
+      : {}),
+    ...(booking.rootFolderId ? { rootFolderId: booking.rootFolderId.slice(0, 128) } : {}),
+    ...(booking.rawFolderId ? { rawFolderId: booking.rawFolderId.slice(0, 128) } : {}),
+    ...(booking.retouchFolderId ? { retouchFolderId: booking.retouchFolderId.slice(0, 128) } : {}),
+    ...(booking.driveFolderUrl ? { driveFolderUrl: booking.driveFolderUrl.slice(0, 300) } : {}),
+    updatedAt: serverTimestamp(),
+  };
 
   try {
-    await setDoc(doc(db, 'bookings', booking.bookingCode), {
+    if (mode === 'update') {
+      // Preserve immutable `createdAt` so Firestore update rules (`incoming().createdAt == existing().createdAt`) pass
+      const updatePayload = isAdminUser
+        ? mutableBookingFields
+        : {
+            notes: booking.notes.slice(0, 500),
+            allowPortfolio: booking.allowPortfolio,
+            updatedAt: serverTimestamp(),
+          };
+      try {
+        await updateDoc(doc(db, 'bookings', booking.bookingCode), updatePayload);
+      } catch (err) {
+        if (isAdminUser && isFirestoreNotFoundError(err)) {
+          await setDoc(doc(db, 'bookings', booking.bookingCode), {
+            ...mutableBookingFields,
+            createdAt: serverTimestamp(),
+          });
+        } else {
+          throw err;
+        }
+      }
+
+      if (isAdminUser) {
+        const nextSlotStatus = booking.status;
+        await updateDoc(doc(db, 'booked_slots', slotKey), { status: nextSlotStatus }).catch(
+          async (err) => {
+            if (isFirestoreNotFoundError(err)) {
+              await setDoc(doc(db, 'booked_slots', slotKey), {
+                bookingCode: booking.bookingCode,
+                date: booking.date,
+                slotId: booking.slotId,
+                status: nextSlotStatus,
+                ownerUid,
+                createdAt: serverTimestamp(),
+              }).catch(() => {});
+            }
+          },
+        );
+        // Best-effort keep any legacy bookingCode-keyed slot doc in sync
+        await updateDoc(doc(db, 'booked_slots', booking.bookingCode), {
+          status: nextSlotStatus,
+        }).catch(() => {});
+      }
+      return true;
+    }
+
+    // Create path: atomically claim `{date}_{slotId}` slot doc first to block double-booking
+    await setDoc(doc(db, 'booked_slots', slotKey), {
       bookingCode: booking.bookingCode,
-      ownerUid,
-      customerName: booking.customerName.slice(0, 100),
-      customerPhone: booking.customerPhone.slice(0, 24),
-      location: booking.location.slice(0, 200),
       date: booking.date,
       slotId: booking.slotId,
-      packageId: booking.packageId.slice(0, 64),
-      packageName: booking.packageName.slice(0, 100),
-      addonIds: booking.addonSummary.slice(0, 20),
-      promoCode: booking.promoCode.slice(0, 32),
-      discountAmount: booking.discountAmount,
-      seasonId: booking.seasonId,
-      peopleCount: booking.peopleCount,
-      notes: booking.notes.slice(0, 500),
-      paymentMethod: booking.paymentMethod,
-      bankRef: isVerifiedAdminUser(user) ? booking.bankRef.slice(0, 80) : '',
-      totalAmount: booking.totalAmount,
-      depositAmount: booking.depositAmount,
-      paidAmount: isVerifiedAdminUser(user) ? booking.paidAmount : 0,
-      status: isVerifiedAdminUser(user) ? booking.status : 'pending',
-      allowPortfolio: booking.allowPortfolio,
-      galleryPin: booking.galleryPin,
-      retouchQuota: booking.retouchQuota,
-      ...(isVerifiedAdminUser(user) && booking.confirmedAtIso
-        ? { confirmedAtIso: booking.confirmedAtIso }
-        : {}),
-      ...(booking.rootFolderId ? { rootFolderId: booking.rootFolderId.slice(0, 128) } : {}),
-      ...(booking.rawFolderId ? { rawFolderId: booking.rawFolderId.slice(0, 128) } : {}),
-      ...(booking.retouchFolderId ? { retouchFolderId: booking.retouchFolderId.slice(0, 128) } : {}),
-      ...(booking.driveFolderUrl ? { driveFolderUrl: booking.driveFolderUrl.slice(0, 300) } : {}),
+      status: isAdminUser ? booking.status : 'pending',
+      ownerUid,
       createdAt: serverTimestamp(),
-      updatedAt: serverTimestamp(),
     });
 
-    await setDoc(doc(db, 'booked_slots', booking.bookingCode), {
-      bookingCode: booking.bookingCode,
-      date: booking.date,
-      slotId: booking.slotId,
-      status: isVerifiedAdminUser(user) ? booking.status : 'pending',
-      ownerUid,
+    await setDoc(doc(db, 'bookings', booking.bookingCode), {
+      ...mutableBookingFields,
       createdAt: serverTimestamp(),
     });
     return true;
   } catch (error) {
-    handleFirestoreError(error, OperationType.CREATE, bookingPath || slotPath);
+    handleFirestoreError(
+      error,
+      mode === 'update' ? OperationType.UPDATE : OperationType.CREATE,
+      bookingPath || slotPath,
+    );
   }
 }
 
@@ -1145,18 +1313,27 @@ export async function syncGalleryToCloud(gallery: GalleryRecord): Promise<boolea
   }
 }
 
-export async function deleteBookingFromCloud(bookingCode: string): Promise<boolean> {
+export async function deleteBookingFromCloud(
+  bookingCode: string,
+  slotInfo?: { date: string; slotId: string },
+): Promise<boolean> {
   const user = auth.currentUser;
   const cleanCode = bookingCode.trim().toUpperCase();
   if (!cleanCode || !user || !user.emailVerified || !isVerifiedAdminUser(user)) return false;
 
   const path = `bookings/${cleanCode}`;
   try {
-    await Promise.all([
+    const deletes: Promise<void>[] = [
       deleteDoc(doc(db, 'bookings', cleanCode)),
-      deleteDoc(doc(db, 'booked_slots', cleanCode)),
+      deleteDoc(doc(db, 'booked_slots', cleanCode)).catch(() => {}),
       deleteDoc(doc(db, 'galleries', cleanCode)),
-    ]);
+    ];
+    if (slotInfo?.date && slotInfo?.slotId) {
+      deletes.push(
+        deleteDoc(doc(db, 'booked_slots', `${slotInfo.date}_${slotInfo.slotId}`)).catch(() => {}),
+      );
+    }
+    await Promise.all(deletes);
     return true;
   } catch (error) {
     handleFirestoreError(error, OperationType.DELETE, path);

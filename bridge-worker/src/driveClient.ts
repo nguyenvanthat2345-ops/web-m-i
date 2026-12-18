@@ -119,13 +119,15 @@ export interface UploadedDriveFile {
 
 /**
  * Uploads an uncompressed original image file directly to a target Drive folder via multipart upload.
+ * Uses Blob composition instead of allocating a duplicate Uint8Array copy so large RAW files stay
+ * comfortably inside Cloudflare Workers' 128 MB isolate memory limit.
  */
 export async function uploadFileToDrive(
   env: WorkerEnv,
   folderId: string,
   filename: string,
   mimeType: string,
-  fileBytes: Uint8Array,
+  fileData: Blob | Uint8Array,
 ): Promise<UploadedDriveFile> {
   const token = await getDriveAccessToken(env);
   const boundary = `nostaldern_${crypto.randomUUID().replace(/-/g, '')}`;
@@ -134,17 +136,20 @@ export async function uploadFileToDrive(
     parents: [folderId],
   });
 
-  const enc = new TextEncoder();
-  const part1 = enc.encode(
+  const safeMime = (mimeType || 'application/octet-stream').replace(/[\r\n]/g, '');
+  const part1 =
     `--${boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n${metadataJson}\r\n` +
-      `--${boundary}\r\nContent-Type: ${mimeType || 'application/octet-stream'}\r\n\r\n`,
-  );
-  const part3 = enc.encode(`\r\n--${boundary}--`);
+    `--${boundary}\r\nContent-Type: ${safeMime}\r\n\r\n`;
+  const part3 = `\r\n--${boundary}--`;
 
-  const body = new Uint8Array(part1.length + fileBytes.length + part3.length);
-  body.set(part1, 0);
-  body.set(fileBytes, part1.length);
-  body.set(part3, part1.length + fileBytes.length);
+  const filePayload: BlobPart =
+    fileData instanceof Uint8Array
+      ? (fileData as unknown as BlobPart)
+      : fileData;
+  const fallbackSize = fileData instanceof Uint8Array ? fileData.byteLength : fileData.size;
+  const multipartBlob = new Blob([part1, filePayload, part3], {
+    type: `multipart/related; boundary=${boundary}`,
+  });
 
   const res = await fetch(
     `${DRIVE_UPLOAD_API}/files?uploadType=multipart&fields=id,name,mimeType,size&supportsAllDrives=true`,
@@ -154,7 +159,7 @@ export async function uploadFileToDrive(
         Authorization: `Bearer ${token}`,
         'Content-Type': `multipart/related; boundary=${boundary}`,
       },
-      body,
+      body: multipartBlob,
     },
   );
 
@@ -173,8 +178,33 @@ export async function uploadFileToDrive(
     id: uploaded.id,
     name: uploaded.name,
     mimeType: uploaded.mimeType || mimeType || 'image/jpeg',
-    size: Number(uploaded.size ?? fileBytes.length) || fileBytes.length,
+    size: Number(uploaded.size ?? fallbackSize) || fallbackSize,
   };
+}
+
+/**
+ * Moves a deleted gallery file to Google Drive Trash (reversible recovery, prevents orphan bloat).
+ */
+export async function trashFileInDrive(env: WorkerEnv, fileId: string): Promise<boolean> {
+  if (!isValidDriveFileId(fileId)) return false;
+  const token = await getDriveAccessToken(env);
+  const res = await fetch(
+    `${DRIVE_API}/files/${encodeURIComponent(fileId)}?supportsAllDrives=true`,
+    {
+      method: 'PATCH',
+      headers: {
+        Authorization: `Bearer ${token}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ trashed: true }),
+    },
+  );
+  if (res.status === 404) return false;
+  if (!res.ok) {
+    const errText = await res.text();
+    throw new Error(`Drive trash failed (${res.status}): ${errText.slice(0, 200)}`);
+  }
+  return true;
 }
 
 /**

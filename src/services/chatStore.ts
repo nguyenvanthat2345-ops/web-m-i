@@ -2,6 +2,7 @@ import {
   collection,
   deleteDoc,
   doc,
+  getDocs,
   limit,
   onSnapshot,
   orderBy,
@@ -9,6 +10,7 @@ import {
   serverTimestamp,
   setDoc,
   Unsubscribe,
+  writeBatch,
 } from 'firebase/firestore';
 import { ChatMessage, ChatSenderRole, ChatThread, ChatThreadStatus } from '../types/studio';
 import {
@@ -185,7 +187,8 @@ export async function startCustomerChatThread(params: {
     status: 'open',
     lastMessage: firstText || 'Khách vừa mở cuộc trò chuyện mới',
     lastMessageAtIso: nowIso,
-    unreadByAdmin: firstText ? 1 : 0,
+    // Keep 0 here so the subsequent sendChatMessage(firstText) increments unreadByAdmin to exactly 1
+    unreadByAdmin: 0,
     unreadByCustomer: 0,
     createdAtIso: nowIso,
   };
@@ -254,10 +257,14 @@ export async function sendChatMessage(params: {
   broadcastChatUpdate({ type: 'messages_updated', threadId: params.thread.threadId });
 
   try {
-    await setDoc(doc(db, 'chat_threads', params.thread.threadId), {
-      ...nextThread,
-      updatedAt: serverTimestamp(),
-    });
+    await setDoc(
+      doc(db, 'chat_threads', params.thread.threadId),
+      {
+        ...nextThread,
+        updatedAt: serverTimestamp(),
+      },
+      { merge: true },
+    );
     await setDoc(doc(db, 'chat_threads', params.thread.threadId, 'messages', message.id), {
       ...message,
       createdAt: serverTimestamp(),
@@ -323,6 +330,17 @@ export async function deleteChatThread(threadId: string): Promise<void> {
   if (!isValidChatThreadId(threadId)) return;
   removeLocalThread(threadId);
   try {
+    // Delete child messages in batches before removing the parent thread so no orphaned subcollection docs remain
+    while (true) {
+      const msgSnap = await getDocs(
+        query(collection(db, 'chat_threads', threadId, 'messages'), limit(100)),
+      );
+      if (msgSnap.empty) break;
+      const batch = writeBatch(db);
+      msgSnap.docs.forEach((d) => batch.delete(d.ref));
+      await batch.commit();
+      if (msgSnap.size < 100) break;
+    }
     await deleteDoc(doc(db, 'chat_threads', threadId));
   } catch {
     // local delete already done

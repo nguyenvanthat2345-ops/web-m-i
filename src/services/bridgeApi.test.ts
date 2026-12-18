@@ -3,6 +3,7 @@ import test from 'node:test';
 import {
   buildDriveFileUrl,
   formatFileSize,
+  getBridgeConfig,
   hasReadyDriveFolders,
   normalizeWorkerBaseUrl,
   resolvePhotoDownloadUrl,
@@ -73,4 +74,25 @@ test('hasReadyDriveFolders and formatFileSize validate folder completeness and h
   assert.equal(formatFileSize(512), '512 B');
   assert.equal(formatFileSize(409600), '400 KB');
   assert.equal(formatFileSize(5 * 1024 * 1024), '5.0 MB');
+});
+
+test('getBridgeConfig never exposes build-time admin keys by default and resolvePhotoDownloadUrl preserves signed URLs', () => {
+  assert.equal(getBridgeConfig().adminKey, '');
+  const signedPhoto: GalleryPhoto = {
+    id: 'drv-2',
+    filename: 'RET_02.JPG',
+    rawFilename: 'RET_02.CR2',
+    previewUrl: 'https://bridge.nostaldern.workers.dev/api/drive/file/1DriveFileIdExample999?bc=NS261201&mode=download&exp=9999999999&sig=abc',
+    finalUrl: 'https://bridge.nostaldern.workers.dev/api/drive/file/1DriveFileIdExample999?bc=NS261201&mode=download&exp=9999999999&sig=abc&download=1&name=RET_02.JPG',
+    selected: true,
+    tier: 'basic',
+    tags: [],
+    note: '',
+    driveFileId: '1DriveFileIdExample999',
+    folderType: 'retouch',
+  };
+  assert.equal(
+    resolvePhotoDownloadUrl(signedPhoto, 'https://bridge.nostaldern.workers.dev'),
+    signedPhoto.finalUrl,
+  );
 });

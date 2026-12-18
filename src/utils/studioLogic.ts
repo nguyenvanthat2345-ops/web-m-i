@@ -12,6 +12,27 @@ import type {
   TimeSlotId,
 } from '../types/studio.ts';
 
+const VN_UTC_OFFSET_MS = 7 * 60 * 60 * 1000;
+const BOOKING_CODE_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+
+/**
+ * Returns today's date string (`YYYY-MM-DD`) in Vietnam local time (UTC+7),
+ * avoiding the 00:00–07:00 VN off-by-one bug caused by UTC `toISOString()`.
+ */
+export function getTodayVnIso(referenceDate: Date = new Date()): string {
+  const vnShifted = new Date(referenceDate.getTime() + VN_UTC_OFFSET_MS);
+  return vnShifted.toISOString().slice(0, 10);
+}
+
+/**
+ * Validates common Vietnamese mobile/Zalo and landline phone formats (e.g. 09x, 03x, 05x, 07x, 08x, +84...).
+ */
+export function isValidVietnamesePhone(raw: string): boolean {
+  const cleaned = (raw || '').replace(/[\s.-]+/g, '').trim();
+  if (!cleaned) return false;
+  return /^(?:0|\+?84)(?:[35789]\d{8}|2\d{8,9})$/.test(cleaned);
+}
+
 export function formatVnd(amount: number): string {
   const safe = Math.max(0, Math.round(amount));
   return `${safe.toLocaleString('vi-VN')}đ`;
@@ -79,7 +100,7 @@ export function calculateQuote(input: QuoteInput): QuoteBreakdown {
 
   // 3. Seasonal & Custom Promo discount resolution (custom promos checked first, then seasonal campaigns)
   const normalizedCode = promoCodeInput.trim().toUpperCase();
-  const todayIso = new Date().toISOString().slice(0, 10);
+  const todayIso = getTodayVnIso();
 
   let discountAmount = 0;
   let appliedPromoCode: string | null = null;
@@ -321,14 +342,33 @@ export function resolvePaymentQrUrl(
 }
 
 export function generateBookingCode(date: Date = new Date()): string {
-  const yy = String(date.getFullYear()).slice(-2);
-  const mm = String(date.getMonth() + 1).padStart(2, '0');
-  const dd = String(date.getDate()).padStart(2, '0');
-  const rand = String(Math.floor(10 + Math.random() * 89));
-  return `NS${yy}${mm}${dd}${rand}`;
+  const vnIso = getTodayVnIso(date); // YYYY-MM-DD in Vietnam UTC+7
+  const yy = vnIso.slice(2, 4);
+  const mm = vnIso.slice(5, 7);
+  const dd = vnIso.slice(8, 10);
+  // 4 unambiguous alphanumeric characters (> 1,000,000 combinations/day) matching `NS[A-Z0-9]{4,16}`
+  let suffix = '';
+  const randomBytes = new Uint8Array(4);
+  if (typeof crypto !== 'undefined' && typeof crypto.getRandomValues === 'function') {
+    crypto.getRandomValues(randomBytes);
+    for (let i = 0; i < 4; i += 1) {
+      suffix += BOOKING_CODE_ALPHABET[randomBytes[i] % BOOKING_CODE_ALPHABET.length];
+    }
+  } else {
+    for (let i = 0; i < 4; i += 1) {
+      suffix +=
+        BOOKING_CODE_ALPHABET[Math.floor(Math.random() * BOOKING_CODE_ALPHABET.length)];
+    }
+  }
+  return `NS${yy}${mm}${dd}${suffix}`;
 }
 
 export function generatePin(): string {
+  if (typeof crypto !== 'undefined' && typeof crypto.getRandomValues === 'function') {
+    const arr = new Uint16Array(1);
+    crypto.getRandomValues(arr);
+    return String(1000 + (arr[0] % 9000));
+  }
   return String(Math.floor(1000 + Math.random() * 9000));
 }
 
@@ -396,7 +436,7 @@ export function calculateGallerySelection(
 function sanitizeBatchText(raw: string): string {
   return raw
     .replace(/[\r\n]+/g, ' ')
-    .replace(/[&|<>%^"`]/g, '')
+    .replace(/[&|<>%^"`!()]/g, '')
     .trim();
 }
 

@@ -2,14 +2,21 @@ import {
   initBookingFolderTree,
   streamFileFromDrive,
   streamPreviewThumbnailFromDrive,
+  trashFileInDrive,
   uploadFileToDrive,
 } from './driveClient';
-import { getFirestoreDoc, listFirestoreDocs, patchFirestoreDoc } from './firestoreClient';
+import {
+  FirestoreConflictError,
+  getFirestoreDoc,
+  listFirestoreDocs,
+  patchFirestoreDoc,
+} from './firestoreClient';
 import { DriveFolderKind, MediaTokenMode, StoredGalleryPhoto, WorkerEnv } from './types';
 import {
   appendProcessedBankRef,
   buildRawFilename,
   buildSignedMediaUrl,
+  computeWebhookPaymentOutcome,
   derivePreviewAesKeyBytes,
   EdgeSecurityLimiter,
   encodeBase64Url,
@@ -149,9 +156,30 @@ function verifyAdminKey(request: Request, env: WorkerEnv): boolean {
 }
 
 /**
- * Enforces X-Admin-Key authentication with escalating IP brute-force lockout.
+ * Verifies Admin identity via either:
+ * 1. Verified Firebase Admin Google ID Token (`Authorization: Bearer <idToken>`) — primary, zero leaked client secrets.
+ * 2. Optional `X-Admin-Key` header — manual/server-side fallback (never bundled in public JS).
  */
-function requireAdminWithLockout(request: Request, env: WorkerEnv): Response | null {
+async function verifyAdminRequest(request: Request, env: WorkerEnv): Promise<boolean> {
+  const bearer = extractBearerToken(request);
+  if (bearer) {
+    const projectId = (env.FIREBASE_PROJECT_ID || 'nostaldern-drive').trim();
+    const verifiedUser = await verifyFirebaseIdToken(bearer, projectId).catch(() => null);
+    if (verifiedUser && verifiedUser.email === getOwnerAdminEmail(env)) {
+      return true;
+    }
+  }
+  return verifyAdminKey(request, env);
+}
+
+/**
+ * Enforces verified Admin authentication (Firebase Admin Bearer or X-Admin-Key)
+ * with escalating IP brute-force lockout.
+ */
+async function requireAdminWithLockout(
+  request: Request,
+  env: WorkerEnv,
+): Promise<Response | null> {
   const ip = getClientIp(request);
   const lockKey = `admin-key:${ip}`;
   const remaining = edgeLimiter.getLockoutRemainingSec(lockKey);
@@ -161,7 +189,7 @@ function requireAdminWithLockout(request: Request, env: WorkerEnv): Response | n
       env,
       {
         ok: false,
-        error: `Tạm khóa do sai khóa Admin nhiều lần. Thử lại sau ${remaining} giây.`,
+        error: `Tạm khóa do xác thực Admin thất bại nhiều lần. Thử lại sau ${remaining} giây.`,
         retryAfterSec: remaining,
       },
       429,
@@ -169,7 +197,8 @@ function requireAdminWithLockout(request: Request, env: WorkerEnv): Response | n
     );
   }
 
-  if (!verifyAdminKey(request, env)) {
+  const authorized = await verifyAdminRequest(request, env);
+  if (!authorized) {
     const rec = edgeLimiter.recordFailure(lockKey, ADMIN_LOCKOUT_TIERS);
     return jsonResponse(
       request,
@@ -178,8 +207,8 @@ function requireAdminWithLockout(request: Request, env: WorkerEnv): Response | n
         ok: false,
         error:
           rec.lockedForSec > 0
-            ? `Khóa Admin không hợp lệ. IP bị tạm khóa ${rec.lockedForSec} giây.`
-            : 'Unauthorized: invalid X-Admin-Key',
+            ? `Xác thực Admin không hợp lệ. IP bị tạm khóa ${rec.lockedForSec} giây.`
+            : 'Unauthorized: yêu cầu đăng nhập Google Admin hợp lệ hoặc X-Admin-Key.',
       },
       rec.lockedForSec > 0 ? 429 : 401,
     );
@@ -254,7 +283,7 @@ async function signGalleryPhotoList(
  * Public customer bookings can NEVER trigger Drive folder creation.
  */
 async function handleInitFolder(request: Request, env: WorkerEnv): Promise<Response> {
-  const denied = requireAdminWithLockout(request, env);
+  const denied = await requireAdminWithLockout(request, env);
   if (denied) return denied;
 
   let body: Record<string, unknown>;
@@ -404,7 +433,7 @@ async function handleInitFolder(request: Request, env: WorkerEnv): Promise<Respo
 }
 
 async function handleDriveUpload(request: Request, env: WorkerEnv): Promise<Response> {
-  const denied = requireAdminWithLockout(request, env);
+  const denied = await requireAdminWithLockout(request, env);
   if (denied) return denied;
 
   let formData: FormData;
@@ -440,10 +469,11 @@ async function handleDriveUpload(request: Request, env: WorkerEnv): Promise<Resp
 
   const safeName = sanitizeDownloadFilename(file.name, `IMG_${Date.now()}.JPG`);
   const mimeType = file.type || 'image/jpeg';
-  const fileBytes = new Uint8Array(await file.arrayBuffer());
+  // Read only the leading 512 bytes for magic-byte inspection so 50 MB RAW uploads never exhaust Worker RAM
+  const headerBytes = new Uint8Array(await file.slice(0, 512).arrayBuffer());
 
   // Inspect actual binary magic bytes before uploading to Google Drive
-  const magicCheck = validateImageOrRawMagicBytes(fileBytes, safeName, mimeType);
+  const magicCheck = validateImageOrRawMagicBytes(headerBytes, safeName, mimeType);
   if (!magicCheck.ok) {
     return jsonResponse(
       request,
@@ -453,11 +483,11 @@ async function handleDriveUpload(request: Request, env: WorkerEnv): Promise<Resp
     );
   }
 
-  const existingGallery = await getFirestoreDoc(env, 'galleries', bookingCode);
-  let rootFolderId = (existingGallery?.rootFolderId as string | undefined) || '';
-  let rawFolderId = (existingGallery?.rawFolderId as string | undefined) || '';
-  let retouchFolderId = (existingGallery?.retouchFolderId as string | undefined) || '';
-  let driveFolderUrl = (existingGallery?.driveFolderUrl as string | undefined) || '';
+  const initialGallery = await getFirestoreDoc(env, 'galleries', bookingCode);
+  let rootFolderId = (initialGallery?.rootFolderId as string | undefined) || '';
+  let rawFolderId = (initialGallery?.rawFolderId as string | undefined) || '';
+  let retouchFolderId = (initialGallery?.retouchFolderId as string | undefined) || '';
+  let driveFolderUrl = (initialGallery?.driveFolderUrl as string | undefined) || '';
 
   if (!rootFolderId || !rawFolderId || !retouchFolderId) {
     const tree = await initBookingFolderTree(env, bookingCode, customerName);
@@ -468,7 +498,7 @@ async function handleDriveUpload(request: Request, env: WorkerEnv): Promise<Resp
   }
 
   const targetFolderId = folderType === 'retouch' ? retouchFolderId : rawFolderId;
-  const uploaded = await uploadFileToDrive(env, targetFolderId, safeName, mimeType, fileBytes);
+  const uploaded = await uploadFileToDrive(env, targetFolderId, safeName, mimeType, file);
 
   const workerOrigin = buildWorkerOrigin(request);
   const signingSecret = getMediaSigningSecret(env);
@@ -495,47 +525,70 @@ async function handleDriveUpload(request: Request, env: WorkerEnv): Promise<Resp
     uploadedAtIso: nowIso,
   };
 
-  const existingPhotos = Array.isArray(existingGallery?.photos)
-    ? (existingGallery.photos as StoredGalleryPhoto[])
-    : [];
-  const nextPhotos = [...existingPhotos, storedPhoto];
+  // Optimistic concurrency retry loop so parallel uploads never overwrite each other's photos array
+  let totalPhotos = 1;
+  let currentGallery = initialGallery;
+  for (let attempt = 0; attempt < 4; attempt += 1) {
+    if (attempt > 0) {
+      currentGallery = await getFirestoreDoc(env, 'galleries', bookingCode);
+    }
+    const existingPhotos = Array.isArray(currentGallery?.photos)
+      ? (currentGallery.photos as StoredGalleryPhoto[])
+      : [];
+    const deduped = existingPhotos.filter((p) => p.id !== storedPhoto.id);
+    const nextPhotos = [...deduped, storedPhoto];
+    totalPhotos = nextPhotos.length;
 
-  const galleryPatch: Record<string, unknown> = {
-    bookingCode,
-    rootFolderId,
-    rawFolderId,
-    retouchFolderId,
-    driveFolderUrl,
-    photos: nextPhotos,
-    updatedAtIso: nowIso,
-    updatedAt: now,
-  };
-
-  if (!existingGallery) {
-    galleryPatch.ownerUid = 'admin-upload';
-    galleryPatch.customerName = customerName;
-    galleryPatch.packageName = String(formData.get('packageName') || 'Gói chụp Nostaldern').slice(
-      0,
-      100,
-    );
-    const pinInput = String(formData.get('galleryPin') || '0000');
-    galleryPatch.pin = /^[0-9]{4}$/.test(pinInput) ? pinInput : '0000';
-    galleryPatch.retouchQuota = Number(formData.get('retouchQuota') || 5) || 5;
-    galleryPatch.selectionLocked = false;
-    galleryPatch.balancePaid = false;
-    galleryPatch.balanceAmount = Number(formData.get('balanceAmount') || 0) || 0;
-  }
-
-  await Promise.all([
-    patchFirestoreDoc(env, 'galleries', bookingCode, galleryPatch),
-    patchFirestoreDoc(env, 'bookings', bookingCode, {
+    const galleryPatch: Record<string, unknown> = {
+      bookingCode,
       rootFolderId,
       rawFolderId,
       retouchFolderId,
       driveFolderUrl,
+      photos: nextPhotos,
+      updatedAtIso: nowIso,
       updatedAt: now,
-    }),
-  ]);
+    };
+
+    if (!currentGallery) {
+      galleryPatch.ownerUid = 'admin-upload';
+      galleryPatch.customerName = customerName;
+      galleryPatch.packageName = String(formData.get('packageName') || 'Gói chụp Nostaldern').slice(
+        0,
+        100,
+      );
+      const pinInput = String(formData.get('galleryPin') || '0000');
+      galleryPatch.pin = /^[0-9]{4}$/.test(pinInput) ? pinInput : '0000';
+      galleryPatch.retouchQuota = Number(formData.get('retouchQuota') || 5) || 5;
+      galleryPatch.selectionLocked = false;
+      galleryPatch.balancePaid = false;
+      galleryPatch.balanceAmount = Number(formData.get('balanceAmount') || 0) || 0;
+    }
+
+    const expectedUpdateTime =
+      typeof currentGallery?._updateTime === 'string' ? currentGallery._updateTime : undefined;
+    try {
+      await patchFirestoreDoc(env, 'galleries', bookingCode, galleryPatch, {
+        expectedUpdateTime,
+      });
+      break;
+    } catch (err) {
+      if (err instanceof FirestoreConflictError && attempt < 3) {
+        continue;
+      }
+      throw err;
+    }
+  }
+
+  await patchFirestoreDoc(env, 'bookings', bookingCode, {
+    rootFolderId,
+    rawFolderId,
+    retouchFolderId,
+    driveFolderUrl,
+    updatedAt: now,
+  }).catch(() => {
+    // Non-fatal if gallery was created independently of a booking doc
+  });
 
   const [signedResponsePhoto] = await signGalleryPhotoList(
     workerOrigin,
@@ -555,12 +608,12 @@ async function handleDriveUpload(request: Request, env: WorkerEnv): Promise<Resp
       retouchFolderId,
       driveFolderUrl,
     },
-    totalPhotos: nextPhotos.length,
+    totalPhotos,
   });
 }
 
 async function handleDeleteGalleryPhoto(request: Request, env: WorkerEnv): Promise<Response> {
-  const denied = requireAdminWithLockout(request, env);
+  const denied = await requireAdminWithLockout(request, env);
   if (denied) return denied;
 
   let body: Record<string, unknown>;
@@ -584,6 +637,7 @@ async function handleDeleteGalleryPhoto(request: Request, env: WorkerEnv): Promi
   const existingPhotos = Array.isArray(existingGallery.photos)
     ? (existingGallery.photos as StoredGalleryPhoto[])
     : [];
+  const removedPhotos = existingPhotos.filter((p) => p.id === photoId || p.driveFileId === photoId);
   const nextPhotos = existingPhotos.filter((p) => p.id !== photoId && p.driveFileId !== photoId);
 
   await patchFirestoreDoc(env, 'galleries', bookingCode, {
@@ -592,7 +646,25 @@ async function handleDeleteGalleryPhoto(request: Request, env: WorkerEnv): Promi
     updatedAt: new Date(),
   });
 
-  return jsonResponse(request, env, { ok: true, remainingCount: nextPhotos.length });
+  // Also move the deleted file(s) to Google Drive Trash so orphaned files do not consume storage
+  const driveIdsToTrash = Array.from(
+    new Set(
+      removedPhotos
+        .map((p) => (typeof p.driveFileId === 'string' ? p.driveFileId.trim() : ''))
+        .filter((id) => isValidDriveFileId(id)),
+    ),
+  );
+  let trashedInDrive = 0;
+  for (const fileId of driveIdsToTrash) {
+    const ok = await trashFileInDrive(env, fileId).catch(() => false);
+    if (ok) trashedInDrive += 1;
+  }
+
+  return jsonResponse(request, env, {
+    ok: true,
+    remainingCount: nextPhotos.length,
+    trashedInDrive,
+  });
 }
 
 /**
@@ -615,7 +687,7 @@ async function handleStreamDriveFile(
   let isLowResPreviewOnly = false;
   let verifiedPreviewBookingCode = '';
   let verifiedPreviewExp = 0;
-  const isAdminCaller = verifyAdminKey(request, env);
+  const isAdminCaller = await verifyAdminRequest(request, env);
   if (!isAdminCaller) {
     const signingSecret = getMediaSigningSecret(env);
     const bookingCode = normalizeBookingCode(url.searchParams.get('bc'));
@@ -695,7 +767,7 @@ async function handleStreamDriveFile(
       encHeaders.set('Content-Length', String(encryptedEnvelope.byteLength));
       encHeaders.set('Content-Disposition', 'attachment; filename="proof.nsenc"');
 
-      return new Response(encryptedEnvelope, {
+      return new Response(encryptedEnvelope as BodyInit, {
         status: 200,
         headers: encHeaders,
       });
@@ -803,82 +875,110 @@ async function handlePaymentWebhook(request: Request, env: WorkerEnv): Promise<R
     });
   }
 
-  const booking = await getFirestoreDoc(env, 'bookings', parsed.bookingCode);
-  const gallery = await getFirestoreDoc(env, 'galleries', parsed.bookingCode);
-
-  if (!booking && !gallery) {
-    return jsonResponse(request, env, {
-      ok: true,
-      ignored: true,
-      bookingCode: parsed.bookingCode,
-      reason: 'Booking document not found in Firestore',
-    });
-  }
-
-  // Anti-replay idempotency check: reject duplicate bankRef so replayed deposits cannot inflate paidAmount
-  if (booking && isDuplicateBankRef(parsed.bankRef, booking.processedBankRefs, booking.bankRef)) {
-    return jsonResponse(request, env, {
-      ok: true,
-      duplicate: true,
-      ignored: true,
-      bookingCode: parsed.bookingCode,
-      bankRef: parsed.bankRef,
-      reason: 'Transaction reference already processed',
-    });
-  }
-
   const now = new Date();
   const nowIso = now.toISOString();
-  const prevPaid = Number(booking?.paidAmount ?? 0) || 0;
-  const depositAmount = Number(booking?.depositAmount ?? 0) || 0;
-  const totalAmount = Number(booking?.totalAmount ?? 0) || 0;
-  const nextPaid = prevPaid + parsed.amount;
-  const nextProcessedRefs = appendProcessedBankRef(parsed.bankRef, booking?.processedBankRefs);
 
-  const isDepositMet = depositAmount > 0 ? nextPaid >= depositAmount : nextPaid > 0;
-  const isFullyPaid =
-    (totalAmount > 0 && nextPaid >= totalAmount) ||
-    (parsed.kind === 'balance' && totalAmount <= 0 && nextPaid > 0);
+  // Optimistic concurrency loop prevents simultaneous duplicate webhooks from double-crediting paidAmount
+  let finalPaid = 0;
+  let finalStatus = 'deposited';
+  let finalFullyPaid = false;
 
-  const currentStatus = String(booking?.status ?? 'pending');
-  const nextStatus =
-    isDepositMet && currentStatus === 'pending' ? 'deposited' : currentStatus || 'deposited';
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    const [booking, gallery] = await Promise.all([
+      getFirestoreDoc(env, 'bookings', parsed.bookingCode),
+      getFirestoreDoc(env, 'galleries', parsed.bookingCode),
+    ]);
 
-  const writes: Promise<void>[] = [];
+    if (!booking && !gallery) {
+      return jsonResponse(request, env, {
+        ok: true,
+        ignored: true,
+        bookingCode: parsed.bookingCode,
+        reason: 'Booking document not found in Firestore',
+      });
+    }
 
-  if (booking) {
-    writes.push(
-      patchFirestoreDoc(env, 'bookings', parsed.bookingCode, {
-        paidAmount: nextPaid,
+    // Anti-replay idempotency check: reject duplicate bankRef so replayed deposits cannot inflate paidAmount
+    if (booking && isDuplicateBankRef(parsed.bankRef, booking.processedBankRefs, booking.bankRef)) {
+      return jsonResponse(request, env, {
+        ok: true,
+        duplicate: true,
+        ignored: true,
+        bookingCode: parsed.bookingCode,
         bankRef: parsed.bankRef,
-        processedBankRefs: nextProcessedRefs,
-        status: nextStatus,
-        confirmedAtIso: isDepositMet
-          ? nowIso
-          : (booking.confirmedAtIso as string | undefined) || nowIso,
-        updatedAt: now,
-      }),
-    );
-    writes.push(
-      patchFirestoreDoc(env, 'booked_slots', parsed.bookingCode, {
-        status: nextStatus,
-      }).catch(() => {
-        // Ignore if booked_slot doc wasn't created for a manual order
-      }),
-    );
-  }
+        reason: 'Transaction reference already processed',
+      });
+    }
 
-  if (gallery && isFullyPaid) {
-    writes.push(
-      patchFirestoreDoc(env, 'galleries', parsed.bookingCode, {
+    const outcome = computeWebhookPaymentOutcome({
+      prevPaid: Number(booking?.paidAmount ?? 0) || 0,
+      incomingAmount: parsed.amount,
+      depositAmount: Number(booking?.depositAmount ?? 0) || 0,
+      totalAmount: Number(booking?.totalAmount ?? 0) || 0,
+      galleryBalanceAmount: Number(gallery?.balanceAmount ?? 0) || 0,
+      currentStatus: String(booking?.status ?? 'pending'),
+      paymentKind: parsed.kind,
+    });
+    const nextProcessedRefs = appendProcessedBankRef(parsed.bankRef, booking?.processedBankRefs);
+
+    if (booking) {
+      const expectedUpdateTime =
+        typeof booking._updateTime === 'string' ? booking._updateTime : undefined;
+      try {
+        await patchFirestoreDoc(
+          env,
+          'bookings',
+          parsed.bookingCode,
+          {
+            paidAmount: outcome.nextPaid,
+            bankRef: parsed.bankRef,
+            processedBankRefs: nextProcessedRefs,
+            status: outcome.nextStatus,
+            confirmedAtIso: outcome.isDepositMet
+              ? nowIso
+              : (booking.confirmedAtIso as string | undefined) || nowIso,
+            updatedAt: now,
+          },
+          { expectedUpdateTime },
+        );
+      } catch (err) {
+        if (err instanceof FirestoreConflictError && attempt < 2) {
+          continue;
+        }
+        throw err;
+      }
+
+      const slotKey =
+        typeof booking.date === 'string' && typeof booking.slotId === 'string'
+          ? `${booking.date}_${booking.slotId}`
+          : '';
+      await Promise.all([
+        slotKey
+          ? patchFirestoreDoc(env, 'booked_slots', slotKey, {
+              status: outcome.nextStatus,
+            }).catch(() => {})
+          : Promise.resolve(),
+        patchFirestoreDoc(env, 'booked_slots', parsed.bookingCode, {
+          status: outcome.nextStatus,
+        }).catch(() => {
+          // Ignore if legacy booked_slot doc wasn't created for a manual order
+        }),
+      ]);
+    }
+
+    if (gallery && outcome.isFullyPaid) {
+      await patchFirestoreDoc(env, 'galleries', parsed.bookingCode, {
         balancePaid: true,
         updatedAtIso: nowIso,
         updatedAt: now,
-      }),
-    );
-  }
+      });
+    }
 
-  await Promise.all(writes);
+    finalPaid = outcome.nextPaid;
+    finalStatus = outcome.nextStatus;
+    finalFullyPaid = outcome.isFullyPaid;
+    break;
+  }
 
   return jsonResponse(request, env, {
     ok: true,
@@ -886,9 +986,9 @@ async function handlePaymentWebhook(request: Request, env: WorkerEnv): Promise<R
     bookingCode: parsed.bookingCode,
     kind: parsed.kind,
     receivedAmount: parsed.amount,
-    paidAmount: nextPaid,
-    status: nextStatus,
-    balancePaid: isFullyPaid,
+    paidAmount: finalPaid,
+    status: finalStatus,
+    balancePaid: finalFullyPaid,
     bankRef: parsed.bankRef,
   });
 }
@@ -1189,13 +1289,15 @@ async function handleGallerySelection(request: Request, env: WorkerEnv): Promise
   }
 
   // Only allow mutating customer selection fields (selected, tier, tags, note) on existing photos
-  const mergedPhotos = existingPhotos.map((photo) => {
+  const mergedPhotos: StoredGalleryPhoto[] = existingPhotos.map((photo) => {
     const patch = updatesById.get(photo.id);
     if (!patch) return photo;
+    const nextTier: StoredGalleryPhoto['tier'] =
+      patch.tier === 'beauty_pro' ? 'beauty_pro' : 'basic';
     return {
       ...photo,
       selected: Boolean(patch.selected),
-      tier: patch.tier === 'beauty_pro' ? 'beauty_pro' : 'basic',
+      tier: nextTier,
       tags: Array.isArray(patch.tags)
         ? patch.tags
             .filter((t): t is string => typeof t === 'string')
@@ -1208,12 +1310,17 @@ async function handleGallerySelection(request: Request, env: WorkerEnv): Promise
 
   const lockNow = body.selectionLocked === true;
   const now = new Date();
-  await patchFirestoreDoc(env, 'galleries', bookingCode, {
+  const selectionPatch: Record<string, unknown> = {
     photos: mergedPhotos,
     selectionLocked: lockNow,
     updatedAtIso: now.toISOString(),
     updatedAt: now,
-  });
+  };
+  // Bind first verified customer Google account even if selection is submitted before unlock persisted binding
+  if (isUnbound && !isOwnerAdmin) {
+    selectionPatch.ownerUid = verifiedUser.uid;
+  }
+  await patchFirestoreDoc(env, 'galleries', bookingCode, selectionPatch);
 
   const workerOrigin = buildWorkerOrigin(request);
   const signingSecret = getMediaSigningSecret(env);
@@ -1242,7 +1349,7 @@ async function handleGallerySelection(request: Request, env: WorkerEnv): Promise
 }
 
 async function handleAdminListGalleries(request: Request, env: WorkerEnv): Promise<Response> {
-  const denied = requireAdminWithLockout(request, env);
+  const denied = await requireAdminWithLockout(request, env);
   if (denied) return denied;
 
   const workerOrigin = buildWorkerOrigin(request);

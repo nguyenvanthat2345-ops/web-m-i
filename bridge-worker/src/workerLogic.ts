@@ -950,14 +950,57 @@ export function fromFirestoreValue(val: FirestoreValue | undefined): unknown {
 export function fromFirestoreDocument(doc: {
   name?: string;
   fields?: Record<string, FirestoreValue>;
+  updateTime?: string;
 }): Record<string, unknown> {
   const out: Record<string, unknown> = {};
   if (doc.name) {
     const parts = doc.name.split('/');
     out._docId = parts[parts.length - 1];
   }
+  if (typeof doc.updateTime === 'string' && doc.updateTime) {
+    out._updateTime = doc.updateTime;
+  }
   for (const [k, v] of Object.entries(doc.fields ?? {})) {
     out[k] = fromFirestoreValue(v);
   }
   return out;
+}
+
+/**
+ * Evaluates deposit & full-payment state transitions safely for payment webhooks,
+ * ensuring gallery-only records still require meeting `galleryBalanceAmount`.
+ */
+export function computeWebhookPaymentOutcome(params: {
+  prevPaid: number;
+  incomingAmount: number;
+  depositAmount: number;
+  totalAmount: number;
+  galleryBalanceAmount: number;
+  currentStatus: string;
+  paymentKind: 'deposit' | 'balance';
+}): {
+  nextPaid: number;
+  isDepositMet: boolean;
+  isFullyPaid: boolean;
+  nextStatus: string;
+} {
+  const prevPaid = Math.max(0, Number(params.prevPaid) || 0);
+  const incomingAmount = Math.max(0, Number(params.incomingAmount) || 0);
+  const depositAmount = Math.max(0, Number(params.depositAmount) || 0);
+  const totalAmount = Math.max(0, Number(params.totalAmount) || 0);
+  const galleryBalanceAmount = Math.max(0, Number(params.galleryBalanceAmount) || 0);
+
+  const nextPaid = prevPaid + incomingAmount;
+  const isDepositMet = depositAmount > 0 ? nextPaid >= depositAmount : nextPaid > 0;
+  const isFullyPaid =
+    totalAmount > 0
+      ? nextPaid >= totalAmount
+      : params.paymentKind === 'balance' &&
+        (galleryBalanceAmount > 0 ? nextPaid >= galleryBalanceAmount : nextPaid > 0);
+
+  const currentStatus = params.currentStatus || 'pending';
+  const nextStatus =
+    isDepositMet && currentStatus === 'pending' ? 'deposited' : currentStatus || 'deposited';
+
+  return { nextPaid, isDepositMet, isFullyPaid, nextStatus };
 }

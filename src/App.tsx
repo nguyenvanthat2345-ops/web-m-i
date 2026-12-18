@@ -32,12 +32,14 @@ import {
   fetchPublicStudioData,
   loadLocalState,
   persistLocalState,
+  syncAddonsToCloud,
   syncBookingToCloud,
   syncCampaignToCloud,
   syncDateOverrideToCloud,
   syncGalleryToCloud,
   syncPackageToCloud,
   syncPortfolioItemToCloud,
+  syncPortfolioOrderToCloud,
   syncPromoCodeToCloud,
   syncSiteContentToCloud,
   syncStudioSettingsToCloud,
@@ -140,6 +142,7 @@ export default function App() {
   const [bookings, setBookings] = useState<BookingRecord[]>(initialLocal.bookings);
   const [galleries, setGalleries] = useState<GalleryRecord[]>(initialLocal.galleries);
   const [cloudBookedSlots, setCloudBookedSlots] = useState<BookedSlot[]>([]);
+  const [cloudSyncError, setCloudSyncError] = useState<string | null>(null);
 
   const [activeBookingModal, setActiveBookingModal] = useState<BookingRecord | null>(null);
   const [aiBookingPrefill, setAiBookingPrefill] = useState<BookingPrefillPayload | null>(null);
@@ -237,6 +240,10 @@ export default function App() {
           setPackages(remote.packages);
           persistLocalState({ packages: remote.packages });
         }
+        if (remote.addons) {
+          setAddons(remote.addons);
+          persistLocalState({ addons: remote.addons });
+        }
         if (remote.campaigns) {
           setCampaigns(remote.campaigns);
           persistLocalState({ campaigns: remote.campaigns });
@@ -332,25 +339,40 @@ export default function App() {
     }
   };
 
+  const runCloudSync = (label: string, op: Promise<unknown>) => {
+    void op
+      .then(() => {
+        setCloudSyncError((prev) => (prev && prev.includes(label) ? null : prev));
+      })
+      .catch((err) => {
+        const raw = err instanceof Error ? err.message : String(err || '');
+        const shortMsg = raw.includes('permission-denied')
+          ? 'không đủ quyền Firestore (hãy đăng nhập đúng tài khoản Google Admin)'
+          : 'mất kết nối hoặc dữ liệu bị từ chối bởi Firestore';
+        setCloudSyncError(`Chưa đồng bộ được "${label}" lên Cloud: ${shortMsg}. Thay đổi hiện mới lưu cục bộ trên máy này.`);
+      });
+  };
+
   const handleUpdateSettings = (next: StudioSettings) => {
     setSettings(next);
     persistLocalState({ settings: next });
-    void syncStudioSettingsToCloud(next).catch(() => {});
+    runCloudSync('Cài đặt Studio', syncStudioSettingsToCloud(next));
   };
 
   const handleUpdateSiteContent = (next: SiteContent) => {
     setSiteContent(next);
     persistLocalState({ siteContent: next });
-    void syncSiteContentToCloud(next).catch(() => {});
+    runCloudSync('Nội dung Website', syncSiteContentToCloud(next));
   };
 
   const handleAddPortfolioItem = (item: PortfolioItem) => {
+    const withOrder: PortfolioItem = { ...item, sortOrder: 0 };
     setPortfolio((prev) => {
-      const updated = [item, ...prev];
+      const updated = [withOrder, ...prev].map((p, idx) => ({ ...p, sortOrder: idx }));
       persistLocalState({ portfolio: updated });
       return updated;
     });
-    void syncPortfolioItemToCloud(item).catch(() => {});
+    runCloudSync('Thêm ảnh Portfolio', syncPortfolioItemToCloud(withOrder));
   };
 
   const handleUpdatePortfolioItem = (item: PortfolioItem) => {
@@ -359,7 +381,7 @@ export default function App() {
       persistLocalState({ portfolio: updated });
       return updated;
     });
-    void syncPortfolioItemToCloud(item).catch(() => {});
+    runCloudSync('Cập nhật ảnh Portfolio', syncPortfolioItemToCloud(item));
   };
 
   const handleDeletePortfolioItem = (id: string) => {
@@ -368,12 +390,14 @@ export default function App() {
       persistLocalState({ portfolio: updated });
       return updated;
     });
-    void deletePortfolioItemFromCloud(id).catch(() => {});
+    runCloudSync('Xóa ảnh Portfolio', deletePortfolioItemFromCloud(id));
   };
 
   const handleReorderPortfolio = (nextList: PortfolioItem[]) => {
-    setPortfolio(nextList);
-    persistLocalState({ portfolio: nextList });
+    const ordered = nextList.map((item, idx) => ({ ...item, sortOrder: idx }));
+    setPortfolio(ordered);
+    persistLocalState({ portfolio: ordered });
+    runCloudSync('Thứ tự Portfolio', syncPortfolioOrderToCloud(ordered));
   };
 
   const handleUpsertPromo = (promo: CustomPromoCode) => {
@@ -383,7 +407,7 @@ export default function App() {
       persistLocalState({ customPromos: updated });
       return updated;
     });
-    void syncPromoCodeToCloud(promo).catch(() => {});
+    runCloudSync(`Mã ưu đãi ${promo.code}`, syncPromoCodeToCloud(promo));
   };
 
   const handleDeletePromo = (id: string) => {
@@ -392,7 +416,7 @@ export default function App() {
       persistLocalState({ customPromos: updated });
       return updated;
     });
-    void deletePromoCodeFromCloud(id).catch(() => {});
+    runCloudSync('Xóa mã ưu đãi', deletePromoCodeFromCloud(id));
   };
 
   const handleUpsertPackage = (pkg: PhotoPackage) => {
@@ -402,7 +426,7 @@ export default function App() {
       persistLocalState({ packages: updated });
       return updated;
     });
-    void syncPackageToCloud(pkg).catch(() => {});
+    runCloudSync(`Gói ${pkg.name}`, syncPackageToCloud(pkg));
   };
 
   const handleDeletePackage = (id: string) => {
@@ -411,17 +435,22 @@ export default function App() {
       persistLocalState({ packages: updated });
       return updated;
     });
-    void deletePackageFromCloud(id).catch(() => {});
+    runCloudSync('Xóa gói chụp', deletePackageFromCloud(id));
   };
 
   const handleResetPackages = () => {
     setPackages(PACKAGES);
     persistLocalState({ packages: PACKAGES });
+    runCloudSync(
+      'Khôi phục gói chụp mặc định',
+      Promise.all(PACKAGES.map((pkg) => syncPackageToCloud(pkg))),
+    );
   };
 
   const handleUpdateAddons = (next: AddonItem[]) => {
     setAddons(next);
     persistLocalState({ addons: next });
+    runCloudSync('Dịch vụ Add-on', syncAddonsToCloud(next));
   };
 
   const handleUpdateCampaign = (next: SeasonalCampaign) => {
@@ -430,7 +459,7 @@ export default function App() {
       persistLocalState({ campaigns: updated });
       return updated;
     });
-    void syncCampaignToCloud(next).catch(() => {});
+    runCloudSync(`Chiến dịch ${next.name}`, syncCampaignToCloud(next));
   };
 
   const handleUpsertOverride = (ov: DateOverride) => {
@@ -443,7 +472,7 @@ export default function App() {
       persistLocalState({ overrides: updated });
       return updated;
     });
-    void syncDateOverrideToCloud(ov).catch(() => {});
+    runCloudSync(`Lịch ngày ${ov.date}`, syncDateOverrideToCloud(ov));
   };
 
   const handleDeleteOverride = (dateStr: string) => {
@@ -452,7 +481,7 @@ export default function App() {
       persistLocalState({ overrides: updated });
       return updated;
     });
-    void deleteDateOverrideFromCloud(dateStr).catch(() => {});
+    runCloudSync(`Xóa lịch ngày ${dateStr}`, deleteDateOverrideFromCloud(dateStr));
   };
 
   const registerBookingRecord = (booking: BookingRecord, openModal: boolean) => {
@@ -488,7 +517,7 @@ export default function App() {
     if (openModal) {
       setActiveBookingModal(booking);
     }
-    void syncBookingToCloud(booking).catch(() => {});
+    runCloudSync(`Tạo đơn ${booking.bookingCode}`, syncBookingToCloud(booking, 'create'));
     // Security policy: Drive 5 TB folder creation is strictly Admin-only (inside Admin -> Kho ảnh & Drive 5 TB)
     // so automated bots can never spam-create folders on the studio Drive.
   };
@@ -525,11 +554,12 @@ export default function App() {
     if (activeBookingModal?.bookingCode === updated.bookingCode) {
       setActiveBookingModal(updated);
     }
-    void syncBookingToCloud(updated).catch(() => {});
+    runCloudSync(`Cập nhật đơn ${updated.bookingCode}`, syncBookingToCloud(updated, 'update'));
   };
 
   const handleDeleteBooking = (bookingCode: string) => {
     const cleanCode = bookingCode.trim().toUpperCase();
+    const targetBooking = bookings.find((b) => b.bookingCode.toUpperCase() === cleanCode);
     setBookings((prev) => {
       const next = prev.filter((b) => b.bookingCode.toUpperCase() !== cleanCode);
       persistLocalState({ bookings: next });
@@ -546,7 +576,13 @@ export default function App() {
     if (activeBookingModal?.bookingCode.toUpperCase() === cleanCode) {
       setActiveBookingModal(null);
     }
-    void deleteBookingFromCloud(cleanCode).catch(() => {});
+    runCloudSync(
+      `Xóa đơn ${cleanCode}`,
+      deleteBookingFromCloud(
+        cleanCode,
+        targetBooking ? { date: targetBooking.date, slotId: targetBooking.slotId } : undefined,
+      ),
+    );
   };
 
   const handleImportFullBackup = (backup: Record<string, unknown>): boolean => {
@@ -559,45 +595,57 @@ export default function App() {
     if (!hasKnownKey) return false;
 
     const patch: Parameters<typeof persistLocalState>[0] = {};
+    const cloudTasks: Promise<unknown>[] = [];
     if (backup.settings && typeof backup.settings === 'object') {
       const next = backup.settings as StudioSettings;
       setSettings(next);
       patch.settings = next;
+      cloudTasks.push(syncStudioSettingsToCloud(next));
     }
     if (backup.siteContent && typeof backup.siteContent === 'object') {
       const next = backup.siteContent as SiteContent;
       setSiteContent(next);
       patch.siteContent = next;
+      cloudTasks.push(syncSiteContentToCloud(next));
     }
     if (Array.isArray(backup.portfolio)) {
-      const next = backup.portfolio as PortfolioItem[];
+      const next = (backup.portfolio as PortfolioItem[]).map((item, idx) => ({
+        ...item,
+        sortOrder: idx,
+      }));
       setPortfolio(next);
       patch.portfolio = next;
+      cloudTasks.push(syncPortfolioOrderToCloud(next));
     }
     if (Array.isArray(backup.customPromos)) {
       const next = backup.customPromos as CustomPromoCode[];
       setCustomPromos(next);
       patch.customPromos = next;
+      next.forEach((p) => cloudTasks.push(syncPromoCodeToCloud(p)));
     }
     if (Array.isArray(backup.packages)) {
       const next = backup.packages as PhotoPackage[];
       setPackages(next);
       patch.packages = next;
+      next.forEach((p) => cloudTasks.push(syncPackageToCloud(p)));
     }
     if (Array.isArray(backup.addons)) {
       const next = backup.addons as AddonItem[];
       setAddons(next);
       patch.addons = next;
+      cloudTasks.push(syncAddonsToCloud(next));
     }
     if (Array.isArray(backup.campaigns)) {
       const next = backup.campaigns as SeasonalCampaign[];
       setCampaigns(next);
       patch.campaigns = next;
+      next.forEach((c) => cloudTasks.push(syncCampaignToCloud(c)));
     }
     if (Array.isArray(backup.overrides)) {
       const next = backup.overrides as DateOverride[];
       setDateOverrides(next);
       patch.overrides = next;
+      next.forEach((o) => cloudTasks.push(syncDateOverrideToCloud(o)));
     }
     if (Array.isArray(backup.bookings)) {
       const next = backup.bookings as BookingRecord[];
@@ -611,6 +659,9 @@ export default function App() {
     }
 
     persistLocalState(patch);
+    if (cloudTasks.length > 0) {
+      runCloudSync('Khôi phục bản sao lưu lên Cloud', Promise.all(cloudTasks));
+    }
     return true;
   };
 
@@ -641,7 +692,7 @@ export default function App() {
       persistLocalState({ galleries: next });
       return next;
     });
-    void syncGalleryToCloud(updated).catch(() => {});
+    runCloudSync(`Thư viện ${updated.bookingCode}`, syncGalleryToCloud(updated));
   };
 
   const handleMergeCloudGalleries = (incoming: GalleryRecord[]) => {
@@ -746,6 +797,24 @@ export default function App() {
             </div>
           </div>
         </header>
+      )}
+
+      {showingDesktopAdmin && cloudSyncError && (
+        <div
+          role="alert"
+          className="border-b border-amber-300 bg-amber-50 px-4 py-2.5 text-xs text-amber-950"
+        >
+          <div className="mx-auto flex max-w-[1440px] items-center justify-between gap-3">
+            <span>{cloudSyncError}</span>
+            <button
+              type="button"
+              onClick={() => setCloudSyncError(null)}
+              className="shrink-0 font-semibold underline"
+            >
+              Đóng
+            </button>
+          </div>
+        </div>
       )}
 
       <main>
