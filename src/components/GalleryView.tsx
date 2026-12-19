@@ -46,6 +46,10 @@ import {
   wrapSignedCache,
 } from '../utils/antiTamper';
 import { sanitizeExternalHref } from '../utils/mediaHelper';
+import {
+  buildReferralCodeFromBooking,
+  buildReferralShareUrl,
+} from '../utils/referral';
 import { GalleryCompareModal } from './GalleryCompareModal';
 import { GalleryPhotoboothModal } from './GalleryPhotoboothModal';
 import { WatermarkedProofCanvas } from './WatermarkedProofCanvas';
@@ -107,6 +111,7 @@ export function GalleryView({
   const [folderTab, setFolderTab] = useState<'all' | 'raw' | 'retouch'>('all');
   const [selectionFilter, setSelectionFilter] = useState<'all' | 'selected' | 'unselected'>('all');
   const [shareCopied, setShareCopied] = useState(false);
+  const [referralCopied, setReferralCopied] = useState(false);
   const [activePhotoId, setActivePhotoId] = useState<string | null>(null);
   const [lightboxPhotoId, setLightboxPhotoId] = useState<string | null>(null);
   const [compareOpen, setCompareOpen] = useState(false);
@@ -1021,6 +1026,46 @@ export function GalleryView({
                   </div>
                 </div>
               )}
+
+              {/* Share Referral Code Card */}
+              <div className="mt-4 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-hairline bg-canvas px-4 py-3">
+                <div className="min-w-0 text-xs">
+                  <p className="font-semibold text-ink">
+                    Giới thiệu bạn bè cùng lớp — Tích lượt tặng ảnh Retouch
+                  </p>
+                  <p className="mt-0.5 text-ink-secondary">
+                    Mã của bạn:{' '}
+                    <strong className="font-mono-num text-season">
+                      {buildReferralCodeFromBooking(activeGallery.bookingCode)}
+                    </strong>{' '}
+                    — gửi link này cho bạn bè đặt lịch để cả hai đều nhận ưu đãi!
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => {
+                    const origin =
+                      typeof window !== 'undefined' ? window.location.origin : '';
+                    const shareUrl = buildReferralShareUrl(activeGallery.bookingCode, origin);
+                    void navigator.clipboard?.writeText(shareUrl).catch(() => {});
+                    setReferralCopied(true);
+                    window.setTimeout(() => setReferralCopied(false), 2200);
+                  }}
+                  className="inline-flex shrink-0 items-center gap-1.5 rounded-lg border border-hairline bg-surface px-3 py-2 text-xs font-semibold text-ink hover:border-season"
+                >
+                  {referralCopied ? (
+                    <>
+                      <Check className="h-3.5 w-3.5 text-emerald-700" />
+                      Đã sao chép link!
+                    </>
+                  ) : (
+                    <>
+                      <Copy className="h-3.5 w-3.5 text-season" />
+                      Sao chép link giới thiệu
+                    </>
+                  )}
+                </button>
+              </div>
             </div>
           )}
 

@@ -1,6 +1,7 @@
 import {
   AlertCircle,
   CalendarCog,
+  CalendarPlus,
   Check,
   CheckCircle2,
   Copy,
@@ -35,8 +36,9 @@ import {
   SiteContent,
   StudioSettings,
 } from '../../types/studio';
+import { downloadBookingIcs } from '../../utils/calendarExport';
 import { downloadAgreementPdf } from '../../utils/pdfAgreement';
-import { formatDateVi, formatVnd } from '../../utils/studioLogic';
+import { formatDateVi, formatVnd, getTodayVnIso } from '../../utils/studioLogic';
 
 export type AdminSectionId =
   | 'overview'
@@ -109,6 +111,31 @@ export function AdminOverviewPanel({
   const visiblePackagesCount = packages.filter((p) => p.enabled !== false).length;
 
   const recentBookings = activeBookings.slice(0, 5);
+
+  // Current month (Vietnam UTC+7) revenue & top-package insights
+  const currentMonthPrefix = getTodayVnIso().slice(0, 7); // YYYY-MM
+  const monthLabel = `${currentMonthPrefix.slice(5, 7)}/${currentMonthPrefix.slice(0, 4)}`;
+  const monthBookings = activeBookings.filter(
+    (b) => (b.date || b.createdAtIso || '').slice(0, 7) === currentMonthPrefix,
+  );
+  const monthProjected = monthBookings.reduce((sum, b) => sum + b.totalAmount, 0);
+  const monthPaid = monthBookings.reduce((sum, b) => sum + b.paidAmount, 0);
+  const packageCountMap = new Map<string, number>();
+  const slotCountMap = new Map<string, number>();
+  for (const b of monthBookings) {
+    const cleanPkg = (b.packageName || 'Khác').split(' (')[0].trim();
+    packageCountMap.set(cleanPkg, (packageCountMap.get(cleanPkg) ?? 0) + 1);
+    slotCountMap.set(b.slotId, (slotCountMap.get(b.slotId) ?? 0) + 1);
+  }
+  const topPackages = Array.from(packageCountMap.entries())
+    .sort((a, b) => b[1] - a[1])
+    .slice(0, 3);
+  const SLOT_NAMES: Record<string, string> = {
+    morning: 'Ca Sáng',
+    afternoon: 'Ca Chiều',
+    evening: 'Ca Tối',
+  };
+  const topSlotEntry = Array.from(slotCountMap.entries()).sort((a, b) => b[1] - a[1])[0];
 
   const launchChecklist = [
     {
@@ -598,6 +625,65 @@ export function AdminOverviewPanel({
         </div>
       </div>
 
+      {/* Monthly Revenue & Top Packages Summary */}
+      <div className="rounded-2xl border border-hairline bg-surface p-6">
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-hairline pb-3">
+          <div>
+            <h2 className="text-base font-semibold text-ink">
+              Thống kê nhanh tháng {monthLabel}
+            </h2>
+            <p className="mt-0.5 text-xs text-ink-muted">
+              Tổng hợp các đơn không hủy có lịch chụp hoặc ngày tạo trong tháng {monthLabel}.
+            </p>
+          </div>
+          <span className="font-mono-num rounded-full bg-season-soft px-3 py-1 text-xs font-semibold text-season">
+            {monthBookings.length} đơn tháng này
+          </span>
+        </div>
+
+        <div className="mt-4 grid grid-cols-1 gap-4 sm:grid-cols-3">
+          <div className="rounded-xl border border-hairline bg-canvas p-4">
+            <p className="text-[11px] font-medium text-ink-muted">Doanh thu dự kiến tháng</p>
+            <p className="mt-1 font-mono-num text-xl font-bold text-ink">
+              {formatVnd(monthProjected)}
+            </p>
+            <p className="mt-0.5 text-[11px] text-emerald-700">
+              Đã thu thực tế: <strong>{formatVnd(monthPaid)}</strong>
+            </p>
+          </div>
+
+          <div className="rounded-xl border border-hairline bg-canvas p-4">
+            <p className="text-[11px] font-medium text-ink-muted">Gói bán chạy nhất</p>
+            {topPackages.length === 0 ? (
+              <p className="mt-1 text-xs text-ink-muted">Chưa có đơn tháng này</p>
+            ) : (
+              <ul className="mt-1.5 space-y-1 text-xs text-ink">
+                {topPackages.map(([name, count]) => (
+                  <li key={name} className="flex items-center justify-between gap-2">
+                    <span className="truncate font-medium">{name}</span>
+                    <span className="font-mono-num shrink-0 font-bold text-season">
+                      {count} đơn
+                    </span>
+                  </li>
+                ))}
+              </ul>
+            )}
+          </div>
+
+          <div className="rounded-xl border border-hairline bg-canvas p-4">
+            <p className="text-[11px] font-medium text-ink-muted">Ca chụp đặt nhiều nhất</p>
+            <p className="mt-1 text-lg font-bold text-ink">
+              {topSlotEntry ? SLOT_NAMES[topSlotEntry[0]] || topSlotEntry[0] : '—'}
+            </p>
+            <p className="mt-0.5 text-[11px] text-ink-secondary">
+              {topSlotEntry
+                ? `${topSlotEntry[1]} đơn đã chọn khung giờ này`
+                : 'Sẽ tự động tổng hợp khi có đơn'}
+            </p>
+          </div>
+        </div>
+      </div>
+
       {/* 4. Compact High-Density Action Queue of Recent Bookings */}
       <div className="rounded-2xl border border-hairline bg-surface p-6">
         <div className="flex flex-wrap items-center justify-between gap-2 border-b border-hairline pb-4">
@@ -682,6 +768,16 @@ export function AdminOverviewPanel({
                             Duyệt cọc
                           </button>
                         )}
+                        <button
+                          type="button"
+                          onClick={() => downloadBookingIcs(b)}
+                          title="Tải lịch .ics (có nhắc hẹn trước 90 phút)"
+                          aria-label={`Thêm lịch .ics đơn ${b.bookingCode}`}
+                          className="inline-flex items-center gap-1 rounded-lg border border-hairline bg-canvas px-2 py-1.5 text-[11px] font-medium text-ink hover:bg-subtle"
+                        >
+                          <CalendarPlus className="h-3 w-3 text-season" />
+                          .ics
+                        </button>
                         <button
                           type="button"
                           onClick={() => onOpenGalleryCode(b.bookingCode)}

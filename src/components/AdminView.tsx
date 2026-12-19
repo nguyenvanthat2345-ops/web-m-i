@@ -2,6 +2,7 @@ import { User } from 'firebase/auth';
 import {
   Bot,
   CalendarCog,
+  CalendarPlus,
   Check,
   Copy,
   Download,
@@ -62,6 +63,7 @@ import {
 } from '../types/studio';
 import { countTotalUnreadForAdmin } from '../utils/chatLogic';
 import { compressImageFile, normalizeImageUrl } from '../utils/mediaHelper';
+import { downloadBookingIcs } from '../utils/calendarExport';
 import { downloadAgreementPdf } from '../utils/pdfAgreement';
 import {
   buildGoogleMapsDirectionsUrl,
@@ -2297,6 +2299,16 @@ export function AdminView({
                                     className="rounded-lg border border-hairline bg-surface px-2 py-1.5 text-[11px] font-medium text-ink hover:bg-subtle"
                                   >
                                     Gallery
+                                  </button>
+
+                                  <button
+                                    type="button"
+                                    onClick={() => downloadBookingIcs(b)}
+                                    title="Thêm vào Lịch điện thoại (.ics · nhắc trước 90 phút)"
+                                    aria-label={`Xuất lịch .ics đơn ${b.bookingCode}`}
+                                    className="rounded-lg border border-hairline bg-surface p-1.5 text-season hover:bg-subtle"
+                                  >
+                                    <CalendarPlus className="h-3.5 w-3.5" />
                                   </button>
 
                                   <button

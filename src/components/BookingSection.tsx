@@ -23,6 +23,10 @@ import {
   TimeSlotId,
 } from '../types/studio';
 import {
+  extractReferralCodeFromSearch,
+  sanitizeReferralCode,
+} from '../utils/referral';
+import {
   buildGoogleMapsPickerUrl,
   classifyDistanceTier,
   estimateRoadDistanceKm,
@@ -162,6 +166,9 @@ export function BookingSection({
   const [mapNotice, setMapNotice] = useState<string | null>(null);
   const [spotTip, setSpotTip] = useState<{ bestTime: string; outfitTip: string } | null>(null);
   const [notes, setNotes] = useState('');
+  const [referralCode, setReferralCode] = useState(() =>
+    typeof window !== 'undefined' ? extractReferralCodeFromSearch(window.location.search) : '',
+  );
   const [allowPortfolio, setAllowPortfolio] = useState(true);
   const [acceptedTerms, setAcceptedTerms] = useState(false);
   const paymentMethod = 'vietqr' as const;
@@ -472,6 +479,15 @@ export function BookingSection({
         ? `${cleanedLocation} (GPS: ${formatCoordsLabel(pinnedCoords)})`
         : cleanedLocation;
 
+    const cleanedRef = sanitizeReferralCode(referralCode);
+    const mergedNotes = [
+      notes.trim(),
+      cleanedRef ? `[Mã giới thiệu bạn bè: ${cleanedRef}]` : '',
+    ]
+      .filter(Boolean)
+      .join(' · ')
+      .slice(0, 500);
+
     const newBooking: BookingRecord = {
       bookingCode: generateBookingCode(),
       ownerUid: 'guest-local',
@@ -490,7 +506,7 @@ export function BookingSection({
       discountAmount: quote.discountAmount,
       seasonId: activeCampaign.id,
       peopleCount,
-      notes: notes.trim(),
+      notes: mergedNotes,
       paymentMethod,
       bankRef: '',
       totalAmount: quote.totalAmount,
@@ -1326,6 +1342,28 @@ export function BookingSection({
                   placeholder="VD: Chụp áo dài đỏ, thích tone film ấm nhẹ..."
                   className="mt-1.5 w-full rounded-xl border border-hairline bg-canvas px-3.5 py-2.5 text-sm text-ink placeholder:text-ink-muted focus:border-season focus:outline-none"
                 />
+              </div>
+
+              <div className="mt-4">
+                <label
+                  htmlFor="booking-referral"
+                  className="block text-xs font-medium text-ink-secondary"
+                >
+                  Mã giới thiệu từ bạn bè (tùy chọn — nhận ưu đãi/tặng ảnh)
+                </label>
+                <input
+                  id="booking-referral"
+                  type="text"
+                  value={referralCode}
+                  onChange={(e) => setReferralCode(e.target.value.toUpperCase())}
+                  placeholder="VD: REF-NS261201"
+                  className="font-mono-num mt-1.5 w-full rounded-xl border border-hairline bg-canvas px-3.5 py-2 text-sm uppercase text-ink placeholder:text-ink-muted focus:border-season focus:outline-none"
+                />
+                {referralCode.trim().length > 0 && (
+                  <p className="mt-1 text-[11px] font-medium text-emerald-700">
+                    ✓ Đã ghi nhận mã giới thiệu <strong className="font-mono-num">{sanitizeReferralCode(referralCode)}</strong> vào đơn của bạn!
+                  </p>
+                )}
               </div>
 
               {/* Single Payment Method: VietQR */}
