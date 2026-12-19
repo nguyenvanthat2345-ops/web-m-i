@@ -1,4 +1,4 @@
-import { listFirestoreDocs } from './firestoreClient';
+import { deleteFirestoreDoc, listFirestoreDocs } from './firestoreClient';
 import { getFcmAccessToken } from './googleAuth';
 import { WorkerEnv } from './types';
 
@@ -18,12 +18,15 @@ export async function sendAdminPushNotification(
   payload: AdminPushPayload,
 ): Promise<{ sent: number; failed: number }> {
   const projectId = (env.FIREBASE_PROJECT_ID || 'nostaldern-drive').trim();
-  const docs = await listFirestoreDocs(env, 'admin_push_tokens', 20).catch(() => []);
-  const tokens = docs
-    .map((d) => (typeof d.token === 'string' ? d.token.trim() : ''))
-    .filter((t) => t.length >= 20);
+  const docs = await listFirestoreDocs(env, 'admin_push_tokens', 100, 100).catch(() => []);
+  const targets = docs
+    .map((d) => ({
+      docId: typeof d._docId === 'string' ? d._docId : '',
+      token: typeof d.token === 'string' ? d.token.trim() : '',
+    }))
+    .filter((item) => item.token.length >= 20);
 
-  if (tokens.length === 0) {
+  if (targets.length === 0) {
     return { sent: 0, failed: 0 };
   }
 
@@ -35,7 +38,7 @@ export async function sendAdminPushNotification(
   const targetUrl = payload.url || '/?mode=admin';
 
   await Promise.all(
-    tokens.map(async (token) => {
+    targets.map(async ({ docId, token }) => {
       try {
         const res = await fetch(endpoint, {
           method: 'POST',
@@ -71,6 +74,10 @@ export async function sendAdminPushNotification(
           sent += 1;
         } else {
           failed += 1;
+          const errText = await res.text().catch(() => '');
+          if (docId && (res.status === 404 || /UNREGISTERED|NotRegistered/i.test(errText))) {
+            await deleteFirestoreDoc(env, 'admin_push_tokens', docId).catch(() => {});
+          }
         }
       } catch {
         failed += 1;

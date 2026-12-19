@@ -213,6 +213,7 @@ export async function trashFileInDrive(env: WorkerEnv, fileId: string): Promise<
 export async function streamFileFromDrive(
   env: WorkerEnv,
   fileId: string,
+  options?: { rangeHeader?: string | null; skipMeta?: boolean; fallbackName?: string },
 ): Promise<{
   response: Response;
   name: string;
@@ -222,25 +223,31 @@ export async function streamFileFromDrive(
     throw new Error('Invalid Drive file ID');
   }
   const token = await getDriveAccessToken(env);
+  const mediaHeaders: Record<string, string> = { Authorization: `Bearer ${token}` };
+  if (options?.rangeHeader && /^bytes=/i.test(options.rangeHeader.trim())) {
+    mediaHeaders.Range = options.rangeHeader.trim();
+  }
 
-  const [metaRes, mediaRes] = await Promise.all([
-    fetch(
-      `${DRIVE_API}/files/${encodeURIComponent(fileId)}?fields=name,mimeType,size&supportsAllDrives=true`,
-      { headers: { Authorization: `Bearer ${token}` } },
-    ),
-    fetch(
-      `${DRIVE_API}/files/${encodeURIComponent(fileId)}?alt=media&supportsAllDrives=true`,
-      { headers: { Authorization: `Bearer ${token}` } },
-    ),
-  ]);
+  const mediaPromise = fetch(
+    `${DRIVE_API}/files/${encodeURIComponent(fileId)}?alt=media&supportsAllDrives=true`,
+    { headers: mediaHeaders },
+  );
+  const metaPromise = options?.skipMeta
+    ? Promise.resolve(null)
+    : fetch(
+        `${DRIVE_API}/files/${encodeURIComponent(fileId)}?fields=name,mimeType,size&supportsAllDrives=true`,
+        { headers: { Authorization: `Bearer ${token}` } },
+      );
 
-  if (!mediaRes.ok) {
+  const [metaRes, mediaRes] = await Promise.all([metaPromise, mediaPromise]);
+
+  if (!mediaRes.ok && mediaRes.status !== 206) {
     throw new Error(`Drive file fetch failed (${mediaRes.status})`);
   }
 
-  let name = `${fileId}.jpg`;
+  let name = options?.fallbackName || `${fileId}.jpg`;
   let mimeType = mediaRes.headers.get('content-type') || 'application/octet-stream';
-  if (metaRes.ok) {
+  if (metaRes && metaRes.ok) {
     const meta = (await metaRes.json()) as { name?: string; mimeType?: string };
     if (meta.name) name = meta.name;
     if (meta.mimeType) mimeType = meta.mimeType;
@@ -285,12 +292,20 @@ export async function streamPreviewThumbnailFromDrive(
     throw new Error('THUMBNAIL_PENDING');
   }
 
-  let thumbRes = await fetch(resizedThumbUrl, {
-    headers: { Authorization: `Bearer ${token}` },
-  });
-  // Some signed googleusercontent thumbnail links reject an Authorization header
+  // Signed googleusercontent.com thumbnail URLs reject Authorization headers, so try unsigned first
+  let isGoogleUserContent = false;
+  try {
+    isGoogleUserContent = new URL(resizedThumbUrl).hostname.toLowerCase().endsWith('.googleusercontent.com');
+  } catch {
+    isGoogleUserContent = false;
+  }
+  let thumbRes = isGoogleUserContent
+    ? await fetch(resizedThumbUrl)
+    : await fetch(resizedThumbUrl, { headers: { Authorization: `Bearer ${token}` } });
   if (thumbRes.status === 401 || thumbRes.status === 403) {
-    thumbRes = await fetch(resizedThumbUrl);
+    thumbRes = isGoogleUserContent
+      ? await fetch(resizedThumbUrl, { headers: { Authorization: `Bearer ${token}` } })
+      : await fetch(resizedThumbUrl);
   }
   if (!thumbRes.ok) {
     throw new Error(`Drive thumbnail fetch failed (${thumbRes.status})`);

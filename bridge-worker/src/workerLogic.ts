@@ -464,14 +464,21 @@ export function validateImageOrRawMagicBytes(
 interface CachedJwkSet {
   keys: Record<string, JsonWebKey>;
   expiresAtMs: number;
+  fetchedAtMs: number;
 }
 
 let cachedGoogleJwks: CachedJwkSet | null = null;
 
 async function fetchGoogleSecureTokenJwks(forceRefresh = false): Promise<Record<string, JsonWebKey>> {
   const nowMs = Date.now();
-  if (!forceRefresh && cachedGoogleJwks && cachedGoogleJwks.expiresAtMs > nowMs) {
-    return cachedGoogleJwks.keys;
+  if (cachedGoogleJwks) {
+    if (!forceRefresh && cachedGoogleJwks.expiresAtMs > nowMs) {
+      return cachedGoogleJwks.keys;
+    }
+    // Cooldown prevents amplification attacks using forged JWTs with unknown `kid`
+    if (forceRefresh && nowMs - cachedGoogleJwks.fetchedAtMs < 60_000) {
+      return cachedGoogleJwks.keys;
+    }
   }
 
   const res = await fetch(GOOGLE_SECURETOKEN_JWK_URL);
@@ -490,7 +497,7 @@ async function fetchGoogleSecureTokenJwks(forceRefresh = false): Promise<Record<
       map[key.kid] = key;
     }
   }
-  cachedGoogleJwks = { keys: map, expiresAtMs: nowMs + ttlSec * 1000 };
+  cachedGoogleJwks = { keys: map, expiresAtMs: nowMs + ttlSec * 1000, fetchedAtMs: nowMs };
   return map;
 }
 
@@ -602,7 +609,7 @@ export function isDuplicateBankRef(
 export function appendProcessedBankRef(
   incomingRef: string,
   processedRefs: unknown,
-  maxEntries = 20,
+  maxEntries = 100,
 ): string[] {
   const normalized = (incomingRef || '').trim().slice(0, 80);
   const existing = Array.isArray(processedRefs)
@@ -815,6 +822,33 @@ export function extractBookingFromTransferText(text: string): {
   return null;
 }
 
+function firstNonEmptyTrimmed(...values: unknown[]): string {
+  for (const val of values) {
+    if (val === null || val === undefined) continue;
+    const str = String(val).trim();
+    if (str.length > 0) return str;
+  }
+  return '';
+}
+
+function deterministicFallbackRef(
+  prefix: string,
+  bookingCode: string,
+  amount: number,
+  rawContent: string,
+  hintDate?: unknown,
+): string {
+  const seed = `${prefix}|${bookingCode}|${amount}|${String(hintDate ?? '')}|${rawContent}`;
+  let h1 = 2166136261;
+  let h2 = 0x9e3779b9;
+  for (let i = 0; i < seed.length; i += 1) {
+    const ch = seed.charCodeAt(i);
+    h1 = Math.imul(h1 ^ ch, 16777619);
+    h2 = Math.imul(h2 ^ ch, 2246822507);
+  }
+  return `${prefix}-${(h1 >>> 0).toString(16).padStart(8, '0')}${(h2 >>> 0).toString(16).padStart(8, '0')}`.slice(0, 80);
+}
+
 /**
  * Normalizes SePay and PayOS webhook JSON payloads into a unified transaction record.
  */
@@ -824,12 +858,20 @@ export function parsePaymentWebhook(payload: unknown): ParsedPaymentWebhook | nu
 
   if (body.data && typeof body.data === 'object' && !Array.isArray(body.data)) {
     const data = body.data as Record<string, unknown>;
+    if (
+      (body.code !== undefined && String(body.code) !== '00') ||
+      body.success === false ||
+      (data.code !== undefined && String(data.code) !== '00')
+    ) {
+      return null;
+    }
     const amount = Number(data.amount ?? 0);
     const desc = String(data.description ?? data.content ?? '');
     const parsed = extractBookingFromTransferText(desc);
     if (!parsed || !Number.isFinite(amount) || amount <= 0) return null;
-    const bankRef = String(
-      data.reference ?? data.paymentLinkId ?? data.orderCode ?? `PAYOS-${Date.now()}`,
+    const bankRef = (
+      firstNonEmptyTrimmed(data.reference, data.paymentLinkId, data.orderCode) ||
+      deterministicFallbackRef('PAYOS', parsed.bookingCode, Math.round(amount), desc, data.transactionDateTime)
     ).slice(0, 80);
     return {
       provider: 'payos',
@@ -848,8 +890,9 @@ export function parsePaymentWebhook(payload: unknown): ParsedPaymentWebhook | nu
     const content = String(body.content ?? body.description ?? '');
     const parsed = extractBookingFromTransferText(content);
     if (!parsed || !Number.isFinite(amount) || amount <= 0) return null;
-    const bankRef = String(
-      body.referenceCode ?? body.code ?? body.id ?? `SEPAY-${Date.now()}`,
+    const bankRef = (
+      firstNonEmptyTrimmed(body.referenceCode, body.code, body.id) ||
+      deterministicFallbackRef('SEPAY', parsed.bookingCode, Math.round(amount), content, body.transactionDate)
     ).slice(0, 80);
     return {
       provider: 'sepay',
@@ -864,13 +907,17 @@ export function parsePaymentWebhook(payload: unknown): ParsedPaymentWebhook | nu
   const code = normalizeBookingCode(body.bookingCode);
   const amount = Number(body.amount ?? 0);
   if (!isValidBookingCode(code) || !Number.isFinite(amount) || amount <= 0) return null;
+  const rawContent = String(body.content ?? '');
   return {
     provider: 'generic',
     bookingCode: code,
     amount: Math.round(amount),
-    bankRef: String(body.bankRef ?? `BANK-${Date.now()}`).slice(0, 80),
+    bankRef: (
+      firstNonEmptyTrimmed(body.bankRef) ||
+      deterministicFallbackRef('BANK', code, Math.round(amount), rawContent, body.date)
+    ).slice(0, 80),
     kind: body.kind === 'balance' ? 'balance' : 'deposit',
-    rawContent: String(body.content ?? '').slice(0, 300),
+    rawContent: rawContent.slice(0, 300),
   };
 }
 
@@ -966,9 +1013,29 @@ export function fromFirestoreDocument(doc: {
   return out;
 }
 
+export function computeGallerySurchargeAmount(
+  photos: Array<{ selected?: boolean; tier?: string }>,
+  retouchQuota: number,
+): number {
+  const safeQuota = Math.max(0, Math.round(Number(retouchQuota) || 0));
+  const selected = photos.filter((p) => p && p.selected === true);
+  if (selected.length === 0) return 0;
+
+  let surcharge = 0;
+  selected.forEach((photo, idx) => {
+    const isBeautyPro = photo.tier === 'beauty_pro';
+    if (idx < safeQuota) {
+      if (isBeautyPro) surcharge += 7000;
+    } else {
+      surcharge += isBeautyPro ? 12000 : 5000;
+    }
+  });
+  return surcharge;
+}
+
 /**
  * Evaluates deposit & full-payment state transitions safely for payment webhooks,
- * ensuring gallery-only records still require meeting `galleryBalanceAmount`.
+ * requiring full surcharge settlement and rejecting 1,000d unlocks when no amount is set.
  */
 export function computeWebhookPaymentOutcome(params: {
   prevPaid: number;
@@ -976,6 +1043,7 @@ export function computeWebhookPaymentOutcome(params: {
   depositAmount: number;
   totalAmount: number;
   galleryBalanceAmount: number;
+  surchargeAmount?: number;
   currentStatus: string;
   paymentKind: 'deposit' | 'balance';
 }): {
@@ -989,14 +1057,19 @@ export function computeWebhookPaymentOutcome(params: {
   const depositAmount = Math.max(0, Number(params.depositAmount) || 0);
   const totalAmount = Math.max(0, Number(params.totalAmount) || 0);
   const galleryBalanceAmount = Math.max(0, Number(params.galleryBalanceAmount) || 0);
+  const surchargeAmount = Math.max(0, Number(params.surchargeAmount) || 0);
 
   const nextPaid = prevPaid + incomingAmount;
   const isDepositMet = depositAmount > 0 ? nextPaid >= depositAmount : nextPaid > 0;
+  const requiredTotal = totalAmount > 0 ? totalAmount + surchargeAmount : 0;
+  const requiredGalleryBalance = galleryBalanceAmount + surchargeAmount;
+
   const isFullyPaid =
-    totalAmount > 0
-      ? nextPaid >= totalAmount
+    requiredTotal > 0
+      ? nextPaid >= requiredTotal
       : params.paymentKind === 'balance' &&
-        (galleryBalanceAmount > 0 ? nextPaid >= galleryBalanceAmount : nextPaid > 0);
+        requiredGalleryBalance > 0 &&
+        nextPaid >= requiredGalleryBalance;
 
   const currentStatus = params.currentStatus || 'pending';
   const nextStatus =

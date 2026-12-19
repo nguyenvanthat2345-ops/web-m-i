@@ -42,20 +42,53 @@ export async function listFirestoreDocs(
   env: WorkerEnv,
   collection: string,
   pageSize = 100,
+  maxDocs = 500,
 ): Promise<Record<string, unknown>[]> {
   const token = await getFirestoreAccessToken(env);
-  const url = `${firestoreBaseUrl(env)}/${encodeURIComponent(collection)}?pageSize=${pageSize}`;
+  const results: Record<string, unknown>[] = [];
+  let pageToken = '';
+
+  while (results.length < maxDocs) {
+    const remaining = Math.min(pageSize, maxDocs - results.length);
+    const params = new URLSearchParams({ pageSize: String(remaining) });
+    if (pageToken) params.set('pageToken', pageToken);
+    const url = `${firestoreBaseUrl(env)}/${encodeURIComponent(collection)}?${params.toString()}`;
+    const res = await fetch(url, {
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    if (!res.ok) {
+      const text = await res.text();
+      throw new Error(`Firestore LIST ${collection} failed (${res.status}): ${text.slice(0, 200)}`);
+    }
+    const data = (await res.json()) as {
+      documents?: { name?: string; fields?: Record<string, FirestoreValue>; updateTime?: string }[];
+      nextPageToken?: string;
+    };
+    for (const doc of data.documents ?? []) {
+      results.push(fromFirestoreDocument(doc));
+    }
+    if (!data.nextPageToken || (data.documents ?? []).length === 0) break;
+    pageToken = data.nextPageToken;
+  }
+
+  return results;
+}
+
+export async function deleteFirestoreDoc(
+  env: WorkerEnv,
+  collection: string,
+  docId: string,
+): Promise<void> {
+  const token = await getFirestoreAccessToken(env);
+  const url = `${firestoreBaseUrl(env)}/${encodeURIComponent(collection)}/${encodeURIComponent(docId)}`;
   const res = await fetch(url, {
+    method: 'DELETE',
     headers: { Authorization: `Bearer ${token}` },
   });
-  if (!res.ok) {
+  if (!res.ok && res.status !== 404) {
     const text = await res.text();
-    throw new Error(`Firestore LIST ${collection} failed (${res.status}): ${text.slice(0, 200)}`);
+    throw new Error(`Firestore DELETE ${collection}/${docId} failed (${res.status}): ${text.slice(0, 200)}`);
   }
-  const data = (await res.json()) as {
-    documents?: { name?: string; fields?: Record<string, FirestoreValue>; updateTime?: string }[];
-  };
-  return (data.documents ?? []).map((doc) => fromFirestoreDocument(doc));
 }
 
 /**
@@ -68,7 +101,7 @@ export async function patchFirestoreDoc(
   collection: string,
   docId: string,
   data: Record<string, unknown>,
-  options?: { expectedUpdateTime?: string },
+  options?: { expectedUpdateTime?: string; exists?: boolean },
 ): Promise<void> {
   const token = await getFirestoreAccessToken(env);
   const fields: Record<string, FirestoreValue> = {};
@@ -82,6 +115,9 @@ export async function patchFirestoreDoc(
   }
   if (options?.expectedUpdateTime) {
     maskParams.set('currentDocument.updateTime', options.expectedUpdateTime);
+  }
+  if (options?.exists !== undefined) {
+    maskParams.set('currentDocument.exists', String(options.exists));
   }
 
   const url = `${firestoreBaseUrl(env)}/${encodeURIComponent(collection)}/${encodeURIComponent(docId)}?${maskParams.toString()}`;
@@ -97,9 +133,9 @@ export async function patchFirestoreDoc(
   if (!res.ok) {
     const text = await res.text();
     if (
-      options?.expectedUpdateTime &&
-      (res.status === 400 || res.status === 409 || res.status === 412) &&
-      /FAILED_PRECONDITION|ABORTED|update_time|precondition/i.test(text)
+      (options?.expectedUpdateTime || options?.exists !== undefined) &&
+      (res.status === 400 || res.status === 404 || res.status === 409 || res.status === 412) &&
+      /FAILED_PRECONDITION|ABORTED|ALREADY_EXISTS|NOT_FOUND|update_time|precondition/i.test(text)
     ) {
       throw new FirestoreConflictError(
         `Firestore concurrent modification on ${collection}/${docId}`,
