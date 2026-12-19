@@ -57,7 +57,7 @@ interface BookingSectionProps {
   initialPackageId?: string;
   aiPrefill?: BookingPrefillPayload | null;
   categoryFocus?: { category: PackageCategory; nonce: number } | null;
-  onCreateBooking: (booking: BookingRecord) => void;
+  onCreateBooking: (booking: BookingRecord) => Promise<{ ok: boolean; error?: string }> | void;
   onOpenTermsModal: () => void;
 }
 
@@ -386,9 +386,16 @@ export function BookingSection({
     );
   };
 
-  const handleSubmit = (e: React.FormEvent) => {
+  const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setFormError(null);
+    if (siteContent.bookingPaused) {
+      setFormError(
+        siteContent.bookingPausedMessage ||
+          'Studio hiện đang tạm ngưng nhận lịch mới. Vui lòng liên hệ Zalo.',
+      );
+      return;
+    }
 
     if (!selectedSlotId) {
       setFormError('Vui lòng chọn một ca chụp còn trống trên lịch.');
@@ -496,7 +503,10 @@ export function BookingSection({
       createdAtIso: new Date().toISOString(),
     };
 
-    onCreateBooking(newBooking);
+    const result = await onCreateBooking(newBooking);
+    if (result && !result.ok) {
+      setFormError(result.error || 'Không thể tạo đơn đặt lịch. Vui lòng thử lại.');
+    }
   };
 
   return (

@@ -2010,7 +2010,13 @@ self.addEventListener('activate', (event) => {
       res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
       res.send(
         `if ('serviceWorker' in navigator) {
-  navigator.serviceWorker.getRegistrations().then((regs) => regs.forEach((r) => r.unregister()));
+  navigator.serviceWorker.getRegistrations().then((regs) =>
+    regs.forEach((r) => {
+      if (!r.scope.includes('firebase-cloud-messaging-push-scope')) {
+        r.unregister();
+      }
+    }),
+  );
 }`,
       );
     });

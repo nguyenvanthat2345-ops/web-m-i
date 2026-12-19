@@ -299,8 +299,11 @@ export function AdminAiStudioPanel({
         persona,
       });
 
-      if (result.actions.length > 0) {
-        await executeAdminActions(result.actions);
+      // Security: Only auto-execute harmless navigation (`switch_admin_tab`).
+      // Mutating actions require explicit Admin click confirmation to prevent indirect prompt injection.
+      const navOnly = result.actions.filter((a) => a.type === 'switch_admin_tab');
+      if (navOnly.length > 0) {
+        await executeAdminActions(navOnly);
       }
 
       setCopilotMessages((prev) => [
@@ -508,15 +511,27 @@ export function AdminAiStudioPanel({
                     </div>
                     {msg.actions && msg.actions.length > 0 && (
                       <div className="mt-1.5 flex flex-wrap gap-2">
-                        {msg.actions.map((act, idx) => (
-                          <span
-                            key={`${msg.id}_a_${idx}`}
-                            className="inline-flex items-center gap-1 font-mono-num text-xs font-semibold text-season"
-                          >
-                            <ArrowUpRight className="h-3.5 w-3.5" />
-                            {act.label}
-                          </span>
-                        ))}
+                        {msg.actions.map((act, idx) =>
+                          act.type === 'switch_admin_tab' ? (
+                            <span
+                              key={`${msg.id}_a_${idx}`}
+                              className="inline-flex items-center gap-1 font-mono-num text-xs font-semibold text-season"
+                            >
+                              <ArrowUpRight className="h-3.5 w-3.5" />
+                              {act.label}
+                            </span>
+                          ) : (
+                            <button
+                              key={`${msg.id}_a_${idx}`}
+                              type="button"
+                              onClick={() => void executeAdminActions([act])}
+                              className="inline-flex items-center gap-1 rounded-lg border border-season/40 bg-season-soft px-2.5 py-1 text-xs font-semibold text-ink hover:border-season"
+                            >
+                              <ArrowUpRight className="h-3.5 w-3.5 text-season" />
+                              Xác nhận: {act.label}
+                            </button>
+                          ),
+                        )}
                       </div>
                     )}
                   </div>

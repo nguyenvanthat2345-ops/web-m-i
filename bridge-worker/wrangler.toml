@@ -16,3 +16,6 @@ ALLOWED_ORIGINS = "http://localhost:3000,http://127.0.0.1:3100,http://localhost:
 # Lightweight keep-alive ping every 14 minutes so Render Free (15m idle sleep) stays awake 24/7
 [triggers]
 crons = ["*/14 * * * *"]
+
+[observability]
+enabled = true

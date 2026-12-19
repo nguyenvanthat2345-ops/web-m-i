@@ -1,6 +1,6 @@
 # Hướng dẫn Deploy Cloudflare Worker (`bridge-worker`)
 
-Worker này nối trực tiếp Frontend React **Nostaldern**, dự án Firebase chính chủ **`nostaldern-drive`** (database mặc định `(default)`), kho **Google Drive 5 TB** và webhook ngân hàng **SePay / PayOS**.
+Worker này nối trực tiếp Frontend React **Nostaldern**, dự án Firebase chính chủ **`nostaldern-drive`** (named database `ai-studio-4cc93ca5-2afe-497e-89a4-9adb10aaf7fe`), kho **Google Drive 5 TB** và webhook ngân hàng **SePay / PayOS**.
 
 ---
 
@@ -63,10 +63,9 @@ Tạo hoặc cập nhật file `.env` ở thư mục gốc của dự án web Re
 
 ```env
 VITE_BRIDGE_WORKER_URL="https://nostaldern-bridge-worker.<subdomain>.workers.dev"
-VITE_ADMIN_UPLOAD_KEY="CHUOI_TRUNG_VOI_ADMIN_UPLOAD_KEY_O_BUOC_2"
 ```
 
-> Lưu ý: Bạn cũng có thể nhập hoặc đổi nhanh URL Worker & Admin Key ngay trong mục **Admin → Kho ảnh & Drive** (lưu trong bộ nhớ phiên trình duyệt) khi cần test nhanh.
+> **Bảo mật:** KHÔNG BAO GIỜ đặt `ADMIN_UPLOAD_KEY` hay `MEDIA_SIGNING_SECRET` vào biến `VITE_*` (Vite sẽ đóng gói công khai ra trình duyệt). Mọi thao tác Admin được xác thực bằng Firebase Google ID Token chính chủ; bí mật Worker chỉ nạp bằng `npx wrangler secret put`.
 
 ---
 

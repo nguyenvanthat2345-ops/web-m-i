@@ -53,13 +53,19 @@ test('recomputeAuthoritativeBooking neutralizes forged price, deposit, paidAmoun
   const defaultCampaign = DEFAULT_SEASONAL_CAMPAIGNS.find((c) => c.id === 'default')!;
   const schoolProfile = DEFAULT_SCHEDULE_PROFILES[0]; // Sunday morning available
 
+  // Always pick the next upcoming Sunday so the test stays valid on any calendar date
+  const nextSunday = new Date(Date.now() + 7 * 60 * 60_000);
+  const daysUntilSunday = (7 - nextSunday.getUTCDay()) % 7 || 7;
+  nextSunday.setUTCDate(nextSunday.getUTCDate() + daysUntilSunday);
+  const nextSundayIso = nextSunday.toISOString().slice(0, 10);
+
   const forgedDraft: BookingRecord = {
     bookingCode: 'NS261299',
     ownerUid: 'uid-test-cheater',
     createdAtIso: '2026-12-10T08:00:00.000Z',
     customerName: 'Cheater Test',
     customerPhone: '0901234567',
-    date: '2026-12-13', // Sunday
+    date: nextSundayIso, // Upcoming Sunday
     slotId: 'morning',
     slotLabel: 'Sáng (07:30 – 10:30)',
     location: 'Châu Thành',

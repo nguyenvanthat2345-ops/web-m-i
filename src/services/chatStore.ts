@@ -379,7 +379,11 @@ export function subscribeSingleChatThread(
     unsubFirestore = onSnapshot(
       doc(db, 'chat_threads', threadId),
       (snap) => {
-        if (!snap.exists()) return;
+        if (!snap.exists()) {
+          saveCustomerThreadId(null);
+          onChange(null);
+          return;
+        }
         const normalized = normalizeThreadFromDoc(snap.id, snap.data() as Record<string, unknown>);
         upsertLocalThread(normalized);
         onChange(normalized);

@@ -40,15 +40,24 @@ const STRIP_THEMES: Record<
   },
 };
 
-function loadCorsImage(url: string): Promise<HTMLImageElement> {
-  return new Promise((resolve, reject) => {
-    const img = new Image();
-    img.crossOrigin = 'anonymous';
-    img.referrerPolicy = 'no-referrer';
-    img.onload = () => resolve(img);
-    img.onerror = () => reject(new Error('Không tải được ảnh để ghép photostrip'));
-    img.src = url;
-  });
+async function loadCorsImage(url: string): Promise<HTMLImageElement> {
+  // Fetch via CORS mode with no-cache so non-CORS <img> cache entries never poison canvas tainting
+  const res = await fetch(url, { mode: 'cors', cache: 'no-cache' });
+  if (!res.ok) {
+    throw new Error(`Không tải được ảnh để ghép photostrip (HTTP ${res.status})`);
+  }
+  const blob = await res.blob();
+  const objectUrl = URL.createObjectURL(blob);
+  try {
+    return await new Promise<HTMLImageElement>((resolve, reject) => {
+      const img = new Image();
+      img.onload = () => resolve(img);
+      img.onerror = () => reject(new Error('Không giải mã được tệp ảnh photostrip'));
+      img.src = objectUrl;
+    });
+  } finally {
+    window.setTimeout(() => URL.revokeObjectURL(objectUrl), 1500);
+  }
 }
 
 function drawCoverImage(
@@ -224,10 +233,16 @@ export const GalleryPhotoboothModal: React.FC<GalleryPhotoboothModalProps> = ({
   const handleDownload = () => {
     const canvas = canvasRef.current;
     if (!canvas) return;
-    const link = document.createElement('a');
-    link.download = `Nostaldern-Photobooth-${bookingCode}.png`;
-    link.href = canvas.toDataURL('image/png');
-    link.click();
+    try {
+      const link = document.createElement('a');
+      link.download = `Nostaldern-Photobooth-${bookingCode}.png`;
+      link.href = canvas.toDataURL('image/png');
+      link.click();
+    } catch {
+      setRenderError(
+        'Trình duyệt chặn xuất ảnh do bảo mật nguồn ảnh (CORS). Hãy tải từng ảnh gốc trực tiếp từ Gallery.',
+      );
+    }
   };
 
   return (

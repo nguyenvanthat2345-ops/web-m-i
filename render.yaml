@@ -14,6 +14,6 @@ services:
       - key: NODE_ENV
         value: production
       - key: VITE_APP_MODE
-        value: public
+        value: hybrid
       - key: GEMINI_API_KEY
         sync: false

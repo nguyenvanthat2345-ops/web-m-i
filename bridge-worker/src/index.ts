@@ -663,6 +663,7 @@ async function handleDeleteGalleryPhoto(request: Request, env: WorkerEnv): Promi
   }
 
   let removedPhotos: StoredGalleryPhoto[] = [];
+  let remainingCount = 0;
   for (let attempt = 0; attempt < 4; attempt += 1) {
     const existingGallery = await getFirestoreDoc(env, 'galleries', bookingCode);
     if (!existingGallery) {
@@ -673,6 +674,7 @@ async function handleDeleteGalleryPhoto(request: Request, env: WorkerEnv): Promi
       : [];
     removedPhotos = existingPhotos.filter((p) => p.id === photoId || p.driveFileId === photoId);
     const nextPhotos = existingPhotos.filter((p) => p.id !== photoId && p.driveFileId !== photoId);
+    remainingCount = nextPhotos.length;
     const expectedUpdateTime =
       typeof existingGallery._updateTime === 'string' ? existingGallery._updateTime : undefined;
     try {
@@ -710,7 +712,7 @@ async function handleDeleteGalleryPhoto(request: Request, env: WorkerEnv): Promi
 
   return jsonResponse(request, env, {
     ok: true,
-    remainingCount: nextPhotos.length,
+    remainingCount,
     trashedInDrive,
   });
 }

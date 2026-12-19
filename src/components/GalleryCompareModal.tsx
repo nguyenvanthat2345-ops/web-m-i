@@ -83,16 +83,27 @@ export const GalleryCompareModal: React.FC<GalleryCompareModalProps> = ({
         >
           {previewSrc ? (
             !balancePaid ? (
-              <WatermarkedProofCanvas
-                src={previewSrc}
-                alt={photo.filename}
-                bookingCode={bookingCode}
-                driveFileId={photo.driveFileId}
-                previewCryptoKey={previewCryptoKey}
-                maxDimension={900}
-                blurred={watermarkTampered}
-                className="h-full w-full object-contain"
-              />
+              <div className="relative h-full w-full">
+                <WatermarkedProofCanvas
+                  src={previewSrc}
+                  alt={photo.filename}
+                  bookingCode={bookingCode}
+                  driveFileId={photo.driveFileId}
+                  previewCryptoKey={previewCryptoKey}
+                  maxDimension={900}
+                  blurred={watermarkTampered}
+                  className="h-full w-full object-contain"
+                />
+                <div
+                  data-watermark-shield="true"
+                  aria-hidden="true"
+                  className="pointer-events-none absolute inset-0 flex items-center justify-center overflow-hidden"
+                >
+                  <span className="-rotate-12 select-none font-mono text-xs font-bold tracking-[0.25em] text-white/45 drop-shadow">
+                    NOSTALDERN PROOF · {bookingCode}
+                  </span>
+                </div>
+              </div>
             ) : (
               <img
                 src={previewSrc}

@@ -112,7 +112,27 @@ export function GalleryView({
   const [compareOpen, setCompareOpen] = useState(false);
   const [photoboothOpen, setPhotoboothOpen] = useState(false);
   const [zipProgress, setZipProgress] = useState<string | null>(null);
+  const [isZipping, setIsZipping] = useState(false);
   const [qrBalanceError, setQrBalanceError] = useState(false);
+  const selectionDebounceRef = useRef<number | null>(null);
+  const selectionSeqRef = useRef(0);
+
+  // Sync prefilled booking code / PIN when opened from OrderTrackerModal while Gallery is already mounted
+  useEffect(() => {
+    if (initialBookingCode) setCodeInput(initialBookingCode);
+    if (initialPin) {
+      setPinInput(initialPin);
+      setUnlockedPin(initialPin);
+    }
+  }, [initialBookingCode, initialPin]);
+
+  useEffect(() => {
+    return () => {
+      if (selectionDebounceRef.current !== null) {
+        window.clearTimeout(selectionDebounceRef.current);
+      }
+    };
+  }, []);
   const [checkingPayment, setCheckingPayment] = useState(false);
   const [brokenPhotoIds, setBrokenPhotoIds] = useState<Record<string, boolean>>({});
   const [pinLockout, setPinLockout] = useState<PinLockoutState>(() => readPinLockState());
@@ -459,10 +479,10 @@ export function GalleryView({
     }
   };
 
-  const commitGalleryChange = async (next: GalleryRecord, persistSelectionToCloud = true) => {
-    setRemoteGallery(next);
-    onUpdateGallery(next, { skipCloudSync: bridgeActive });
-    if (persistSelectionToCloud && bridgeActive && unlockedPin) {
+  const flushSelectionToWorker = useCallback(
+    async (next: GalleryRecord) => {
+      if (!bridgeActive || !unlockedPin) return;
+      const mySeq = ++selectionSeqRef.current;
       setSyncingSelection(true);
       try {
         await saveGallerySelectionViaWorker(
@@ -474,7 +494,33 @@ export function GalleryView({
       } catch {
         // Keep local state resilient if network blips
       } finally {
-        setSyncingSelection(false);
+        if (mySeq === selectionSeqRef.current) {
+          setSyncingSelection(false);
+        }
+      }
+    },
+    [bridgeActive, unlockedPin],
+  );
+
+  const commitGalleryChange = async (
+    next: GalleryRecord,
+    persistSelectionToCloud = true,
+    immediate = false,
+  ) => {
+    setRemoteGallery(next);
+    onUpdateGallery(next, { skipCloudSync: bridgeActive });
+    if (persistSelectionToCloud && bridgeActive && unlockedPin) {
+      if (selectionDebounceRef.current !== null) {
+        window.clearTimeout(selectionDebounceRef.current);
+        selectionDebounceRef.current = null;
+      }
+      if (immediate) {
+        await flushSelectionToWorker(next);
+      } else {
+        selectionDebounceRef.current = window.setTimeout(() => {
+          selectionDebounceRef.current = null;
+          void flushSelectionToWorker(next);
+        }, 450);
       }
     }
   };
@@ -488,7 +534,7 @@ export function GalleryView({
       photos: nextPhotos,
       updatedAtIso: new Date().toISOString(),
     };
-    void commitGalleryChange(nextGallery, true);
+    void commitGalleryChange(nextGallery, true, false);
   };
 
   const handleLockSelection = () => {
@@ -498,7 +544,7 @@ export function GalleryView({
       selectionLocked: true,
       updatedAtIso: new Date().toISOString(),
     };
-    void commitGalleryChange(nextGallery, true);
+    void commitGalleryChange(nextGallery, true, true);
   };
 
   const handleDownloadSingle = (photo: GalleryPhoto) => {
@@ -512,7 +558,7 @@ export function GalleryView({
   };
 
   const handleDownloadZip = async () => {
-    if (!activeGallery || !activeGallery.balancePaid) return;
+    if (!activeGallery || !activeGallery.balancePaid || isZipping) return;
     const retouched = activeGallery.photos.filter((p) => p.folderType === 'retouch');
     const selected = activeGallery.photos.filter((p) => p.selected);
     const listToZip =
@@ -525,6 +571,7 @@ export function GalleryView({
             : activeGallery.photos;
 
     if (listToZip.length === 0) return;
+    setIsZipping(true);
     setZipProgress(`Đang nén 0/${listToZip.length} ảnh gốc...`);
 
     try {
@@ -575,6 +622,8 @@ export function GalleryView({
       window.setTimeout(() => setZipProgress(null), 2600);
     } catch {
       setZipProgress('Không thể nén tự động, hãy tải từng ảnh hoặc mở thư mục Google Drive.');
+    } finally {
+      setIsZipping(false);
     }
   };
 
@@ -951,6 +1000,7 @@ export function GalleryView({
                   <div className="flex flex-wrap gap-2.5">
                     <button
                       type="button"
+                      disabled={isZipping}
                       onClick={handleDownloadZip}
                       className="inline-flex items-center gap-2 whitespace-nowrap rounded-xl bg-season px-4 py-2.5 text-xs font-semibold transition-opacity hover:opacity-90"
                     >
@@ -1075,6 +1125,7 @@ export function GalleryView({
                 {activeGallery.balancePaid && (
                   <button
                     type="button"
+                    disabled={isZipping}
                     onClick={handleDownloadZip}
                     className="inline-flex items-center gap-1.5 text-xs font-semibold text-season hover:underline"
                   >
@@ -1177,6 +1228,7 @@ export function GalleryView({
                             <img
                               src={previewSrc}
                               alt={photo.filename}
+                              crossOrigin="anonymous"
                               referrerPolicy="no-referrer"
                               loading="lazy"
                               draggable

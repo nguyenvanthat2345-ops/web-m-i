@@ -323,7 +323,7 @@ service cloud.firestore {
         'date', 'slotId', 'packageId', 'packageName', 'addonIds', 'promoCode', 'discountAmount',
         'seasonId', 'peopleCount', 'notes', 'paymentMethod', 'bankRef', 'processedBankRefs',
         'totalAmount', 'depositAmount', 'paidAmount', 'status',
-        'allowPortfolio', 'galleryPin', 'retouchQuota', 'confirmedAtIso',
+        'allowPortfolio', 'galleryPin', 'retouchQuota', 'confirmedAtIso', 'adminNotified',
         'rootFolderId', 'rawFolderId', 'retouchFolderId', 'driveFolderUrl',
         'createdAt', 'updatedAt'
       ]) &&
@@ -344,9 +344,10 @@ service cloud.firestore {
       (!('notes' in data) || (data.notes is string && data.notes.size() <= 500)) &&
       (!('paymentMethod' in data) || (data.paymentMethod in ['vietqr', 'zalo_hold'])) &&
       (!('bankRef' in data) || (data.bankRef is string && data.bankRef.size() <= 80)) &&
-      (!('processedBankRefs' in data) || (data.processedBankRefs is list && data.processedBankRefs.size() <= 20 && (data.processedBankRefs.size() == 0 || data.processedBankRefs[0] is string))) &&
+      (!('processedBankRefs' in data) || (data.processedBankRefs is list && data.processedBankRefs.size() <= 100 && (data.processedBankRefs.size() == 0 || data.processedBankRefs[0] is string))) &&
       (!('retouchQuota' in data) || (data.retouchQuota is number && data.retouchQuota >= 0 && data.retouchQuota <= 200)) &&
       (!('confirmedAtIso' in data) || (data.confirmedAtIso is string && data.confirmedAtIso.size() <= 40)) &&
+      (!('adminNotified' in data) || data.adminNotified is bool) &&
       (!('rootFolderId' in data) || (data.rootFolderId is string && data.rootFolderId.size() <= 128)) &&
       (!('rawFolderId' in data) || (data.rawFolderId is string && data.rawFolderId.size() <= 128)) &&
       (!('retouchFolderId' in data) || (data.retouchFolderId is string && data.retouchFolderId.size() <= 128)) &&
@@ -369,7 +370,8 @@ service cloud.firestore {
       data.keys().hasOnly([
         'bookingCode', 'ownerUid', 'customerName', 'packageName', 'pin', 'driveFolderUrl',
         'rootFolderId', 'rawFolderId', 'retouchFolderId',
-        'retouchQuota', 'selectionLocked', 'balancePaid', 'balanceAmount', 'photos',
+        'retouchQuota', 'selectionLocked', 'balancePaid', 'balanceAmount', 'surchargeAmount',
+        'paidAmount', 'bankRef', 'processedBankRefs', 'photos',
         'updatedAtIso', 'updatedAt'
       ]) &&
       isValidId(data.bookingCode) &&
@@ -385,6 +387,10 @@ service cloud.firestore {
       data.selectionLocked is bool &&
       data.balancePaid is bool &&
       (!('balanceAmount' in data) || (data.balanceAmount is number && data.balanceAmount >= 0 && data.balanceAmount <= 50000000)) &&
+      (!('surchargeAmount' in data) || (data.surchargeAmount is number && data.surchargeAmount >= 0 && data.surchargeAmount <= 50000000)) &&
+      (!('paidAmount' in data) || (data.paidAmount is number && data.paidAmount >= 0 && data.paidAmount <= 50000000)) &&
+      (!('bankRef' in data) || (data.bankRef is string && data.bankRef.size() <= 80)) &&
+      (!('processedBankRefs' in data) || (data.processedBankRefs is list && data.processedBankRefs.size() <= 100 && (data.processedBankRefs.size() == 0 || data.processedBankRefs[0] is string))) &&
       data.photos is list && data.photos.size() <= 500 &&
       (!('updatedAtIso' in data) || (data.updatedAtIso is string && data.updatedAtIso.size() <= 40)) &&
       data.updatedAt == request.time;

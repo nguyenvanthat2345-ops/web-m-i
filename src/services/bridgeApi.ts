@@ -1,4 +1,4 @@
-import { DrivePhotoKind, GalleryPhoto, GalleryRecord } from '../types/studio';
+import { BookingRecord, DrivePhotoKind, GalleryPhoto, GalleryRecord } from '../types/studio';
 import { auth, isVerifiedAdminUser } from './firebase';
 
 export interface DriveFolderResult {
@@ -580,4 +580,49 @@ export async function fetchAdminGalleriesViaWorker(): Promise<GalleryRecord[]> {
       photos: Array.isArray(g.photos) ? g.photos : [],
       updatedAtIso: g.updatedAtIso || new Date().toISOString(),
     }));
+}
+
+export async function createBookingViaWorker(
+  booking: BookingRecord,
+  addonIds: string[] = [],
+): Promise<{ ok: boolean; error?: string }> {
+  const { workerUrl } = getBridgeConfig();
+  if (!workerUrl) {
+    return { ok: false, error: 'Chưa cấu hình Cloudflare Worker URL.' };
+  }
+  try {
+    const res = await fetch(`${workerUrl}/api/booking/create`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        bookingCode: booking.bookingCode,
+        ownerUid: booking.ownerUid,
+        customerName: booking.customerName,
+        customerPhone: booking.customerPhone,
+        location: booking.location,
+        date: booking.date,
+        slotId: booking.slotId,
+        packageId: booking.packageId,
+        packageName: booking.packageName,
+        addonIds,
+        promoCode: booking.promoCode,
+        discountAmount: booking.discountAmount,
+        seasonId: booking.seasonId,
+        peopleCount: booking.peopleCount,
+        notes: booking.notes,
+        totalAmount: booking.totalAmount,
+        depositAmount: booking.depositAmount,
+        allowPortfolio: booking.allowPortfolio,
+        galleryPin: booking.galleryPin,
+        retouchQuota: booking.retouchQuota,
+      }),
+    });
+    const json = (await res.json().catch(() => ({}))) as { ok?: boolean; error?: string };
+    if (!res.ok || !json.ok) {
+      return { ok: false, error: json.error || `Không thể lưu đơn đặt lịch (HTTP ${res.status}).` };
+    }
+    return { ok: true };
+  } catch {
+    return { ok: false, error: 'Không thể kết nối máy chủ đặt lịch. Vui lòng kiểm tra mạng và thử lại.' };
+  }
 }

@@ -200,8 +200,23 @@ export function AdminView({
     return window.sessionStorage.getItem('nostaldern_admin_session') === '1';
   });
   const [authError, setAuthError] = useState<string | null>(null);
-  const [screenLocked, setScreenLocked] = useState(false);
-  const [lockReason, setLockReason] = useState<'idle' | 'manual' | null>(null);
+  const [screenLocked, setScreenLocked] = useState<boolean>(() => {
+    if (typeof window === 'undefined') return false;
+    return window.sessionStorage.getItem('nostaldern_admin_locked') === '1';
+  });
+  const [lockReason, setLockReason] = useState<'idle' | 'manual' | null>(() => {
+    if (typeof window === 'undefined') return null;
+    return window.sessionStorage.getItem('nostaldern_admin_locked') === '1' ? 'manual' : null;
+  });
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    if (screenLocked) {
+      window.sessionStorage.setItem('nostaldern_admin_locked', '1');
+    } else {
+      window.sessionStorage.removeItem('nostaldern_admin_locked');
+    }
+  }, [screenLocked]);
   const lastActivityRef = useRef<number>(Date.now());
   const [activeTab, setActiveTabState] = useState<AdminSectionId>(
     () => loadAdminPrefs().activeTab,

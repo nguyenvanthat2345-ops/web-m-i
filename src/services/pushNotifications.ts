@@ -198,7 +198,7 @@ export async function sendTestAdminPushViaWorker(): Promise<{
 export function notifyAdminEventFireAndForget(
   payload:
     | { type: 'new_booking'; bookingCode: string; customerName: string; packageName: string; date: string }
-    | { type: 'new_chat'; customerName: string; preview: string },
+    | { type: 'new_chat'; threadId?: string; customerName: string; preview: string },
 ): void {
   const { workerUrl } = getBridgeConfig();
   if (!workerUrl) return;

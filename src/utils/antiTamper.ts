@@ -8,7 +8,7 @@ import {
   ScheduleProfile,
   SeasonalCampaign,
 } from '../types/studio';
-import { calculateDeposit, calculateQuote, resolveDaySlots } from './studioLogic';
+import { calculateDeposit, calculateQuote, getTodayVnIso, resolveDaySlots } from './studioLogic';
 
 const INTEGRITY_SALT = 'NS_GUARD_V3_8F2A91D0';
 
@@ -116,6 +116,14 @@ export function recomputeAuthoritativeBooking(
     };
   }
 
+  if (draft.date < getTodayVnIso()) {
+    return {
+      valid: false,
+      tampered: true,
+      reason: 'Không thể đặt ngày chụp trong quá khứ.',
+    };
+  }
+
   const daySlots = resolveDaySlots(
     draft.date,
     ctx.activeProfile,
@@ -158,10 +166,13 @@ export function recomputeAuthoritativeBooking(
         if (!line.startsWith(addon.name)) continue;
         if (addon.type === 'toggle') {
           inferredToggles.push(addon.id);
+          break;
         } else if (addon.type === 'quantity') {
           const match = line.match(/×(\d+)/);
-          const qty = match ? Math.max(1, Math.min(20, Number(match[1]))) : 1;
+          const maxQty = addon.maxQty ?? 20;
+          const qty = match ? Math.max(1, Math.min(maxQty, Number(match[1]))) : 1;
           addonQuantities[addon.id] = qty;
+          break;
         }
       }
     }

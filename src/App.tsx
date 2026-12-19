@@ -19,6 +19,7 @@ import { BRAND_LOGO_URL, PACKAGES } from './data/catalog';
 import { BookingPrefillPayload } from './types/ai';
 import { useOnlineStatus } from './hooks/usePWAInstall';
 import { saveAiPersona } from './services/aiApi';
+import { createBookingViaWorker, isBridgeConfigured } from './services/bridgeApi';
 import { getSavedCustomerThreadId, subscribeSingleChatThread } from './services/chatStore';
 import { auth, testConnection } from './services/firebase';
 import { notifyAdminEventFireAndForget } from './services/pushNotifications';
@@ -276,31 +277,21 @@ export default function App() {
       if (user && user.emailVerified) {
         void fetchAuthorizedBookings()
           .then((remoteBookings) => {
-            if (remoteBookings.length > 0) {
-              setBookings((prev) => {
-                const merged = new Map<string, BookingRecord>();
-                prev.forEach((b) => merged.set(b.bookingCode, b));
-                remoteBookings.forEach((b) => merged.set(b.bookingCode, b));
-                return Array.from(merged.values());
-              });
-            }
+            setBookings(remoteBookings);
+            persistLocalState({ bookings: remoteBookings });
           })
           .catch(() => {});
 
         void fetchAuthorizedGalleries()
           .then((remoteGalleries) => {
-            if (remoteGalleries.length > 0) {
-              setGalleries((prev) => {
-                const merged = new Map<string, GalleryRecord>();
-                prev.forEach((g) => merged.set(g.bookingCode, g));
-                remoteGalleries.forEach((g) => merged.set(g.bookingCode, g));
-                const list = Array.from(merged.values());
-                persistLocalState({ galleries: list });
-                return list;
-              });
-            }
+            setGalleries(remoteGalleries);
+            persistLocalState({ galleries: remoteGalleries });
           })
           .catch(() => {});
+      } else {
+        setBookings([]);
+        setGalleries([]);
+        persistLocalState({ bookings: [], galleries: [] });
       }
     });
     return () => {
@@ -529,14 +520,20 @@ export default function App() {
     if (openModal) {
       setActiveBookingModal(booking);
     }
-    runCloudSync(`Tạo đơn ${booking.bookingCode}`, syncBookingToCloud(booking, 'create'));
-    // Security policy: Drive 5 TB folder creation is strictly Admin-only (inside Admin -> Kho ảnh & Drive 5 TB)
-    // so automated bots can never spam-create folders on the studio Drive.
   };
 
-  const handleCreateBooking = (booking: BookingRecord) => {
-    // Re-compute authoritative quote, deposit, slot availability & pending status
-    // so F12 DOM/React state edits can never forge prices or bypass deposits.
+  const handleCreateBooking = async (
+    booking: BookingRecord,
+  ): Promise<{ ok: boolean; error?: string }> => {
+    if (siteContent.bookingPaused) {
+      return {
+        ok: false,
+        error:
+          siteContent.bookingPausedMessage ||
+          'Studio hiện đang tạm ngưng nhận lịch mới. Vui lòng liên hệ Zalo.',
+      };
+    }
+
     const verified = recomputeAuthoritativeBooking(booking, {
       packages,
       addons,
@@ -548,16 +545,37 @@ export default function App() {
       bookedSlots: allBookedSlots,
     });
     if (!verified.valid || !verified.booking) {
-      return;
+      return {
+        ok: false,
+        error: verified.reason || 'Thông tin đặt lịch chưa hợp lệ hoặc ca chụp đã kín.',
+      };
     }
-    registerBookingRecord(verified.booking, true);
+
+    const finalBooking: BookingRecord = authUser?.emailVerified
+      ? { ...verified.booking, ownerUid: authUser.uid }
+      : verified.booking;
+
+    // Persist authoritatively BEFORE displaying the real VietQR transfer modal
+    if (authUser?.emailVerified) {
+      const synced = await syncBookingToCloud(finalBooking, 'create').catch(() => false);
+      if (!synced && isBridgeConfigured()) {
+        const res = await createBookingViaWorker(finalBooking);
+        if (!res.ok) return res;
+      }
+    } else if (isBridgeConfigured()) {
+      const res = await createBookingViaWorker(finalBooking);
+      if (!res.ok) return res;
+    }
+
+    registerBookingRecord(finalBooking, true);
     notifyAdminEventFireAndForget({
       type: 'new_booking',
-      bookingCode: verified.booking.bookingCode,
-      customerName: verified.booking.customerName,
-      packageName: verified.booking.packageName,
-      date: verified.booking.date,
+      bookingCode: finalBooking.bookingCode,
+      customerName: finalBooking.customerName,
+      packageName: finalBooking.packageName,
+      date: finalBooking.date,
     });
+    return { ok: true };
   };
 
   const handleCreateBookingFromAdmin = (booking: BookingRecord) => {
@@ -695,7 +713,9 @@ export default function App() {
       status: isDeposited ? 'deposited' : 'pending',
       confirmedAtIso: isDeposited ? new Date().toISOString() : target.confirmedAtIso,
     };
-    handleUpdateBooking(updated);
+    const nextBookings = bookings.map((b) => (b.bookingCode === bookingCode ? updated : b));
+    setBookings(nextBookings);
+    persistLocalState({ bookings: nextBookings });
   };
 
   const handleUpdateGallery = (
@@ -1019,7 +1039,7 @@ export default function App() {
                     <div key={idx}>
                       <p className="font-mono-num text-xs text-ink-muted">{hl.kicker}</p>
                       <p className="mt-1 text-sm font-semibold text-ink">
-                        {idx === 2 ? activeProfile.academicYear : hl.title}
+                        {hl.title || (idx === 2 ? activeProfile?.academicYear : '')}
                       </p>
                       <p className="mt-0.5 text-xs text-ink-secondary">{hl.subtitle}</p>
                     </div>

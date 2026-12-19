@@ -11,6 +11,7 @@ import {
   Type,
   Upload,
 } from 'lucide-react';
+import { useState } from 'react';
 import {
   BRAND_LOGO_URL,
   DEFAULT_NOSTA_QUICK_PROMPTS,
@@ -88,6 +89,8 @@ export function AdminSitePanel({
       },
     });
   };
+
+  const [promptsDraft, setPromptsDraft] = useState(() => uiUx.aiQuickPrompts.join('\n'));
 
   return (
     <div className="space-y-8">
@@ -793,7 +796,11 @@ export function AdminSitePanel({
                 </label>
                 <button
                   type="button"
-                  onClick={() => updateUiUx('aiQuickPrompts', [...DEFAULT_NOSTA_QUICK_PROMPTS])}
+                  onClick={() => {
+                    const next = [...DEFAULT_NOSTA_QUICK_PROMPTS];
+                    setPromptsDraft(next.join('\n'));
+                    updateUiUx('aiQuickPrompts', next);
+                  }}
                   className="text-[11px] font-semibold text-season hover:underline"
                 >
                   Khôi phục gợi ý mặc định
@@ -802,17 +809,17 @@ export function AdminSitePanel({
               <textarea
                 id="ai-quick-prompts"
                 rows={4}
-                value={uiUx.aiQuickPrompts.join('\n')}
-                onChange={(e) => {
-                  const lines = e.target.value
+                value={promptsDraft}
+                onChange={(e) => setPromptsDraft(e.target.value)}
+                onBlur={() => {
+                  const lines = promptsDraft
                     .split('\n')
                     .map((line) => line.trim().slice(0, 90))
                     .filter((line) => line.length > 0)
                     .slice(0, 6);
-                  updateUiUx(
-                    'aiQuickPrompts',
-                    lines.length > 0 ? lines : [...DEFAULT_NOSTA_QUICK_PROMPTS],
-                  );
+                  const next = lines.length > 0 ? lines : [...DEFAULT_NOSTA_QUICK_PROMPTS];
+                  setPromptsDraft(next.join('\n'));
+                  updateUiUx('aiQuickPrompts', next);
                 }}
                 placeholder="Mỗi dòng 1 câu hỏi gợi ý cho khách bấm nhanh..."
                 className="mt-1 w-full rounded-xl border border-hairline bg-canvas px-3.5 py-2 text-xs leading-relaxed text-ink"
@@ -1098,7 +1105,7 @@ export function AdminSitePanel({
                 onUpdateSiteContent({
                   ...siteContent,
                   zaloPhone: phone,
-                  zaloUrl: `https://zalo.me/${phone.replace(/\s+/g, '')}`,
+                  zaloUrl: `https://zalo.me/${phone.replace(/\D/g, '')}`,
                 });
               }}
               className="font-mono-num mt-1 w-full rounded-xl border border-hairline bg-canvas px-3.5 py-2 text-sm text-ink"
@@ -1113,12 +1120,13 @@ export function AdminSitePanel({
               type="text"
               value={siteContent.tiktokHandle}
               onChange={(e) => {
-                const handle = e.target.value;
-                const clean = handle.startsWith('@') ? handle : `@${handle}`;
+                const handle = e.target.value.trim();
+                const isFullUrl = /^https?:\/\//i.test(handle);
+                const clean = handle.startsWith('@') ? handle : `@${handle.replace(/^@+/, '')}`;
                 onUpdateSiteContent({
                   ...siteContent,
                   tiktokHandle: handle,
-                  tiktokUrl: `https://www.tiktok.com/${clean}`,
+                  tiktokUrl: isFullUrl ? handle : `https://www.tiktok.com/${clean}`,
                 });
               }}
               className="font-mono-num mt-1 w-full rounded-xl border border-hairline bg-canvas px-3.5 py-2 text-sm text-ink"

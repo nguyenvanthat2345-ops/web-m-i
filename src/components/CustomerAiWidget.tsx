@@ -342,7 +342,11 @@ export function CustomerAiWidget({
         <div
           role="dialog"
           aria-label={persona.assistantName}
-          className="flex h-[min(580px,calc(100vh-32px))] w-[min(390px,calc(100vw-32px))] flex-col overflow-hidden rounded-2xl border border-strong bg-surface shadow-2xl"
+          className={`flex w-[min(390px,calc(100vw-32px))] flex-col overflow-hidden rounded-2xl border border-strong bg-surface shadow-2xl ${
+            mobileBottomOffset
+              ? 'h-[min(580px,calc(100dvh-6.5rem))] md:h-[min(580px,calc(100dvh-2rem))]'
+              : 'h-[min(580px,calc(100dvh-2rem))]'
+          }`}
         >
           {/* Header */}
           <div className="flex items-center justify-between gap-2 border-b border-hairline bg-canvas px-4 py-3">

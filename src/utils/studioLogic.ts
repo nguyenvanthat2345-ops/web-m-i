@@ -287,6 +287,16 @@ export function resolveDaySlots(
     (b) => b.date === dateStr && b.status !== 'cancelled' && b.status !== 'pending',
   );
 
+  // Check if selected date is today in Vietnam UTC+7 so already-passed slots are closed
+  const todayVn = getTodayVnIso();
+  const vnNow = new Date(Date.now() + 7 * 60 * 60_000);
+  const vnHour = vnNow.getUTCHours() + vnNow.getUTCMinutes() / 60;
+  const SLOT_END_HOURS: Record<TimeSlotId, number> = {
+    morning: 11,
+    afternoon: 17,
+    evening: 21,
+  };
+
   return TIME_SLOTS.map((slot) => {
     const isBooked = activeBookingsOnDate.some((b) => b.slotId === slot.id);
     if (isBooked) {
@@ -296,6 +306,15 @@ export function resolveDaySlots(
         timeRange: slot.timeRange,
         state: 'booked',
         reason: 'Đã có khách đặt',
+      };
+    }
+    if (dateStr === todayVn && vnHour >= SLOT_END_HOURS[slot.id]) {
+      return {
+        slotId: slot.id,
+        label: slot.label,
+        timeRange: slot.timeRange,
+        state: 'closed',
+        reason: 'Đã qua giờ ca chụp hôm nay',
       };
     }
     if (!openSlots.includes(slot.id)) {
@@ -436,7 +455,7 @@ export function calculateGallerySelection(
 function sanitizeBatchText(raw: string): string {
   return raw
     .replace(/[\r\n]+/g, ' ')
-    .replace(/[&|<>%^"`!()]/g, '')
+    .replace(/[&|<>%^"`!]/g, '')
     .trim();
 }
 
