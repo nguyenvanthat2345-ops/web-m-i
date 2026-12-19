@@ -69,7 +69,7 @@ interface AdminPhotosPanelProps {
   onReorderPortfolio: (nextList: PortfolioItem[]) => void;
   onUpdateBooking: (updated: BookingRecord) => void;
   onDeleteBooking: (bookingCode: string) => void;
-  onUpdateGallery: (updated: GalleryRecord) => void;
+  onUpdateGallery: (updated: GalleryRecord, options?: { skipCloudSync?: boolean }) => void;
   onMergeCloudGalleries?: (incoming: GalleryRecord[]) => void;
   onOpenDppForCode?: (bookingCode: string) => void;
 }
@@ -493,7 +493,7 @@ export function AdminPhotosPanel({
           photos: [...workingGallery.photos, uploaded.photo],
           updatedAtIso: new Date().toISOString(),
         };
-        onUpdateGallery(workingGallery);
+        onUpdateGallery(workingGallery, { skipCloudSync: true });
 
         if (workingBooking) {
           workingBooking = {
@@ -550,11 +550,14 @@ export function AdminPhotosPanel({
     if (!selectedCustomer) return;
     const baseGallery = ensureLocalGalleryForRow(selectedCustomer);
     const nextPhotos = baseGallery.photos.filter((p) => p.id !== photo.id);
-    onUpdateGallery({
-      ...baseGallery,
-      photos: nextPhotos,
-      updatedAtIso: new Date().toISOString(),
-    });
+    onUpdateGallery(
+      {
+        ...baseGallery,
+        photos: nextPhotos,
+        updatedAtIso: new Date().toISOString(),
+      },
+      { skipCloudSync: bridgeAuthReady },
+    );
     if (bridgeAuthReady) {
       try {
         await deletePhotoFromDriveViaWorker(selectedCustomer.bookingCode, photo.id);

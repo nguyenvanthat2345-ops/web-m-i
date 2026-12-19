@@ -68,12 +68,15 @@ if (-not $useExe -and -not (Test-Path $vbsPath)) {
 # Persist Cloud or Local mode configuration cleanly in %LOCALAPPDATA%\NostaldernAdminStudio\config.txt
 New-Item -ItemType Directory -Path $localAppBase -Force | Out-Null
 $configPath = Join-Path $localAppBase 'config.txt'
+$hasProjectPkg = (-not [string]::IsNullOrWhiteSpace($RootDir)) -and (Test-Path (Join-Path $RootDir 'package.json'))
+$savedProjectRoot = if ($hasProjectPkg) { $RootDir } else { '' }
 if ($isCloudInstall) {
     $cleanUrl = $CloudUrl.Trim()
     if ($cleanUrl -eq '__PROMPT__') {
         $cfgLines = @(
             '# Nostaldern Admin Studio Windows Config',
             'MODE=cloud',
+            "PROJECT_ROOT=$savedProjectRoot",
             'CLOUD_URL='
         )
     }
@@ -87,6 +90,7 @@ if ($isCloudInstall) {
         $cfgLines = @(
             '# Nostaldern Admin Studio Windows Config',
             'MODE=cloud',
+            "PROJECT_ROOT=$savedProjectRoot",
             "CLOUD_URL=$cleanUrl"
         )
     }
@@ -97,6 +101,7 @@ elseif (-not (Test-Path $configPath)) {
     $cfgLines = @(
         '# Nostaldern Admin Studio Windows Config',
         'MODE=local',
+        "PROJECT_ROOT=$savedProjectRoot",
         'CLOUD_URL='
     )
     Set-Content -Path $configPath -Value $cfgLines -Encoding ASCII

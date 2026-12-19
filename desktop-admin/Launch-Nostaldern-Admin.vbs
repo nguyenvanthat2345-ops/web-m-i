@@ -1,12 +1,13 @@
 Option Explicit
 
-Dim fso, shell, scriptDir, rootDir, adminUrl, viteBin, logPath
+Dim fso, shell, scriptDir, rootDir, adminUrl, healthUrl, viteBin, logPath
 Set fso = CreateObject("Scripting.FileSystemObject")
 Set shell = CreateObject("WScript.Shell")
 
 scriptDir = fso.GetParentFolderName(WScript.ScriptFullName)
 rootDir = fso.GetParentFolderName(scriptDir)
 adminUrl = "http://localhost:3000/?mode=admin"
+healthUrl = "http://127.0.0.1:3000/api/health"
 viteBin = rootDir & "\node_modules\.bin\vite.cmd"
 logPath = scriptDir & "\admin-server.log"
 
@@ -57,7 +58,7 @@ If Not fso.FileExists(rootDir & "\package.json") Then
     WScript.Quit 1
 End If
 
-If Not IsServerReady(adminUrl) Then
+If Not IsServerReady(healthUrl) Then
     If Not fso.FileExists(viteBin) Then
         MsgBox "Chua cai dat thu vien (node_modules) tai:" & vbCrLf & rootDir & vbCrLf & vbCrLf & _
                "Vui long nhap dup file desktop-admin\Install-Nostaldern-Admin.bat truoc khi mo Admin.", _
@@ -73,7 +74,7 @@ If Not IsServerReady(adminUrl) Then
     ready = False
     For attempts = 1 To 60
         WScript.Sleep 500
-        If IsServerReady(adminUrl) Then
+        If IsServerReady(healthUrl) Then
             ready = True
             Exit For
         End If

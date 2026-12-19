@@ -372,12 +372,13 @@ export default function App() {
 
   const handleAddPortfolioItem = (item: PortfolioItem) => {
     const withOrder: PortfolioItem = { ...item, sortOrder: 0 };
-    setPortfolio((prev) => {
-      const updated = [withOrder, ...prev].map((p, idx) => ({ ...p, sortOrder: idx }));
-      persistLocalState({ portfolio: updated });
-      return updated;
-    });
-    runCloudSync('Thêm ảnh Portfolio', syncPortfolioItemToCloud(withOrder));
+    const updated = [withOrder, ...portfolio].map((p, idx) => ({ ...p, sortOrder: idx }));
+    setPortfolio(updated);
+    persistLocalState({ portfolio: updated });
+    runCloudSync(
+      'Thêm ảnh Portfolio',
+      Promise.all([syncPortfolioItemToCloud(withOrder), syncPortfolioOrderToCloud(updated)]),
+    );
   };
 
   const handleUpdatePortfolioItem = (item: PortfolioItem) => {
@@ -444,11 +445,17 @@ export default function App() {
   };
 
   const handleResetPackages = () => {
+    const customIdsToRemove = packages
+      .filter((pkg) => !PACKAGES.some((def) => def.id === pkg.id))
+      .map((pkg) => pkg.id);
     setPackages(PACKAGES);
     persistLocalState({ packages: PACKAGES });
     runCloudSync(
       'Khôi phục gói chụp mặc định',
-      Promise.all(PACKAGES.map((pkg) => syncPackageToCloud(pkg))),
+      Promise.all([
+        ...PACKAGES.map((pkg) => syncPackageToCloud(pkg)),
+        ...customIdsToRemove.map((id) => deletePackageFromCloud(id)),
+      ]),
     );
   };
 
@@ -691,7 +698,10 @@ export default function App() {
     handleUpdateBooking(updated);
   };
 
-  const handleUpdateGallery = (updated: GalleryRecord) => {
+  const handleUpdateGallery = (
+    updated: GalleryRecord,
+    options?: { skipCloudSync?: boolean },
+  ) => {
     setGalleries((prev) => {
       const exists = prev.some(
         (g) => g.bookingCode.toUpperCase() === updated.bookingCode.toUpperCase(),
@@ -704,7 +714,9 @@ export default function App() {
       persistLocalState({ galleries: next });
       return next;
     });
-    runCloudSync(`Thư viện ${updated.bookingCode}`, syncGalleryToCloud(updated));
+    if (!options?.skipCloudSync) {
+      runCloudSync(`Thư viện ${updated.bookingCode}`, syncGalleryToCloud(updated));
+    }
   };
 
   const handleMergeCloudGalleries = (incoming: GalleryRecord[]) => {

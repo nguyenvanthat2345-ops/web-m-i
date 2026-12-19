@@ -83,7 +83,7 @@ interface GalleryViewProps {
   bank: BankConfig;
   initialBookingCode?: string;
   initialPin?: string;
-  onUpdateGallery: (updated: GalleryRecord) => void;
+  onUpdateGallery: (updated: GalleryRecord, options?: { skipCloudSync?: boolean }) => void;
 }
 
 export function GalleryView({
@@ -423,7 +423,7 @@ export function GalleryView({
           if (cloudGallery) {
             clearPinFailure();
             setRemoteGallery(cloudGallery);
-            onUpdateGallery(cloudGallery);
+            onUpdateGallery(cloudGallery, { skipCloudSync: true });
             setUnlockedCode(cloudGallery.bookingCode);
             setUnlockedPin(cleanPin);
             return;
@@ -461,7 +461,7 @@ export function GalleryView({
 
   const commitGalleryChange = async (next: GalleryRecord, persistSelectionToCloud = true) => {
     setRemoteGallery(next);
-    onUpdateGallery(next);
+    onUpdateGallery(next, { skipCloudSync: bridgeActive });
     if (persistSelectionToCloud && bridgeActive && unlockedPin) {
       setSyncingSelection(true);
       try {

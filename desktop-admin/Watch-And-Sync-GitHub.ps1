@@ -86,8 +86,11 @@ function Invoke-GitAutoSync {
   }
 
   git add -A
-  # Extra safety: never stage .env files
-  git reset -- .env .env.* 2>$null | Out-Null
+  # Extra safety: never stage .env or .dev.vars files at any folder depth
+  $sensitiveStaged = @(git diff --cached --name-only | Where-Object { $_ -match '(^|/|\\)(\.env(\..+)?|\.dev\.vars)$' })
+  if ($sensitiveStaged.Count -gt 0) {
+    git reset -- $sensitiveStaged 2>$null | Out-Null
+  }
 
   $staged = @(git diff --cached --name-only)
   if ($staged.Count -eq 0) {

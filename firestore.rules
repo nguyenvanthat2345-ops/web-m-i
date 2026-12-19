@@ -226,7 +226,8 @@ service cloud.firestore {
       data.keys().hasOnly([
         'id', 'category', 'categoryLabel', 'name', 'badge', 'duration', 'retouchCount',
         'price', 'isPerStudent', 'minTotal', 'minStudents', 'maxStudents',
-        'includesReels', 'includesFlash', 'description', 'enabled', 'updatedAt'
+        'includesReels', 'includesFlash', 'description', 'enabled',
+        'defaultLocation', 'defaultMapUrl', 'updatedAt'
       ]) &&
       isValidId(data.id) &&
       data.category in ['solo', 'duo_squad', 'school_yearbook', 'sport_action', 'photo_reels'] &&
@@ -244,6 +245,8 @@ service cloud.firestore {
       (!('includesFlash' in data) || data.includesFlash is bool) &&
       data.description is string && data.description.size() <= 300 &&
       (!('enabled' in data) || data.enabled is bool) &&
+      (!('defaultLocation' in data) || (data.defaultLocation is string && data.defaultLocation.size() <= 160)) &&
+      (!('defaultMapUrl' in data) || (data.defaultMapUrl is string && data.defaultMapUrl.size() <= 500)) &&
       data.updatedAt == request.time;
     }
 
@@ -253,18 +256,25 @@ service cloud.firestore {
         'headline', 'bannerText', 'promoCode', 'discountType', 'discountValue', 'minOrder', 'updatedAt'
       ]) &&
       data.keys().hasOnly([
-        'id', 'name', 'enabled', 'startMonthDay', 'endMonthDay',
-        'headline', 'bannerText', 'promoCode', 'discountType', 'discountValue', 'minOrder',
-        'freeAddonId', 'featuredPackageIds', 'heroImage', 'accentSeason', 'updatedAt'
+        'id', 'name', 'shortName', 'enabled', 'startMonthDay', 'endMonthDay',
+        'kicker', 'headline', 'subheadline', 'bannerText', 'seasonalBonusNote',
+        'promoCode', 'promoLabel', 'discountType', 'discountValue', 'minOrder',
+        'freeAddonId', 'featuredPackageIds', 'heroImage',
+        'accentSeason', 'motifLabel', 'bgCanvas', 'bgSurface', 'inkPrimary', 'updatedAt'
       ]) &&
       isValidId(data.id) &&
       data.name is string && data.name.size() >= 1 && data.name.size() <= 80 &&
+      (!('shortName' in data) || (data.shortName is string && data.shortName.size() <= 60)) &&
       data.enabled is bool &&
       data.startMonthDay is string && data.startMonthDay.size() == 5 &&
       data.endMonthDay is string && data.endMonthDay.size() == 5 &&
+      (!('kicker' in data) || (data.kicker is string && data.kicker.size() <= 140)) &&
       data.headline is string && data.headline.size() >= 1 && data.headline.size() <= 160 &&
+      (!('subheadline' in data) || (data.subheadline is string && data.subheadline.size() <= 320)) &&
       data.bannerText is string && data.bannerText.size() >= 1 && data.bannerText.size() <= 200 &&
+      (!('seasonalBonusNote' in data) || (data.seasonalBonusNote is string && data.seasonalBonusNote.size() <= 240)) &&
       data.promoCode is string && data.promoCode.size() <= 32 &&
+      (!('promoLabel' in data) || (data.promoLabel is string && data.promoLabel.size() <= 160)) &&
       data.discountType in ['percent', 'fixed', 'free_addon'] &&
       data.discountValue is number && data.discountValue >= 0 && data.discountValue <= 10000000 &&
       data.minOrder is number && data.minOrder >= 0 && data.minOrder <= 10000000 &&
@@ -272,6 +282,10 @@ service cloud.firestore {
       (!('featuredPackageIds' in data) || (data.featuredPackageIds is list && data.featuredPackageIds.size() <= 10)) &&
       (!('heroImage' in data) || isSafeOptionalUrl(data.heroImage, 500)) &&
       (!('accentSeason' in data) || (data.accentSeason is string && data.accentSeason.size() <= 32)) &&
+      (!('motifLabel' in data) || (data.motifLabel is string && data.motifLabel.size() <= 120)) &&
+      (!('bgCanvas' in data) || (data.bgCanvas is string && data.bgCanvas.size() <= 32)) &&
+      (!('bgSurface' in data) || (data.bgSurface is string && data.bgSurface.size() <= 32)) &&
+      (!('inkPrimary' in data) || (data.inkPrimary is string && data.inkPrimary.size() <= 32)) &&
       data.updatedAt == request.time;
     }
 

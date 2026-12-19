@@ -69,7 +69,8 @@ export async function fetchSystemUpdateStatus(): Promise<SystemUpdateStatus | nu
     headers,
   });
   if (!res.ok) {
-    return null;
+    const errData = (await res.json().catch(() => ({}))) as { error?: string };
+    throw new Error(errData.error || `Không thể kiểm tra cập nhật (HTTP ${res.status}).`);
   }
   return (await res.json()) as SystemUpdateStatus;
 }

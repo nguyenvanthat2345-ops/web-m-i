@@ -456,31 +456,29 @@ export async function fetchPublicStudioData(): Promise<{
     (async () => {
       try {
         const portSnap = await getDocs(query(collection(db, 'portfolio_items'), limit(100)));
-        if (!portSnap.empty) {
-          const list: PortfolioItem[] = [];
-          portSnap.forEach((d) => {
-            const data = d.data();
-            if (isLegacyAiPortfolioItem({ title: data.title, imageUrl: data.imageUrl })) {
-              return;
-            }
-            const url = stripDeletedAiPath(data.imageUrl);
-            if (url) {
-              list.push({
-                id: data.id || d.id,
-                title: data.title,
-                category: data.category,
-                categoryLabel: data.categoryLabel,
-                exif: data.exif || '',
-                location: data.location || '',
-                imageUrl: url,
-                aspect: data.aspect === 'portrait' ? 'portrait' : 'landscape',
-                ...(typeof data.sortOrder === 'number' ? { sortOrder: data.sortOrder } : {}),
-              });
-            }
-          });
-          list.sort((a, b) => (a.sortOrder ?? 9999) - (b.sortOrder ?? 9999));
-          result.portfolio = list;
-        }
+        const list: PortfolioItem[] = [];
+        portSnap.forEach((d) => {
+          const data = d.data();
+          if (isLegacyAiPortfolioItem({ title: data.title, imageUrl: data.imageUrl })) {
+            return;
+          }
+          const url = stripDeletedAiPath(data.imageUrl);
+          if (url) {
+            list.push({
+              id: data.id || d.id,
+              title: data.title,
+              category: data.category,
+              categoryLabel: data.categoryLabel,
+              exif: data.exif || '',
+              location: data.location || '',
+              imageUrl: url,
+              aspect: data.aspect === 'portrait' ? 'portrait' : 'landscape',
+              ...(typeof data.sortOrder === 'number' ? { sortOrder: data.sortOrder } : {}),
+            });
+          }
+        });
+        list.sort((a, b) => (a.sortOrder ?? 9999) - (b.sortOrder ?? 9999));
+        result.portfolio = list;
       } catch (err) {
         console.warn('Portfolio fetch fallback:', err);
       }
@@ -488,25 +486,23 @@ export async function fetchPublicStudioData(): Promise<{
     (async () => {
       try {
         const promoSnap = await getDocs(query(collection(db, 'promo_codes'), limit(100)));
-        if (!promoSnap.empty) {
-          const list: CustomPromoCode[] = [];
-          promoSnap.forEach((d) => {
-            const data = d.data();
-            list.push({
-              id: data.id || d.id,
-              code: data.code,
-              label: data.label,
-              discountType: data.discountType,
-              discountValue: data.discountValue,
-              freeAddonId: data.freeAddonId,
-              minOrder: data.minOrder,
-              enabled: Boolean(data.enabled),
-              expiresAt: data.expiresAt,
-              note: data.note,
-            });
+        const list: CustomPromoCode[] = [];
+        promoSnap.forEach((d) => {
+          const data = d.data();
+          list.push({
+            id: data.id || d.id,
+            code: data.code,
+            label: data.label,
+            discountType: data.discountType,
+            discountValue: data.discountValue,
+            freeAddonId: data.freeAddonId,
+            minOrder: data.minOrder,
+            enabled: Boolean(data.enabled),
+            expiresAt: data.expiresAt,
+            note: data.note,
           });
-          result.customPromos = list;
-        }
+        });
+        result.customPromos = list;
       } catch (err) {
         console.warn('Promos fetch fallback:', err);
       }
@@ -534,6 +530,12 @@ export async function fetchPublicStudioData(): Promise<{
               includesReels: data.includesReels,
               description: data.description,
               enabled: data.enabled !== false,
+              ...(typeof data.defaultLocation === 'string' && data.defaultLocation
+                ? { defaultLocation: data.defaultLocation }
+                : {}),
+              ...(typeof data.defaultMapUrl === 'string' && data.defaultMapUrl
+                ? { defaultMapUrl: data.defaultMapUrl }
+                : {}),
             });
           });
           const merged = PACKAGES.map((p) => remoteById.get(p.id) ?? p);
@@ -558,14 +560,25 @@ export async function fetchPublicStudioData(): Promise<{
             return sanitizeLegacyCampaign({
               ...base,
               name: typeof remote.name === 'string' ? remote.name : base.name,
+              shortName:
+                typeof remote.shortName === 'string' ? remote.shortName : base.shortName,
               enabled: typeof remote.enabled === 'boolean' ? remote.enabled : base.enabled,
               startMonthDay:
                 typeof remote.startMonthDay === 'string' ? remote.startMonthDay : base.startMonthDay,
               endMonthDay:
                 typeof remote.endMonthDay === 'string' ? remote.endMonthDay : base.endMonthDay,
+              kicker: typeof remote.kicker === 'string' ? remote.kicker : base.kicker,
               headline: typeof remote.headline === 'string' ? remote.headline : base.headline,
+              subheadline:
+                typeof remote.subheadline === 'string' ? remote.subheadline : base.subheadline,
               bannerText: typeof remote.bannerText === 'string' ? remote.bannerText : base.bannerText,
+              seasonalBonusNote:
+                typeof remote.seasonalBonusNote === 'string'
+                  ? remote.seasonalBonusNote
+                  : base.seasonalBonusNote,
               promoCode: typeof remote.promoCode === 'string' ? remote.promoCode : base.promoCode,
+              promoLabel:
+                typeof remote.promoLabel === 'string' ? remote.promoLabel : base.promoLabel,
               discountType:
                 remote.discountType === 'percent' ||
                 remote.discountType === 'fixed' ||
@@ -590,6 +603,18 @@ export async function fetchPublicStudioData(): Promise<{
                   typeof remote.accentSeason === 'string'
                     ? remote.accentSeason
                     : base.theme.accentSeason,
+                motifLabel:
+                  typeof remote.motifLabel === 'string'
+                    ? remote.motifLabel
+                    : base.theme.motifLabel,
+                bgCanvas:
+                  typeof remote.bgCanvas === 'string' ? remote.bgCanvas : base.theme.bgCanvas,
+                bgSurface:
+                  typeof remote.bgSurface === 'string' ? remote.bgSurface : base.theme.bgSurface,
+                inkPrimary:
+                  typeof remote.inkPrimary === 'string'
+                    ? remote.inkPrimary
+                    : base.theme.inkPrimary,
               },
             });
           });
@@ -601,19 +626,17 @@ export async function fetchPublicStudioData(): Promise<{
     (async () => {
       try {
         const ovSnap = await getDocs(query(collection(db, 'date_overrides'), limit(100)));
-        if (!ovSnap.empty) {
-          const list: DateOverride[] = [];
-          ovSnap.forEach((d) => {
-            const data = d.data();
-            list.push({
-              date: data.date,
-              mode: data.mode,
-              reason: data.reason || '',
-              enabledSlots: Array.isArray(data.enabledSlots) ? data.enabledSlots : [],
-            });
+        const list: DateOverride[] = [];
+        ovSnap.forEach((d) => {
+          const data = d.data();
+          list.push({
+            date: data.date,
+            mode: data.mode,
+            reason: data.reason || '',
+            enabledSlots: Array.isArray(data.enabledSlots) ? data.enabledSlots : [],
           });
-          result.overrides = list;
-        }
+        });
+        result.overrides = list;
       } catch (err) {
         console.warn('Overrides fetch fallback:', err);
       }
@@ -655,20 +678,18 @@ export async function fetchPublicStudioData(): Promise<{
     (async () => {
       try {
         const slotSnap = await getDocs(query(collection(db, 'booked_slots'), limit(200)));
-        if (!slotSnap.empty) {
-          const slots: BookedSlot[] = [];
-          slotSnap.forEach((d) => {
-            const data = d.data();
-            slots.push({
-              bookingCode: data.bookingCode,
-              date: data.date,
-              slotId: data.slotId,
-              status: data.status,
-              ownerUid: data.ownerUid,
-            });
+        const slots: BookedSlot[] = [];
+        slotSnap.forEach((d) => {
+          const data = d.data();
+          slots.push({
+            bookingCode: data.bookingCode,
+            date: data.date,
+            slotId: data.slotId,
+            status: data.status,
+            ownerUid: data.ownerUid,
           });
-          result.bookedSlots = slots;
-        }
+        });
+        result.bookedSlots = slots;
       } catch (err) {
         console.warn('Booked slots fetch fallback:', err);
       }
@@ -1080,6 +1101,12 @@ export async function syncPackageToCloud(pkg: PhotoPackage): Promise<boolean> {
       ...(pkg.includesReels !== undefined ? { includesReels: pkg.includesReels } : {}),
       description: pkg.description.slice(0, 300),
       enabled: pkg.enabled !== false,
+      ...(pkg.defaultLocation !== undefined
+        ? { defaultLocation: pkg.defaultLocation.slice(0, 160) }
+        : {}),
+      ...(pkg.defaultMapUrl !== undefined
+        ? { defaultMapUrl: pkg.defaultMapUrl.slice(0, 500) }
+        : {}),
       updatedAt: serverTimestamp(),
     });
     return true;
@@ -1106,12 +1133,17 @@ export async function syncCampaignToCloud(campaign: SeasonalCampaign): Promise<b
     await setDoc(doc(db, 'seasonal_campaigns', campaign.id), {
       id: campaign.id,
       name: campaign.name.slice(0, 80),
+      shortName: campaign.shortName.slice(0, 60),
       enabled: campaign.enabled,
       startMonthDay: campaign.startMonthDay.slice(0, 5),
       endMonthDay: campaign.endMonthDay.slice(0, 5),
+      kicker: campaign.kicker.slice(0, 140),
       headline: campaign.headline.slice(0, 160),
+      subheadline: campaign.subheadline.slice(0, 320),
       bannerText: campaign.bannerText.slice(0, 200),
+      seasonalBonusNote: campaign.seasonalBonusNote.slice(0, 240),
       promoCode: campaign.promoCode.slice(0, 32),
+      promoLabel: campaign.promoLabel.slice(0, 160),
       discountType: campaign.discountType,
       discountValue: campaign.discountValue,
       minOrder: campaign.minOrder,
@@ -1121,6 +1153,10 @@ export async function syncCampaignToCloud(campaign: SeasonalCampaign): Promise<b
         ? { heroImage: campaign.heroImage.slice(0, 500) }
         : {}),
       accentSeason: campaign.theme.accentSeason.slice(0, 32),
+      motifLabel: campaign.theme.motifLabel.slice(0, 120),
+      bgCanvas: campaign.theme.bgCanvas.slice(0, 32),
+      bgSurface: campaign.theme.bgSurface.slice(0, 32),
+      inkPrimary: campaign.theme.inkPrimary.slice(0, 32),
       updatedAt: serverTimestamp(),
     });
     return true;
@@ -1282,6 +1318,20 @@ export async function syncBookingToCloud(
   }
 }
 
+function stripEphemeralWorkerSignature(rawUrl: string): string {
+  if (!rawUrl || !rawUrl.includes('/api/drive/file/')) return rawUrl;
+  try {
+    const parsed = new URL(rawUrl);
+    if (!parsed.searchParams.has('sig') && !parsed.searchParams.has('exp')) return rawUrl;
+    parsed.searchParams.delete('bc');
+    parsed.searchParams.delete('exp');
+    parsed.searchParams.delete('sig');
+    return parsed.toString();
+  } catch {
+    return rawUrl;
+  }
+}
+
 export async function syncGalleryToCloud(gallery: GalleryRecord): Promise<boolean> {
   const user = auth.currentUser;
   if (!user || !user.emailVerified || !isVerifiedAdminUser(user)) return false;
@@ -1303,7 +1353,12 @@ export async function syncGalleryToCloud(gallery: GalleryRecord): Promise<boolea
       balanceAmount: gallery.balanceAmount,
       photos: gallery.photos
         .filter((p) => isCloudSyncableUrl(p.previewUrl) || Boolean(p.driveFileId))
-        .slice(0, 500),
+        .slice(0, 500)
+        .map((p) => ({
+          ...p,
+          previewUrl: stripEphemeralWorkerSignature(p.previewUrl),
+          finalUrl: stripEphemeralWorkerSignature(p.finalUrl),
+        })),
       updatedAtIso: gallery.updatedAtIso,
       updatedAt: serverTimestamp(),
     });

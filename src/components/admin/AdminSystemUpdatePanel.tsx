@@ -198,6 +198,16 @@ export function AdminSystemUpdatePanel({
               {checking ? 'Đang kiểm tra...' : 'Kiểm tra bản mới'}
             </button>
 
+            {status && !isSupported && (
+              <a
+                href="http://localhost:3000/?mode=admin"
+                className="inline-flex items-center gap-1.5 whitespace-nowrap rounded-xl bg-season px-4 py-2.5 text-xs font-semibold text-[var(--accent-on)] shadow-xs transition-opacity hover:opacity-90"
+              >
+                <ExternalLink className="h-3.5 w-3.5" />
+                Mở Desktop Admin Local (3000)
+              </a>
+            )}
+
             {isSupported && (
               <button
                 type="button"

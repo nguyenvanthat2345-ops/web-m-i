@@ -122,7 +122,7 @@ interface AdminViewProps {
   onCreateBookingManual: (booking: BookingRecord) => void;
   onUpdateBooking: (updated: BookingRecord) => void;
   onDeleteBooking: (bookingCode: string) => void;
-  onUpdateGallery: (updated: GalleryRecord) => void;
+  onUpdateGallery: (updated: GalleryRecord, options?: { skipCloudSync?: boolean }) => void;
   onMergeCloudGalleries?: (incoming: GalleryRecord[]) => void;
   onPreviewSeasonOnHome: (seasonId: SeasonId) => void;
   onImportFullBackup: (backup: Record<string, unknown>) => boolean;
@@ -351,16 +351,50 @@ export function AdminView({
     if (checkingSystem) return;
     setCheckingSystem(true);
     setUpdateError(null);
+    if (!allowAutoPull) {
+      setUpdateNotice(null);
+    }
     try {
       const data = await fetchSystemUpdateStatus();
       if (data) {
         setSystemStatus(data);
+        if (!allowAutoPull) {
+          const timeStr = new Date().toLocaleTimeString('vi-VN');
+          if (!data.supported) {
+            const curHost = typeof window !== 'undefined' ? window.location.host : 'Cloud';
+            setUpdateError(
+              `Bạn đang mở Admin trên Web Online (${curHost}) nên không quét được file code trên ổ cứng máy tính. Hãy mở bản Local (http://localhost:3000/?mode=admin) hoặc chuyển sang chế độ Local ở icon góc phải dưới màn hình Windows để đồng bộ GitHub.`,
+            );
+          } else if (data.isUpToDate) {
+            setUpdateNotice(
+              `Đã kiểm tra lúc ${timeStr}: Mã nguồn trên máy và GitHub đã đồng bộ mới nhất (0 file chờ đẩy).`,
+            );
+          } else {
+            const parts: string[] = [];
+            if (data.localChangedCount > 0) {
+              parts.push(`${data.localChangedCount} file mới/đã sửa trên máy`);
+            }
+            if (data.aheadCount > 0) {
+              parts.push(`${data.aheadCount} commit chưa push`);
+            }
+            if (data.behindCount > 0) {
+              parts.push(`${data.behindCount} bản cập nhật mới từ GitHub`);
+            }
+            setUpdateNotice(
+              `Đã kiểm tra lúc ${timeStr}: Phát hiện ${parts.join(', ')}. Bấm “Cập nhật & Đồng bộ ngay” để đẩy lên GitHub!`,
+            );
+          }
+        }
         if (allowAutoPull && autoPullEnabled && data.supported && !data.isUpToDate) {
           void triggerSystemUpdateNow();
         }
       }
-    } catch {
-      // Ignore offline check errors
+    } catch (err) {
+      if (!allowAutoPull) {
+        setUpdateError(
+          err instanceof Error ? err.message : 'Không thể kiểm tra trạng thái cập nhật.',
+        );
+      }
     } finally {
       setCheckingSystem(false);
     }

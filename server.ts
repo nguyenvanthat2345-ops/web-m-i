@@ -900,6 +900,8 @@ async function startServer() {
   const isExplicitDev =
     process.env.NODE_ENV === 'development' ||
     process.argv.includes('--dev') ||
+    CLI_MODE === 'admin' ||
+    process.env.VITE_APP_MODE === 'admin' ||
     lifecycle === 'dev' ||
     lifecycle === 'admin';
   const isProduction =
@@ -1588,13 +1590,13 @@ async function startServer() {
   });
 
   // 5. Local Desktop Admin System Status & Two-Way GitHub Sync (Loopback + Admin/Dev Only)
-  async function runGitCommand(args: string[]): Promise<string> {
+  async function runGitCommand(args: string[], trimOutput = true): Promise<string> {
     const { stdout } = await execFileAsync('git', args, {
       cwd: ROOT_DIR,
       timeout: 30_000,
       windowsHide: true,
     });
-    return stdout.trim();
+    return trimOutput ? stdout.trim() : stdout;
   }
 
   const SENSITIVE_GIT_FILE_RE = /(?:^|\/)(?:\.env(?:\..+)?|\.dev\.vars)$/i;
@@ -1606,7 +1608,7 @@ async function startServer() {
       .map((line) => line.trimEnd())
       .filter(Boolean)
       .map((line) => {
-        const rawPath = line.slice(3).trim();
+        const rawPath = line.replace(/^\s*[MADRCU?!]{1,2}\s+/, '').trim();
         const arrowIdx = rawPath.lastIndexOf(' -> ');
         return (arrowIdx >= 0 ? rawPath.slice(arrowIdx + 4) : rawPath).replace(/^"|"$/g, '');
       })
@@ -1668,7 +1670,7 @@ async function startServer() {
       runGitCommand(['log', '-1', '--pretty=%cI', 'HEAD']).catch(() => ''),
       runGitCommand(['rev-parse', '--short', remoteBranch]).catch(() => ''),
       runGitCommand(['log', '-1', '--pretty=%s', remoteBranch]).catch(() => ''),
-      runGitCommand(['status', '--porcelain']).catch(() => ''),
+      runGitCommand(['status', '--porcelain'], false).catch(() => ''),
       runGitCommand(['log', '-5', '--pretty=%h||%s||%cI', 'HEAD']).catch(() => ''),
     ]);
 
@@ -1791,14 +1793,22 @@ async function startServer() {
       const branch = (await runGitCommand(['rev-parse', '--abbrev-ref', 'HEAD'])) || 'main';
       const remoteBranch = branch === 'master' ? 'origin/master' : 'origin/main';
 
-      // Step 1: Detect & commit local file changes (strictly excluding .env secrets)
-      const porcelainBefore = await runGitCommand(['status', '--porcelain']);
+      // Step 1: Detect & commit local file changes (strictly excluding .env / .dev.vars secrets at any depth)
+      const porcelainBefore = await runGitCommand(['status', '--porcelain'], false);
       const changedFiles = parseChangedFilesFromPorcelain(porcelainBefore);
       let committedLocalCount = 0;
 
       if (changedFiles.length > 0) {
         await runGitCommand(['add', '-A']);
-        await runGitCommand(['reset', '--', '.env', '.env.local', '.dev.vars']).catch(() => '');
+        const allStagedRaw = await runGitCommand(['diff', '--cached', '--name-only']);
+        const allStagedList = allStagedRaw
+          .split(/\r?\n/)
+          .map((s) => s.trim())
+          .filter(Boolean);
+        const sensitiveStaged = allStagedList.filter((s) => SENSITIVE_GIT_FILE_RE.test(s));
+        if (sensitiveStaged.length > 0) {
+          await runGitCommand(['reset', '--', ...sensitiveStaged]).catch(() => '');
+        }
         const stagedRaw = await runGitCommand(['diff', '--cached', '--name-only']);
         const stagedFiles = stagedRaw
           .split(/\r?\n/)

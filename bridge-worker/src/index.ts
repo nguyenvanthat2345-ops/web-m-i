@@ -1199,6 +1199,7 @@ async function handleGalleryUnlock(request: Request, env: WorkerEnv): Promise<Re
   );
 
   // Strip raw Drive folder IDs/URLs from customer gallery response to prevent scraping
+  // (preserve them when the verified Studio Admin unlocks a gallery so Admin state is never truncated)
   const safeGallery = {
     bookingCode: gallery.bookingCode ?? bookingCode,
     ownerUid: gallery.ownerUid,
@@ -1211,6 +1212,16 @@ async function handleGalleryUnlock(request: Request, env: WorkerEnv): Promise<Re
     updatedAtIso: gallery.updatedAtIso,
     photos: signedPhotos,
     ...(previewCryptoKey ? { previewCryptoKey } : {}),
+    ...(isOwnerAdmin
+      ? {
+          pin: typeof gallery.pin === 'string' ? gallery.pin : '',
+          driveFolderUrl: typeof gallery.driveFolderUrl === 'string' ? gallery.driveFolderUrl : '',
+          rootFolderId: typeof gallery.rootFolderId === 'string' ? gallery.rootFolderId : undefined,
+          rawFolderId: typeof gallery.rawFolderId === 'string' ? gallery.rawFolderId : undefined,
+          retouchFolderId:
+            typeof gallery.retouchFolderId === 'string' ? gallery.retouchFolderId : undefined,
+        }
+      : {}),
   };
 
   return jsonResponse(request, env, { ok: true, gallery: safeGallery });
@@ -1554,7 +1565,13 @@ async function handleTrackBooking(request: Request, env: WorkerEnv): Promise<Res
           : typeof gallery?.pin === 'string'
             ? gallery.pin
             : '',
-      hasDriveFolder: Boolean(booking.driveFolderId || gallery?.driveFolderId),
+      hasDriveFolder: Boolean(
+        booking.rootFolderId ||
+          booking.driveFolderUrl ||
+          gallery?.rootFolderId ||
+          gallery?.driveFolderUrl ||
+          (Array.isArray(gallery?.photos) && gallery.photos.length > 0),
+      ),
       selectionLocked: Boolean(gallery?.selectionLocked),
       balancePaid: Boolean(gallery?.balancePaid),
     },

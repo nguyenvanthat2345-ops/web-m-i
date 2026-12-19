@@ -164,7 +164,7 @@ export function BookingSection({
   const [notes, setNotes] = useState('');
   const [allowPortfolio, setAllowPortfolio] = useState(true);
   const [acceptedTerms, setAcceptedTerms] = useState(false);
-  const [paymentMethod, setPaymentMethod] = useState<'vietqr' | 'zalo_hold'>('vietqr');
+  const paymentMethod = 'vietqr' as const;
   const [formError, setFormError] = useState<string | null>(null);
   const [aiPrefillNotice, setAiPrefillNotice] = useState<string | null>(null);
 
@@ -1318,38 +1318,14 @@ export function BookingSection({
                 />
               </div>
 
-              {/* Payment method choice (Student-friendly!) */}
+              {/* Single Payment Method: VietQR */}
               <div className="mt-5">
-                <p className="text-xs font-medium text-ink-secondary">Hình thức xác nhận cọc:</p>
-                <div className="mt-2 grid grid-cols-1 gap-3 sm:grid-cols-2">
-                  <button
-                    type="button"
-                    onClick={() => setPaymentMethod('vietqr')}
-                    className={`rounded-xl border p-3.5 text-left transition-colors ${
-                      paymentMethod === 'vietqr'
-                        ? 'border-season bg-season-soft text-ink'
-                        : 'border-hairline bg-canvas text-ink-secondary'
-                    }`}
-                  >
-                    <p className="text-sm font-semibold text-ink">Quét VietQR ngay (Khuyên dùng)</p>
-                    <p className="mt-0.5 text-xs text-ink-muted">
-                      Sinh mã QR tự động, khóa lịch ngay và tải PDF thỏa thuận.
-                    </p>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setPaymentMethod('zalo_hold')}
-                    className={`rounded-xl border p-3.5 text-left transition-colors ${
-                      paymentMethod === 'zalo_hold'
-                        ? 'border-season bg-season-soft text-ink'
-                        : 'border-hairline bg-canvas text-ink-secondary'
-                    }`}
-                  >
-                    <p className="text-sm font-semibold text-ink">Nhờ người thân chuyển / Zalo</p>
-                    <p className="mt-0.5 text-xs text-ink-muted">
-                      Dành cho bạn chưa có app ngân hàng · Giữ tạm lịch &amp; gửi mã qua Zalo.
-                    </p>
-                  </button>
+                <p className="text-xs font-medium text-ink-secondary">Hình thức thanh toán cọc:</p>
+                <div className="mt-2 rounded-xl border border-season bg-season-soft p-3.5 text-left text-ink">
+                  <p className="text-sm font-semibold text-ink">Thanh toán QR (VietQR)</p>
+                  <p className="mt-0.5 text-xs text-ink-muted">
+                    Sinh mã QR tự động, khóa lịch ngay và tải PDF thỏa thuận.
+                  </p>
                 </div>
               </div>
 

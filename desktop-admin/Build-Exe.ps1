@@ -1,4 +1,4 @@
-param(
+﻿param(
     [string]$ScriptDir = $PSScriptRoot,
     [string]$OutDir = ''
 )
@@ -62,6 +62,7 @@ using System.Windows.Forms;
 internal static class Program
 {
     private const string LocalAdminUrl = "http://localhost:3000/?mode=admin";
+    private const string LocalHealthUrl = "http://127.0.0.1:3000/api/health";
     private const string MutexName = "NostaldernAdminStudio_Tray_Mutex_v2";
     private const string QuitEventName = "NostaldernAdminStudio_Quit_Event_v2";
 
@@ -104,9 +105,18 @@ internal static class Program
             Directory.CreateDirectory(_dataDir);
             _configPath = Path.Combine(_dataDir, "config.txt");
             _logPath = Path.Combine(_dataDir, "admin-server.log");
-            _projectRootDir = DetectProjectRoot(_exeDir);
+            string detectedRoot = DetectProjectRoot(_exeDir);
 
             LoadConfig();
+            if (!string.IsNullOrEmpty(detectedRoot))
+            {
+                _projectRootDir = detectedRoot;
+            }
+            else if (!string.IsNullOrEmpty(_projectRootDir) &&
+                     !File.Exists(Path.Combine(_projectRootDir, "package.json")))
+            {
+                _projectRootDir = "";
+            }
 
             bool trayOnly = false;
             bool stopMode = false;
@@ -318,6 +328,7 @@ internal static class Program
                 string key = line.Substring(0, idx).Trim().ToUpperInvariant();
                 string val = line.Substring(idx + 1).Trim();
                 if (key == "MODE" && (val == "cloud" || val == "local")) _mode = val;
+                if (key == "PROJECT_ROOT" && !string.IsNullOrEmpty(val) && Directory.Exists(val)) _projectRootDir = val;
                 if (key == "CLOUD_URL") _cloudUrl = NormalizeBaseUrl(val);
                 if (key == "GITHUB_REPO") _githubRepo = NormalizeGitHubRepo(val);
                 if (key == "GITHUB_BRANCH" && !string.IsNullOrEmpty(val)) _githubBranch = val;
@@ -336,6 +347,7 @@ internal static class Program
             string content =
                 "# Nostaldern Admin Studio Windows Config\r\n" +
                 "MODE=" + _mode + "\r\n" +
+                "PROJECT_ROOT=" + (_projectRootDir ?? "") + "\r\n" +
                 "CLOUD_URL=" + _cloudUrl + "\r\n" +
                 "GITHUB_REPO=" + _githubRepo + "\r\n" +
                 "GITHUB_BRANCH=" + (string.IsNullOrEmpty(_githubBranch) ? "main" : _githubBranch) + "\r\n" +
@@ -773,6 +785,26 @@ internal static class Program
                 string tempExtract = "";
                 try
                 {
+                    // Never overwrite uncommitted local source changes when .git exists
+                    string gitHeadSha = "";
+                    bool hasDirtyGit = false;
+                    if (!string.IsNullOrEmpty(_projectRootDir) &&
+                        Directory.Exists(Path.Combine(_projectRootDir, ".git")))
+                    {
+                        ReadLocalGitState(_projectRootDir, out gitHeadSha, out hasDirtyGit);
+                        if (!string.IsNullOrEmpty(gitHeadSha))
+                        {
+                            _installedSha = gitHeadSha;
+                        }
+                        if (hasDirtyGit)
+                        {
+                            setProgress("Co file code moi tren may chua push — bo qua tai ZIP de bao ve code!", 100);
+                            Thread.Sleep(manualTrigger ? 1500 : 450);
+                            closeForm();
+                            return;
+                        }
+                    }
+
                     string branch = string.IsNullOrEmpty(_githubBranch) ? "main" : _githubBranch;
                     string latestSha = FetchLatestCommitSha(_githubRepo, branch, _githubToken);
                     if (Interlocked.CompareExchange(ref cancelled, 0, 0) != 0) return;
@@ -928,7 +960,7 @@ internal static class Program
         };
         HashSet<string> protectedFiles = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
         {
-            ".env", ".env.local", ".env.production", "NostaldernAdmin.exe"
+            ".env", ".env.local", ".env.production", ".dev.vars", "NostaldernAdmin.exe"
         };
 
         foreach (string dirPath in Directory.GetDirectories(srcRoot, "*", SearchOption.AllDirectories))
@@ -979,6 +1011,45 @@ internal static class Program
         {
             return "";
         }
+    }
+
+    private static void ReadLocalGitState(string workingDir, out string headSha, out bool hasDirtyFiles)
+    {
+        headSha = "";
+        hasDirtyFiles = false;
+        try
+        {
+            ProcessStartInfo psiHead = new ProcessStartInfo("git", "rev-parse HEAD");
+            psiHead.WorkingDirectory = workingDir;
+            psiHead.CreateNoWindow = true;
+            psiHead.UseShellExecute = false;
+            psiHead.RedirectStandardOutput = true;
+            using (Process p = Process.Start(psiHead))
+            {
+                if (p != null)
+                {
+                    string outStr = p.StandardOutput.ReadToEnd().Trim();
+                    p.WaitForExit(4000);
+                    if (p.ExitCode == 0 && outStr.Length >= 7) headSha = outStr;
+                }
+            }
+
+            ProcessStartInfo psiStatus = new ProcessStartInfo("git", "status --porcelain");
+            psiStatus.WorkingDirectory = workingDir;
+            psiStatus.CreateNoWindow = true;
+            psiStatus.UseShellExecute = false;
+            psiStatus.RedirectStandardOutput = true;
+            using (Process p2 = Process.Start(psiStatus))
+            {
+                if (p2 != null)
+                {
+                    string statusOut = p2.StandardOutput.ReadToEnd().Trim();
+                    p2.WaitForExit(4000);
+                    if (p2.ExitCode == 0 && !string.IsNullOrEmpty(statusOut)) hasDirtyFiles = true;
+                }
+            }
+        }
+        catch { }
     }
 
     private static void RunHiddenCommand(string workingDir, string command)
@@ -1475,7 +1546,7 @@ internal static class Program
 
     private static bool EnsureLocalServerRunning(bool showErrorDialog)
     {
-        if (IsServerReady(LocalAdminUrl)) return true;
+        if (IsServerReady(LocalHealthUrl)) return true;
 
         if (string.IsNullOrEmpty(_projectRootDir))
         {
@@ -1519,7 +1590,7 @@ internal static class Program
         for (int i = 0; i < 60; i++)
         {
             Thread.Sleep(500);
-            if (IsServerReady(LocalAdminUrl)) return true;
+            if (IsServerReady(LocalHealthUrl)) return true;
             if (_serverProc != null && _serverProc.HasExited) break;
         }
 
@@ -1567,8 +1638,8 @@ internal static class Program
         {
             HttpWebRequest req = (HttpWebRequest)WebRequest.Create(url);
             req.Method = "GET";
-            req.Timeout = 600;
-            req.ReadWriteTimeout = 600;
+            req.Timeout = 1500;
+            req.ReadWriteTimeout = 1500;
             using (HttpWebResponse res = (HttpWebResponse)req.GetResponse())
             {
                 int code = (int)res.StatusCode;
