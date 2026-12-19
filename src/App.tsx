@@ -9,7 +9,7 @@ import {
   Sparkles,
   WifiOff,
 } from 'lucide-react';
-import { lazy, Suspense, useEffect, useMemo, useState } from 'react';
+import { lazy, Suspense, useEffect, useMemo, useRef, useState } from 'react';
 import { BookingSection } from './components/BookingSection';
 import { CustomerAiWidget } from './components/CustomerAiWidget';
 import { AppRoute, Navbar } from './components/Navbar';
@@ -337,15 +337,23 @@ export default function App() {
 
   const runCloudSync = (label: string, op: Promise<unknown>) => {
     void op
-      .then(() => {
+      .then((res) => {
+        if (res === false) {
+          setCloudSyncError(
+            `Chưa đồng bộ được "${label}" lên web khách vì bạn chưa đăng nhập tài khoản Google Admin trên cửa sổ này. Thay đổi hiện mới lưu trên máy cục bộ.`,
+          );
+          return;
+        }
         setCloudSyncError((prev) => (prev && prev.includes(label) ? null : prev));
       })
       .catch((err) => {
         const raw = err instanceof Error ? err.message : String(err || '');
         const shortMsg = raw.includes('permission-denied')
-          ? 'không đủ quyền Firestore (hãy đăng nhập đúng tài khoản Google Admin)'
+          ? 'không đủ quyền Firestore (hãy đăng nhập đúng tài khoản Google Admin và deploy firestore.rules mới)'
           : 'mất kết nối hoặc dữ liệu bị từ chối bởi Firestore';
-        setCloudSyncError(`Chưa đồng bộ được "${label}" lên Cloud: ${shortMsg}. Thay đổi hiện mới lưu cục bộ trên máy này.`);
+        setCloudSyncError(
+          `Chưa đồng bộ được "${label}" lên Cloud: ${shortMsg}. Thay đổi hiện mới lưu cục bộ trên máy này.`,
+        );
       });
   };
 
@@ -355,10 +363,18 @@ export default function App() {
     runCloudSync('Cài đặt Studio', syncStudioSettingsToCloud(next));
   };
 
+  const siteSyncTimerRef = useRef<number | null>(null);
+
   const handleUpdateSiteContent = (next: SiteContent) => {
     setSiteContent(next);
     persistLocalState({ siteContent: next });
-    runCloudSync('Nội dung Website', syncSiteContentToCloud(next));
+    if (siteSyncTimerRef.current !== null) {
+      window.clearTimeout(siteSyncTimerRef.current);
+    }
+    siteSyncTimerRef.current = window.setTimeout(() => {
+      siteSyncTimerRef.current = null;
+      runCloudSync('Nội dung Website', syncSiteContentToCloud(next));
+    }, 350);
   };
 
   const handleAddPortfolioItem = (item: PortfolioItem) => {
