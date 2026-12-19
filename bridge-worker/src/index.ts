@@ -1662,7 +1662,11 @@ async function handleTrackBooking(request: Request, env: WorkerEnv): Promise<Res
   }
 
   const trackLockKey = `booking-track:${ip}:${bookingCode}`;
-  const lockRemaining = edgeLimiter.getLockoutRemainingSec(trackLockKey);
+  const trackGlobalLockKey = `booking-track-code:${bookingCode}`;
+  const lockRemaining = Math.max(
+    edgeLimiter.getLockoutRemainingSec(trackLockKey),
+    edgeLimiter.getLockoutRemainingSec(trackGlobalLockKey),
+  );
   if (lockRemaining > 0) {
     return jsonResponse(
       request,
@@ -1678,21 +1682,12 @@ async function handleTrackBooking(request: Request, env: WorkerEnv): Promise<Res
   }
 
   const booking = await getFirestoreDoc(env, 'bookings', bookingCode);
-  if (!booking) {
-    edgeLimiter.recordFailure(trackLockKey, GALLERY_PIN_LOCKOUT_TIERS);
-    return jsonResponse(
-      request,
-      env,
-      { ok: false, error: 'Không tìm thấy đơn hàng hoặc 4 số cuối SĐT chưa khớp.' },
-      404,
-    );
-  }
-
   const storedPhoneDigits =
-    typeof booking.customerPhone === 'string' ? booking.customerPhone.replace(/\D/g, '') : '';
+    typeof booking?.customerPhone === 'string' ? booking.customerPhone.replace(/\D/g, '') : '';
   const storedLast4 = storedPhoneDigits.slice(-4);
-  if (storedLast4.length !== 4 || !timingSafeEqualStr(last4Phone, storedLast4)) {
+  if (!booking || storedLast4.length !== 4 || !timingSafeEqualStr(last4Phone, storedLast4)) {
     edgeLimiter.recordFailure(trackLockKey, GALLERY_PIN_LOCKOUT_TIERS);
+    edgeLimiter.recordFailure(trackGlobalLockKey, GALLERY_CODE_GLOBAL_LOCKOUT_TIERS);
     return jsonResponse(
       request,
       env,
@@ -1702,13 +1697,20 @@ async function handleTrackBooking(request: Request, env: WorkerEnv): Promise<Res
   }
 
   edgeLimiter.clearFailures(trackLockKey);
+  edgeLimiter.clearFailures(trackGlobalLockKey);
   const gallery = await getFirestoreDoc(env, 'galleries', bookingCode);
+
+  // Mask customerName slightly to avoid exposing full PII on unauthenticated tracker lookups
+  const rawName = typeof booking.customerName === 'string' ? booking.customerName.trim() : '';
+  const nameParts = rawName.split(/\s+/).filter(Boolean);
+  const maskedName =
+    nameParts.length > 1 ? `${nameParts[0]} *** ${nameParts[nameParts.length - 1]}` : rawName;
 
   return jsonResponse(request, env, {
     ok: true,
     booking: {
       bookingCode,
-      customerName: typeof booking.customerName === 'string' ? booking.customerName : '',
+      customerName: maskedName,
       packageName: typeof booking.packageName === 'string' ? booking.packageName : '',
       date: typeof booking.date === 'string' ? booking.date : '',
       slotId: typeof booking.slotId === 'string' ? booking.slotId : '',
@@ -1718,12 +1720,8 @@ async function handleTrackBooking(request: Request, env: WorkerEnv): Promise<Res
       totalAmount: Number(booking.totalAmount) || 0,
       depositAmount: Number(booking.depositAmount) || 0,
       paidAmount: Number(booking.paidAmount) || 0,
-      galleryPin:
-        typeof booking.galleryPin === 'string'
-          ? booking.galleryPin
-          : typeof gallery?.pin === 'string'
-            ? gallery.pin
-            : '',
+      // Never expose plaintext gallery PIN on unauthenticated track endpoint
+      galleryPin: '',
       hasDriveFolder: Boolean(
         booking.rootFolderId ||
           booking.driveFolderUrl ||
@@ -1734,6 +1732,160 @@ async function handleTrackBooking(request: Request, env: WorkerEnv): Promise<Res
       selectionLocked: Boolean(gallery?.selectionLocked),
       balancePaid: Boolean(gallery?.balancePaid),
     },
+  });
+}
+
+async function handlePublicCreateBooking(request: Request, env: WorkerEnv): Promise<Response> {
+  const ip = getClientIp(request);
+  const rate = edgeLimiter.checkRate(`booking-create:${ip}`, 10, 10 * 60_000);
+  if (!rate.allowed) {
+    return jsonResponse(
+      request,
+      env,
+      { ok: false, error: 'Bạn thao tác đặt lịch quá nhanh. Vui lòng thử lại sau ít phút.' },
+      429,
+      { 'Retry-After': String(rate.retryAfterSec) },
+    );
+  }
+
+  let body: Record<string, unknown>;
+  try {
+    body = stripDangerousKeys((await request.json()) as Record<string, unknown>);
+  } catch {
+    return jsonResponse(request, env, { ok: false, error: 'Invalid JSON body' }, 400);
+  }
+
+  const bookingCode = normalizeBookingCode(body.bookingCode);
+  const customerName = typeof body.customerName === 'string' ? body.customerName.trim().slice(0, 100) : '';
+  const customerPhone = typeof body.customerPhone === 'string' ? body.customerPhone.trim().slice(0, 24) : '';
+  const location = typeof body.location === 'string' ? body.location.trim().slice(0, 200) : '';
+  const date = typeof body.date === 'string' ? body.date.trim() : '';
+  const slotId =
+    body.slotId === 'morning' || body.slotId === 'afternoon' || body.slotId === 'evening'
+      ? body.slotId
+      : '';
+  const packageId = typeof body.packageId === 'string' ? body.packageId.trim().slice(0, 64) : '';
+  const packageName = typeof body.packageName === 'string' ? body.packageName.trim().slice(0, 100) : '';
+  const galleryPin = typeof body.galleryPin === 'string' ? body.galleryPin.trim() : '';
+  const totalAmount = Math.round(Number(body.totalAmount) || 0);
+  const depositAmount = Math.round(Number(body.depositAmount) || 0);
+  const discountAmount = Math.max(0, Math.round(Number(body.discountAmount) || 0));
+  const retouchQuota = Math.max(0, Math.min(200, Math.round(Number(body.retouchQuota) || 5)));
+  const peopleCount = Math.max(1, Math.min(100, Math.round(Number(body.peopleCount) || 1)));
+
+  if (
+    !isValidBookingCode(bookingCode) ||
+    customerName.length < 2 ||
+    customerPhone.replace(/\D/g, '').length < 8 ||
+    location.length < 2 ||
+    !/^\d{4}-\d{2}-\d{2}$/.test(date) ||
+    !slotId ||
+    !packageId ||
+    !packageName ||
+    !/^\d{4}$/.test(galleryPin) ||
+    totalAmount < 30000 ||
+    depositAmount < 20000 ||
+    depositAmount > totalAmount
+  ) {
+    return jsonResponse(
+      request,
+      env,
+      { ok: false, error: 'Thông tin đơn đặt lịch không hợp lệ hoặc chưa đầy đủ.' },
+      400,
+    );
+  }
+
+  // Prevent overwriting an already-existing booking code
+  const existingBooking = await getFirestoreDoc(env, 'bookings', bookingCode).catch(() => null);
+  if (existingBooking) {
+    return jsonResponse(
+      request,
+      env,
+      { ok: false, error: 'Mã đơn này đã tồn tại trên hệ thống, vui lòng gửi lại đơn mới.' },
+      409,
+    );
+  }
+
+  // Check slot availability: block confirmed bookings and fresh (<30 min) pending holds
+  const slotKey = `${date}_${slotId}`;
+  const existingSlot = await getFirestoreDoc(env, 'booked_slots', slotKey).catch(() => null);
+  if (existingSlot && existingSlot.status !== 'cancelled') {
+    const isPending = existingSlot.status === 'pending';
+    const createdMs =
+      typeof existingSlot.createdAt === 'string' ? Date.parse(existingSlot.createdAt) : NaN;
+    const isExpiredPending =
+      isPending && Number.isFinite(createdMs) && Date.now() - createdMs > 30 * 60_000;
+    if (!isExpiredPending) {
+      return jsonResponse(
+        request,
+        env,
+        {
+          ok: false,
+          error: 'Ca chụp này vừa có bạn khác giữ lịch. Vui lòng chọn ca hoặc ngày khác.',
+        },
+        409,
+      );
+    }
+  }
+
+  const now = new Date();
+  const ownerUid =
+    typeof body.ownerUid === 'string' && body.ownerUid.trim().length > 0
+      ? body.ownerUid.trim().slice(0, 128)
+      : 'guest-web';
+
+  await patchFirestoreDoc(
+    env,
+    'bookings',
+    bookingCode,
+    {
+      bookingCode,
+      ownerUid,
+      customerName,
+      customerPhone,
+      location,
+      date,
+      slotId,
+      packageId,
+      packageName,
+      addonIds: Array.isArray(body.addonIds)
+        ? body.addonIds.filter((s): s is string => typeof s === 'string').slice(0, 20)
+        : [],
+      promoCode: typeof body.promoCode === 'string' ? body.promoCode.trim().slice(0, 32) : '',
+      discountAmount,
+      seasonId: typeof body.seasonId === 'string' ? body.seasonId.trim().slice(0, 40) : 'default',
+      peopleCount,
+      notes: typeof body.notes === 'string' ? body.notes.trim().slice(0, 500) : '',
+      paymentMethod: 'vietqr',
+      bankRef: '',
+      totalAmount,
+      depositAmount,
+      paidAmount: 0,
+      status: 'pending',
+      allowPortfolio: Boolean(body.allowPortfolio),
+      galleryPin,
+      retouchQuota,
+      adminNotified: false,
+      createdAt: now,
+      updatedAt: now,
+    },
+    { exists: false },
+  );
+
+  await patchFirestoreDoc(env, 'booked_slots', slotKey, {
+    bookingCode,
+    date,
+    slotId,
+    status: 'pending',
+    ownerUid,
+    createdAt: now,
+  }).catch(() => {});
+
+  return jsonResponse(request, env, {
+    ok: true,
+    bookingCode,
+    status: 'pending',
+    slotKey,
   });
 }
 
@@ -1771,7 +1923,12 @@ export default {
       }
 
       if (request.method === 'GET' && path.startsWith('/api/drive/file/')) {
-        const fileId = decodeURIComponent(path.slice('/api/drive/file/'.length));
+        let fileId = '';
+        try {
+          fileId = decodeURIComponent(path.slice('/api/drive/file/'.length));
+        } catch {
+          return jsonResponse(request, env, { ok: false, error: 'Malformed fileId' }, 400);
+        }
         return await handleStreamDriveFile(request, env, fileId);
       }
 
@@ -1780,8 +1937,17 @@ export default {
       }
 
       if (request.method === 'GET' && path.startsWith('/api/booking/status/')) {
-        const code = decodeURIComponent(path.slice('/api/booking/status/'.length));
+        let code = '';
+        try {
+          code = decodeURIComponent(path.slice('/api/booking/status/'.length));
+        } catch {
+          return jsonResponse(request, env, { ok: false, error: 'Malformed bookingCode' }, 400);
+        }
         return await handleBookingStatus(request, env, code);
+      }
+
+      if (request.method === 'POST' && path === '/api/booking/create') {
+        return await handlePublicCreateBooking(request, env);
       }
 
       if (request.method === 'POST' && path === '/api/booking/track') {
@@ -1809,7 +1975,8 @@ export default {
       }
 
       return jsonResponse(request, env, { ok: false, error: 'Route not found' }, 404);
-    } catch {
+    } catch (err) {
+      console.error('Worker unhandled error:', err instanceof Error ? err.message : 'Unknown error');
       return jsonResponse(
         request,
         env,
@@ -1843,7 +2010,7 @@ export default {
           'User-Agent': 'nostaldern-keepalive/1.0',
           'Cache-Control': 'no-cache',
         },
-        signal: AbortSignal.timeout(15_000),
+        signal: AbortSignal.timeout(28_000),
       }).catch(() => undefined),
     );
   },
