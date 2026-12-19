@@ -472,13 +472,23 @@ export default function App() {
     runCloudSync('Dịch vụ Add-on', syncAddonsToCloud(next));
   };
 
+  const campaignSyncTimersRef = useRef<Map<string, number>>(new Map());
+
   const handleUpdateCampaign = (next: SeasonalCampaign) => {
     setCampaigns((prev) => {
       const updated = prev.map((c) => (c.id === next.id ? next : c));
       persistLocalState({ campaigns: updated });
       return updated;
     });
-    runCloudSync(`Chiến dịch ${next.name}`, syncCampaignToCloud(next));
+    const prevTimer = campaignSyncTimersRef.current.get(next.id);
+    if (prevTimer !== undefined) {
+      window.clearTimeout(prevTimer);
+    }
+    const timer = window.setTimeout(() => {
+      campaignSyncTimersRef.current.delete(next.id);
+      runCloudSync(`Chiến dịch ${next.name}`, syncCampaignToCloud(next));
+    }, 350);
+    campaignSyncTimersRef.current.set(next.id, timer);
   };
 
   const handleUpsertOverride = (ov: DateOverride) => {
