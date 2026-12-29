@@ -39,7 +39,7 @@ import {
   renderRetouchedImageToCanvas,
   RETOUCH_PRESETS,
 } from '../../utils/photoRetouchCanvas';
-import { formatVnd } from '../../utils/studioLogic';
+import { formatVnd, getTodayVnIso } from '../../utils/studioLogic';
 import { AdminSectionId } from './AdminOverviewPanel';
 
 interface AdminAiStudioPanelProps {
@@ -114,6 +114,8 @@ export function AdminAiStudioPanel({
   // --- Admin Copilot state ---
   const [copilotDraft, setCopilotDraft] = useState('');
   const [copilotLoading, setCopilotLoading] = useState(false);
+  const [executedActionKeys, setExecutedActionKeys] = useState<Record<string, string>>({});
+  const [executingActionKeys, setExecutingActionKeys] = useState<Record<string, boolean>>({});
   const [copilotMessages, setCopilotMessages] = useState<AiChatMessage[]>([
     {
       id: 'admin_welcome',
@@ -141,29 +143,43 @@ export function AdminAiStudioPanel({
 
   const loadedImgRef = useRef<HTMLImageElement | null>(null);
   const previewCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const sourcePhotoUrlRef = useRef<string | null>(null);
+  sourcePhotoUrlRef.current = sourcePhotoUrl;
+
+  useEffect(() => {
+    return () => {
+      const url = sourcePhotoUrlRef.current;
+      if (url && url.startsWith('blob:')) {
+        URL.revokeObjectURL(url);
+      }
+    };
+  }, []);
 
   useEffect(() => {
     const el = copilotListRef.current;
     if (el) el.scrollTop = el.scrollHeight;
   }, [copilotMessages.length, copilotLoading]);
 
-  // Re-render retouched canvas whenever image or adjustments change
+  // Re-render retouched canvas whenever image, adjustments, or active subTab changes
   useEffect(() => {
+    if (subTab !== 'retouch') return;
     const img = loadedImgRef.current;
     const canvas = previewCanvasRef.current;
     if (!img || !canvas || !sourcePhotoUrl) return;
     renderRetouchedImageToCanvas(img, canvas, adjustments, 1280);
-  }, [sourcePhotoUrl, adjustments]);
+  }, [sourcePhotoUrl, adjustments, subTab]);
 
   const adminContext = useMemo(() => {
-    const pendingBookings = bookings.filter((b) => b.status === 'pending');
-    const totalRevenue = bookings.reduce((sum, b) => sum + b.totalAmount, 0);
-    const totalPaid = bookings.reduce((sum, b) => sum + b.paidAmount, 0);
+    const activeBookings = bookings.filter((b) => b.status !== 'cancelled');
+    const pendingBookings = activeBookings.filter((b) => b.status === 'pending');
+    const totalRevenue = activeBookings.reduce((sum, b) => sum + b.totalAmount, 0);
+    const totalPaid = activeBookings.reduce((sum, b) => sum + b.paidAmount, 0);
     return {
-      todayIso: new Date().toISOString().slice(0, 10),
+      todayIso: getTodayVnIso(),
       brandName,
       metrics: {
-        totalBookings: bookings.length,
+        totalBookings: activeBookings.length,
+        cancelledBookingsCount: bookings.length - activeBookings.length,
         pendingDepositCount: pendingBookings.length,
         totalRevenueVnd: totalRevenue,
         totalPaidVnd: totalPaid,
@@ -332,8 +348,28 @@ export function AdminAiStudioPanel({
     }
   };
 
+  const handleConfirmAdminAction = async (actionKey: string, action: AiAgentAction) => {
+    if (executedActionKeys[actionKey] || executingActionKeys[actionKey]) return;
+    setExecutingActionKeys((prev) => ({ ...prev, [actionKey]: true }));
+    try {
+      const logs = await executeAdminActions([action]);
+      const resultLog = logs.join(' · ') || `Đã thực thi: ${action.label}`;
+      setExecutedActionKeys((prev) => ({ ...prev, [actionKey]: resultLog }));
+    } catch (err) {
+      const errMsg = err instanceof Error ? err.message : 'Thực thi thất bại';
+      setExecutedActionKeys((prev) => ({ ...prev, [actionKey]: `Lỗi: ${errMsg}` }));
+    } finally {
+      setExecutingActionKeys((prev) => {
+        const next = { ...prev };
+        delete next[actionKey];
+        return next;
+      });
+    }
+  };
+
   const handlePhotoUpload = async (e: ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
+    e.target.value = '';
     if (!file) return;
     setRetouchError(null);
     setRetouchResult(null);
@@ -503,7 +539,7 @@ export function AdminAiStudioPanel({
                         isUser
                           ? 'bg-season text-[var(--accent-on)]'
                           : msg.isError
-                            ? 'border border-amber-300 bg-amber-50 text-amber-950'
+                            ? 'border border-amber-300 bg-amber-50 text-amber-950 dark:border-amber-700/60 dark:bg-amber-950/40 dark:text-amber-200'
                             : 'border border-hairline bg-canvas text-ink'
                       }`}
                     >
@@ -511,27 +547,45 @@ export function AdminAiStudioPanel({
                     </div>
                     {msg.actions && msg.actions.length > 0 && (
                       <div className="mt-1.5 flex flex-wrap gap-2">
-                        {msg.actions.map((act, idx) =>
-                          act.type === 'switch_admin_tab' ? (
-                            <span
-                              key={`${msg.id}_a_${idx}`}
-                              className="inline-flex items-center gap-1 font-mono-num text-xs font-semibold text-season"
-                            >
-                              <ArrowUpRight className="h-3.5 w-3.5" />
-                              {act.label}
-                            </span>
-                          ) : (
+                        {msg.actions.map((act, idx) => {
+                          const actionKey = `${msg.id}_a_${idx}`;
+                          const executedLog = executedActionKeys[actionKey];
+                          const isExecuting = Boolean(executingActionKeys[actionKey]);
+                          if (act.type === 'switch_admin_tab') {
+                            return (
+                              <span
+                                key={actionKey}
+                                className="inline-flex items-center gap-1 font-mono-num text-xs font-semibold text-season"
+                              >
+                                <ArrowUpRight className="h-3.5 w-3.5" />
+                                {act.label}
+                              </span>
+                            );
+                          }
+                          if (executedLog) {
+                            return (
+                              <span
+                                key={actionKey}
+                                className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-300 bg-emerald-50 px-2.5 py-1 text-xs font-semibold text-emerald-900 dark:border-emerald-700/60 dark:bg-emerald-950/40 dark:text-emerald-300"
+                              >
+                                <Check className="h-3.5 w-3.5 shrink-0 text-emerald-700 dark:text-emerald-400" />
+                                {executedLog}
+                              </span>
+                            );
+                          }
+                          return (
                             <button
-                              key={`${msg.id}_a_${idx}`}
+                              key={actionKey}
                               type="button"
-                              onClick={() => void executeAdminActions([act])}
-                              className="inline-flex items-center gap-1 rounded-lg border border-season/40 bg-season-soft px-2.5 py-1 text-xs font-semibold text-ink hover:border-season"
+                              disabled={isExecuting}
+                              onClick={() => void handleConfirmAdminAction(actionKey, act)}
+                              className="inline-flex items-center gap-1 rounded-lg border border-season/40 bg-season-soft px-2.5 py-1 text-xs font-semibold text-ink hover:border-season disabled:cursor-not-allowed disabled:opacity-50"
                             >
                               <ArrowUpRight className="h-3.5 w-3.5 text-season" />
-                              Xác nhận: {act.label}
+                              {isExecuting ? 'Đang thực thi...' : `Xác nhận: ${act.label}`}
                             </button>
-                          ),
-                        )}
+                          );
+                        })}
                       </div>
                     )}
                   </div>
@@ -720,7 +774,7 @@ export function AdminAiStudioPanel({
                       onClick={() => void handleCopyLightroomTips()}
                       className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-hairline bg-surface px-2.5 py-1.5 text-[11px] font-semibold text-ink hover:bg-subtle"
                     >
-                      {copiedTips ? <Check className="h-3.5 w-3.5 text-emerald-700" /> : <Copy className="h-3.5 w-3.5" />}
+                      {copiedTips ? <Check className="h-3.5 w-3.5 text-emerald-700 dark:text-emerald-400" /> : <Copy className="h-3.5 w-3.5" />}
                       {copiedTips ? 'Đã chép' : 'Chép công thức'}
                     </button>
                   </div>
@@ -765,7 +819,7 @@ export function AdminAiStudioPanel({
               />
 
               {retouchError && (
-                <p role="alert" className="mt-2 text-xs font-medium text-amber-800">
+                <p role="alert" className="mt-2 text-xs font-medium text-amber-800 dark:text-amber-300">
                   {retouchError}
                 </p>
               )}

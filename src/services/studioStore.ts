@@ -2,13 +2,18 @@ import {
   collection,
   deleteDoc,
   doc,
+  DocumentData,
   getDoc,
   getDocs,
   limit,
   onSnapshot,
+  orderBy,
   query,
+  QueryDocumentSnapshot,
+  QuerySnapshot,
   serverTimestamp,
   setDoc,
+  startAfter,
   updateDoc,
   where,
   writeBatch,
@@ -25,6 +30,7 @@ import {
   PORTFOLIO_ITEMS,
   SEED_BOOKINGS,
   SEED_GALLERIES,
+  TIME_SLOTS,
 } from '../data/catalog';
 import { AiPersonaConfig, DEFAULT_AI_PERSONA } from '../types/ai';
 import {
@@ -40,9 +46,16 @@ import {
   SeasonalCampaign,
   SiteContent,
   StudioSettings,
+  TimeSlotId,
 } from '../types/studio';
 import { isCloudSyncableUrl } from '../utils/mediaHelper';
+import { MAX_BOOKING_NOTES_CODEPOINTS, sliceUnicodeCodePoints } from '../utils/bookingNotes';
 import { unwrapSignedCache, wrapSignedCache } from '../utils/antiTamper';
+import {
+  getTodayVnIso,
+  getUpcomingDates,
+  slotClaimBelongsToOtherActiveBooking,
+} from '../utils/studioLogic';
 import { sanitizeUiUxConfig } from '../utils/uiUxHelpers';
 import { auth, db, handleFirestoreError, isVerifiedAdminUser, OperationType } from './firebase';
 
@@ -58,6 +71,104 @@ const STORAGE_KEYS = {
   packages: 'nostaldern_packages_v2',
   addons: 'nostaldern_addons_v2',
 };
+
+const PUBLIC_SLOT_PAGE_SIZE = 200;
+const PUBLIC_SLOT_MAX_PAGES = 20;
+const PUBLIC_CALENDAR_DAYS = 21;
+const PUBLIC_SLOT_IDS: TimeSlotId[] = ['morning', 'afternoon', 'evening'];
+
+function isFirestorePermissionDenied(error: unknown): boolean {
+  if (!error || typeof error !== 'object') return false;
+  const code = (error as { code?: unknown }).code;
+  return code === 'permission-denied' || code === 'firestore/permission-denied';
+}
+
+async function fetchPublicSlotsFromCollection(
+  collectionName: 'slot_availability' | 'booked_slots',
+  todayVn: string,
+): Promise<BookedSlot[]> {
+  const slots: BookedSlot[] = [];
+  let lastDoc: QueryDocumentSnapshot<DocumentData> | null = null;
+
+  for (let page = 0; page < PUBLIC_SLOT_MAX_PAGES; page += 1) {
+    const baseQuery = lastDoc
+      ? query(
+          collection(db, collectionName),
+          where('date', '>=', todayVn),
+          orderBy('date'),
+          startAfter(lastDoc),
+          limit(PUBLIC_SLOT_PAGE_SIZE),
+        )
+      : query(
+          collection(db, collectionName),
+          where('date', '>=', todayVn),
+          orderBy('date'),
+          limit(PUBLIC_SLOT_PAGE_SIZE),
+        );
+    const snapshot: QuerySnapshot<DocumentData> = await getDocs(baseQuery);
+
+    snapshot.forEach((document) => {
+      const data = document.data();
+      if (
+        typeof data.date !== 'string' ||
+        typeof data.slotId !== 'string' ||
+        !PUBLIC_SLOT_IDS.includes(data.slotId as TimeSlotId)
+      ) {
+        return;
+      }
+
+      const rawStatus = data.status;
+      slots.push({
+        bookingCode: collectionName === 'booked_slots' ? String(data.bookingCode || '') : '',
+        date: data.date,
+        slotId: data.slotId as TimeSlotId,
+        status:
+          rawStatus === 'cancelled'
+            ? 'cancelled'
+            : rawStatus === 'pending'
+              ? 'pending'
+              : 'deposited',
+        ownerUid: collectionName === 'booked_slots' ? String(data.ownerUid || '') : '',
+      });
+    });
+
+    if (snapshot.size < PUBLIC_SLOT_PAGE_SIZE) break;
+    lastDoc = snapshot.docs[snapshot.docs.length - 1];
+  }
+
+  return slots;
+}
+
+function mergePublicSlotCollections(
+  availabilitySlots: BookedSlot[],
+  legacySlots: BookedSlot[],
+): BookedSlot[] {
+  const statusRank = (status: string) =>
+    status !== 'pending' && status !== 'cancelled' ? 2 : status === 'pending' ? 1 : 0;
+  const bySlot = new Map<string, BookedSlot>();
+  for (const slot of [...availabilitySlots, ...legacySlots]) {
+    const key = `${slot.date}_${slot.slotId}`;
+    const current = bySlot.get(key);
+    if (!current || statusRank(slot.status) > statusRank(current.status)) {
+      bySlot.set(key, slot);
+    }
+  }
+  return Array.from(bySlot.values());
+}
+
+function makeFailClosedPublicCalendarSlots(): BookedSlot[] {
+  // If neither collection can be read, treat the entire visible booking horizon as unavailable.
+  // This avoids turning a permission/network failure into apparently open and bookable slots.
+  return getUpcomingDates(new Date(), PUBLIC_CALENDAR_DAYS).flatMap((date) =>
+    PUBLIC_SLOT_IDS.map((slotId) => ({
+      bookingCode: '',
+      date,
+      slotId,
+      status: 'deposited' as const,
+      ownerUid: '',
+    })),
+  );
+}
 
 const DELETED_AI_IMAGE_RE =
   /(\/src\/assets\/images\/|\/assets\/showcase\/|hero_courtyard_portrait|portfolio_duo_cafe|portfolio_school_sport|portfolio_solo_aodai)/i;
@@ -510,7 +621,9 @@ export async function fetchPublicStudioData(): Promise<{
     (async () => {
       try {
         const pkgSnap = await getDocs(query(collection(db, 'packages'), limit(50)));
-        if (!pkgSnap.empty) {
+        if (pkgSnap.empty) {
+          result.packages = PACKAGES;
+        } else {
           const remoteById = new Map<string, PhotoPackage>();
           pkgSnap.forEach((d) => {
             const data = d.data();
@@ -676,22 +789,45 @@ export async function fetchPublicStudioData(): Promise<{
       }
     })(),
     (async () => {
+      const todayVn = getTodayVnIso();
+      let availabilitySlots: BookedSlot[];
       try {
-        const slotSnap = await getDocs(query(collection(db, 'booked_slots'), limit(200)));
-        const slots: BookedSlot[] = [];
-        slotSnap.forEach((d) => {
-          const data = d.data();
-          slots.push({
-            bookingCode: data.bookingCode,
-            date: data.date,
-            slotId: data.slotId,
-            status: data.status,
-            ownerUid: data.ownerUid,
+        // New rules keep the public calendar on the PII-free collection.
+        // During a web-first rollout, older rules may deny this collection; in that case
+        // the legacy public index remains readable until the hardened rules are deployed.
+        availabilitySlots = await fetchPublicSlotsFromCollection('slot_availability', todayVn);
+      } catch (availabilityError) {
+        if (!isFirestorePermissionDenied(availabilityError)) {
+          console.warn('Public calendar availability read failed; closing visible slots.', availabilityError);
+          result.bookedSlots = makeFailClosedPublicCalendarSlots();
+          return;
+        }
+        try {
+          result.bookedSlots = await fetchPublicSlotsFromCollection('booked_slots', todayVn);
+          console.info('Using legacy public slot index during Firestore rules transition.');
+        } catch (legacyError) {
+          console.warn('Public calendar slot reads failed; closing visible slots.', {
+            availabilityError,
+            legacyError,
           });
-        });
-        result.bookedSlots = slots;
-      } catch (err) {
-        console.warn('Booked slots fetch fallback:', err);
+          result.bookedSlots = makeFailClosedPublicCalendarSlots();
+        }
+        return;
+      }
+
+      // While old rules remain active, merge both sources so a partially backfilled
+      // availability index cannot hide an older confirmed slot. Hardened rules deny
+      // the legacy read, in which case the PII-free index becomes authoritative.
+      try {
+        const legacySlots = await fetchPublicSlotsFromCollection('booked_slots', todayVn);
+        result.bookedSlots = mergePublicSlotCollections(availabilitySlots, legacySlots);
+      } catch (legacyError) {
+        if (isFirestorePermissionDenied(legacyError)) {
+          result.bookedSlots = availabilitySlots;
+        } else {
+          console.warn('Public calendar legacy fallback failed; closing visible slots.', legacyError);
+          result.bookedSlots = makeFailClosedPublicCalendarSlots();
+        }
       }
     })(),
   ]);
@@ -699,16 +835,36 @@ export async function fetchPublicStudioData(): Promise<{
   return result;
 }
 
+function resolveSlotLabel(slotId: string): string {
+  const slotDef = TIME_SLOTS.find((s) => s.id === slotId);
+  return slotDef ? `${slotDef.label} (${slotDef.timeRange})` : slotId;
+}
+
 export async function fetchAuthorizedBookings(): Promise<BookingRecord[]> {
   const user = auth.currentUser;
   if (!user || !user.emailVerified) return [];
 
   const path = 'bookings';
+  const isAdmin = isVerifiedAdminUser(user);
   try {
-    const q = isVerifiedAdminUser(user)
-      ? query(collection(db, path), limit(100))
-      : query(collection(db, path), where('ownerUid', '==', user.uid), limit(50));
-    const snap = await getDocs(q);
+    let snap: QuerySnapshot<DocumentData>;
+    try {
+      const orderedQ = isAdmin
+        ? query(collection(db, path), orderBy('createdAt', 'desc'), limit(100))
+        : query(
+            collection(db, path),
+            where('ownerUid', '==', user.uid),
+            orderBy('createdAt', 'desc'),
+            limit(50),
+          );
+      snap = await getDocs(orderedQ);
+    } catch (orderedErr) {
+      if (isFirestorePermissionDenied(orderedErr)) throw orderedErr;
+      const fallbackQ = isAdmin
+        ? query(collection(db, path), limit(100))
+        : query(collection(db, path), where('ownerUid', '==', user.uid), limit(50));
+      snap = await getDocs(fallbackQ);
+    }
     const items: BookingRecord[] = [];
     snap.forEach((d) => {
       const data = d.data();
@@ -720,7 +876,7 @@ export async function fetchAuthorizedBookings(): Promise<BookingRecord[]> {
         location: data.location,
         date: data.date,
         slotId: data.slotId,
-        slotLabel: data.slotId,
+        slotLabel: resolveSlotLabel(String(data.slotId || '')),
         packageId: data.packageId,
         packageName: data.packageName,
         addonSummary: Array.isArray(data.addonIds) ? data.addonIds : [],
@@ -747,6 +903,7 @@ export async function fetchAuthorizedBookings(): Promise<BookingRecord[]> {
         driveFolderUrl: typeof data.driveFolderUrl === 'string' ? data.driveFolderUrl : undefined,
       });
     });
+    items.sort((a, b) => b.createdAtIso.localeCompare(a.createdAtIso));
     return items;
   } catch (error) {
     handleFirestoreError(error, OperationType.LIST, path);
@@ -758,11 +915,26 @@ export async function fetchAuthorizedGalleries(): Promise<GalleryRecord[]> {
   if (!user || !user.emailVerified) return [];
 
   const path = 'galleries';
+  const isAdmin = isVerifiedAdminUser(user);
   try {
-    const q = isVerifiedAdminUser(user)
-      ? query(collection(db, path), limit(100))
-      : query(collection(db, path), where('ownerUid', '==', user.uid), limit(50));
-    const snap = await getDocs(q);
+    let snap: QuerySnapshot<DocumentData>;
+    try {
+      const orderedQ = isAdmin
+        ? query(collection(db, path), orderBy('updatedAt', 'desc'), limit(100))
+        : query(
+            collection(db, path),
+            where('ownerUid', '==', user.uid),
+            orderBy('updatedAt', 'desc'),
+            limit(50),
+          );
+      snap = await getDocs(orderedQ);
+    } catch (orderedErr) {
+      if (isFirestorePermissionDenied(orderedErr)) throw orderedErr;
+      const fallbackQ = isAdmin
+        ? query(collection(db, path), limit(100))
+        : query(collection(db, path), where('ownerUid', '==', user.uid), limit(50));
+      snap = await getDocs(fallbackQ);
+    }
     const items: GalleryRecord[] = [];
     snap.forEach((d) => {
       const data = d.data();
@@ -788,6 +960,7 @@ export async function fetchAuthorizedGalleries(): Promise<GalleryRecord[]> {
             : data.updatedAt?.toDate?.()?.toISOString?.() || new Date().toISOString(),
       });
     });
+    items.sort((a, b) => b.updatedAtIso.localeCompare(a.updatedAtIso));
     return items;
   } catch {
     return [];
@@ -1193,11 +1366,10 @@ export async function deleteDateOverrideFromCloud(dateStr: string): Promise<bool
   }
 }
 
-function isFirestoreNotFoundError(error: unknown): boolean {
-  if (!error || typeof error !== 'object') return false;
-  const code = (error as { code?: string }).code;
-  const msg = error instanceof Error ? error.message : String(error);
-  return code === 'not-found' || /No document to update/i.test(msg);
+function toPublicSlotStatus(status: string): 'pending' | 'booked' | 'cancelled' {
+  if (status === 'cancelled') return 'cancelled';
+  if (status === 'pending') return 'pending';
+  return 'booked';
 }
 
 export async function syncBookingToCloud(
@@ -1227,7 +1399,7 @@ export async function syncBookingToCloud(
     discountAmount: booking.discountAmount,
     seasonId: booking.seasonId,
     peopleCount: booking.peopleCount,
-    notes: booking.notes.slice(0, 500),
+    notes: sliceUnicodeCodePoints(booking.notes, MAX_BOOKING_NOTES_CODEPOINTS),
     paymentMethod: booking.paymentMethod,
     bankRef: isAdminUser ? booking.bankRef.slice(0, 80) : '',
     totalAmount: booking.totalAmount,
@@ -1249,44 +1421,89 @@ export async function syncBookingToCloud(
 
   try {
     if (mode === 'update') {
-      // Preserve immutable `createdAt` so Firestore update rules (`incoming().createdAt == existing().createdAt`) pass
-      const updatePayload = isAdminUser
-        ? mutableBookingFields
-        : {
-            notes: booking.notes.slice(0, 500),
-            allowPortfolio: booking.allowPortfolio,
-            updatedAt: serverTimestamp(),
-          };
-      try {
-        await updateDoc(doc(db, 'bookings', booking.bookingCode), updatePayload);
-      } catch (err) {
-        if (isAdminUser && isFirestoreNotFoundError(err)) {
-          await setDoc(doc(db, 'bookings', booking.bookingCode), {
-            ...mutableBookingFields,
-            createdAt: serverTimestamp(),
-          });
-        } else {
-          throw err;
-        }
+      if (!isAdminUser) {
+        // Non-admin customer can only update notes & allowPortfolio on their own booking
+        await updateDoc(doc(db, 'bookings', booking.bookingCode), {
+          notes: sliceUnicodeCodePoints(booking.notes, MAX_BOOKING_NOTES_CODEPOINTS),
+          allowPortfolio: booking.allowPortfolio,
+          updatedAt: serverTimestamp(),
+        });
+        return true;
       }
 
-      if (isAdminUser) {
-        const nextSlotStatus = booking.status;
-        await updateDoc(doc(db, 'booked_slots', slotKey), { status: nextSlotStatus }).catch(
-          async (err) => {
-            if (isFirestoreNotFoundError(err)) {
-              await setDoc(doc(db, 'booked_slots', slotKey), {
-                bookingCode: booking.bookingCode,
-                date: booking.date,
-                slotId: booking.slotId,
-                status: nextSlotStatus,
-                ownerUid,
-                createdAt: serverTimestamp(),
-              }).catch(() => {});
-            }
-          },
-        );
-        // Best-effort keep any legacy bookingCode-keyed slot doc in sync
+      const bookingRef = doc(db, 'bookings', booking.bookingCode);
+      const slotRef = doc(db, 'booked_slots', slotKey);
+      const availabilityRef = doc(db, 'slot_availability', slotKey);
+
+      const [bookingSnap, slotSnap] = await Promise.all([
+        getDoc(bookingRef),
+        getDoc(slotRef),
+      ]);
+
+      const resolvedOwnerUid =
+        bookingSnap.exists() &&
+        typeof bookingSnap.data().ownerUid === 'string' &&
+        bookingSnap.data().ownerUid.trim()
+          ? bookingSnap.data().ownerUid
+          : ownerUid;
+
+      const nextSlotStatus = booking.status;
+      const batch = writeBatch(db);
+
+      // Preserve immutable `createdAt` & `ownerUid` when updating existing docs so Firestore rules pass
+      if (bookingSnap.exists()) {
+        batch.update(bookingRef, {
+          ...mutableBookingFields,
+          ownerUid: resolvedOwnerUid,
+        });
+      } else {
+        batch.set(bookingRef, {
+          ...mutableBookingFields,
+          ownerUid: resolvedOwnerUid,
+          createdAt: serverTimestamp(),
+        });
+      }
+
+      const existingSlotCode =
+        slotSnap.exists() && typeof slotSnap.data().bookingCode === 'string'
+          ? slotSnap.data().bookingCode.trim().toUpperCase()
+          : '';
+      const slotHeldByOtherActiveBooking = slotClaimBelongsToOtherActiveBooking(
+        existingSlotCode,
+        booking.bookingCode,
+        String(slotSnap.data()?.status || ''),
+      );
+
+      if (!slotHeldByOtherActiveBooking) {
+        if (slotSnap.exists()) {
+          batch.update(slotRef, {
+            bookingCode: booking.bookingCode,
+            status: nextSlotStatus,
+            ownerUid: resolvedOwnerUid,
+          });
+        } else {
+          batch.set(slotRef, {
+            bookingCode: booking.bookingCode,
+            date: booking.date,
+            slotId: booking.slotId,
+            status: nextSlotStatus,
+            ownerUid: resolvedOwnerUid,
+            createdAt: serverTimestamp(),
+          });
+        }
+
+        batch.set(availabilityRef, {
+          date: booking.date,
+          slotId: booking.slotId,
+          status: toPublicSlotStatus(nextSlotStatus),
+          updatedAt: serverTimestamp(),
+        });
+      }
+
+      await batch.commit();
+
+      // Best-effort keep any legacy bookingCode-keyed slot doc in sync when distinct from slotKey
+      if (booking.bookingCode !== slotKey) {
         await updateDoc(doc(db, 'booked_slots', booking.bookingCode), {
           status: nextSlotStatus,
         }).catch(() => {});
@@ -1294,20 +1511,56 @@ export async function syncBookingToCloud(
       return true;
     }
 
-    // Create path: atomically claim `{date}_{slotId}` slot doc first to block double-booking
-    await setDoc(doc(db, 'booked_slots', slotKey), {
-      bookingCode: booking.bookingCode,
-      date: booking.date,
-      slotId: booking.slotId,
-      status: isAdminUser ? booking.status : 'pending',
-      ownerUid,
-      createdAt: serverTimestamp(),
-    });
+    // Create path: atomically commit slot claim, booking record, and public availability together
+    const nextStatus = isAdminUser ? booking.status : 'pending';
+    const slotRef = doc(db, 'booked_slots', slotKey);
+    const batch = writeBatch(db);
 
-    await setDoc(doc(db, 'bookings', booking.bookingCode), {
+    if (isAdminUser) {
+      const existingSlotSnap = await getDoc(slotRef);
+      const existingSlotStatus = existingSlotSnap.exists()
+        ? String(existingSlotSnap.data().status || '')
+        : '';
+      if (
+        existingSlotSnap.exists() &&
+        (existingSlotStatus === 'cancelled' || existingSlotStatus === 'pending')
+      ) {
+        batch.update(slotRef, {
+          bookingCode: booking.bookingCode,
+          status: nextStatus,
+          ownerUid,
+        });
+      } else {
+        batch.set(slotRef, {
+          bookingCode: booking.bookingCode,
+          date: booking.date,
+          slotId: booking.slotId,
+          status: nextStatus,
+          ownerUid,
+          createdAt: serverTimestamp(),
+        });
+      }
+    } else {
+      batch.set(slotRef, {
+        bookingCode: booking.bookingCode,
+        date: booking.date,
+        slotId: booking.slotId,
+        status: nextStatus,
+        ownerUid,
+        createdAt: serverTimestamp(),
+      });
+    }
+    batch.set(doc(db, 'bookings', booking.bookingCode), {
       ...mutableBookingFields,
       createdAt: serverTimestamp(),
     });
+    batch.set(doc(db, 'slot_availability', slotKey), {
+      date: booking.date,
+      slotId: booking.slotId,
+      status: toPublicSlotStatus(nextStatus),
+      updatedAt: serverTimestamp(),
+    });
+    await batch.commit();
     return true;
   } catch (error) {
     handleFirestoreError(
@@ -1337,34 +1590,115 @@ export async function syncGalleryToCloud(gallery: GalleryRecord): Promise<boolea
   if (!user || !user.emailVerified || !isVerifiedAdminUser(user)) return false;
   const path = `galleries/${gallery.bookingCode}`;
   try {
-    await setDoc(doc(db, 'galleries', gallery.bookingCode), {
-      bookingCode: gallery.bookingCode,
-      ownerUid: gallery.ownerUid || user.uid,
-      customerName: gallery.customerName.slice(0, 100),
-      packageName: gallery.packageName.slice(0, 100),
-      pin: gallery.pin.slice(0, 4),
-      driveFolderUrl: gallery.driveFolderUrl.slice(0, 300),
-      ...(gallery.rootFolderId ? { rootFolderId: gallery.rootFolderId.slice(0, 128) } : {}),
-      ...(gallery.rawFolderId ? { rawFolderId: gallery.rawFolderId.slice(0, 128) } : {}),
-      ...(gallery.retouchFolderId ? { retouchFolderId: gallery.retouchFolderId.slice(0, 128) } : {}),
-      retouchQuota: gallery.retouchQuota,
-      selectionLocked: gallery.selectionLocked,
-      balancePaid: gallery.balancePaid,
-      balanceAmount: gallery.balanceAmount,
-      photos: gallery.photos
-        .filter((p) => isCloudSyncableUrl(p.previewUrl) || Boolean(p.driveFileId))
-        .slice(0, 500)
-        .map((p) => ({
-          ...p,
-          previewUrl: stripEphemeralWorkerSignature(p.previewUrl),
-          finalUrl: stripEphemeralWorkerSignature(p.finalUrl),
-        })),
-      updatedAtIso: gallery.updatedAtIso,
-      updatedAt: serverTimestamp(),
-    });
+    const galleryRef = doc(db, 'galleries', gallery.bookingCode);
+    const existingSnap = await getDoc(galleryRef);
+    const existingOwnerUid =
+      existingSnap.exists() &&
+      typeof existingSnap.data().ownerUid === 'string' &&
+      existingSnap.data().ownerUid.trim()
+        ? existingSnap.data().ownerUid.trim()
+        : '';
+    const resolvedOwnerUid = existingOwnerUid || gallery.ownerUid || user.uid;
+
+    await setDoc(
+      galleryRef,
+      {
+        bookingCode: gallery.bookingCode,
+        ownerUid: resolvedOwnerUid,
+        customerName: gallery.customerName.slice(0, 100),
+        packageName: gallery.packageName.slice(0, 100),
+        pin: gallery.pin.slice(0, 4),
+        driveFolderUrl: gallery.driveFolderUrl.slice(0, 300),
+        ...(gallery.rootFolderId ? { rootFolderId: gallery.rootFolderId.slice(0, 128) } : {}),
+        ...(gallery.rawFolderId ? { rawFolderId: gallery.rawFolderId.slice(0, 128) } : {}),
+        ...(gallery.retouchFolderId
+          ? { retouchFolderId: gallery.retouchFolderId.slice(0, 128) }
+          : {}),
+        retouchQuota: gallery.retouchQuota,
+        selectionLocked: gallery.selectionLocked,
+        balancePaid: gallery.balancePaid,
+        balanceAmount: gallery.balanceAmount,
+        photos: gallery.photos
+          .filter((p) => isCloudSyncableUrl(p.previewUrl) || Boolean(p.driveFileId))
+          .slice(0, 500)
+          .map((p) => ({
+            ...p,
+            previewUrl: stripEphemeralWorkerSignature(p.previewUrl),
+            finalUrl: stripEphemeralWorkerSignature(p.finalUrl),
+          })),
+        updatedAtIso: gallery.updatedAtIso,
+        updatedAt: serverTimestamp(),
+      },
+      { merge: true },
+    );
     return true;
   } catch (error) {
     handleFirestoreError(error, OperationType.WRITE, path);
+  }
+}
+
+export interface GalleryFieldPatch {
+  balancePaid?: boolean;
+  selectionLocked?: boolean;
+  driveFolderUrl?: string;
+  rootFolderId?: string;
+  rawFolderId?: string;
+  retouchFolderId?: string;
+  pin?: string;
+  retouchQuota?: number;
+  balanceAmount?: number;
+  customerName?: string;
+  packageName?: string;
+  updatedAtIso?: string;
+}
+
+export async function patchGalleryFieldsToCloud(
+  bookingCode: string,
+  patch: GalleryFieldPatch,
+): Promise<boolean> {
+  const user = auth.currentUser;
+  const cleanCode = bookingCode.trim().toUpperCase();
+  if (!cleanCode || !user || !user.emailVerified || !isVerifiedAdminUser(user)) return false;
+  const path = `galleries/${cleanCode}`;
+  const payload: Record<string, unknown> = {
+    updatedAtIso: patch.updatedAtIso || new Date().toISOString(),
+    updatedAt: serverTimestamp(),
+  };
+  if (typeof patch.balancePaid === 'boolean') payload.balancePaid = patch.balancePaid;
+  if (typeof patch.selectionLocked === 'boolean') payload.selectionLocked = patch.selectionLocked;
+  if (typeof patch.driveFolderUrl === 'string') {
+    payload.driveFolderUrl = patch.driveFolderUrl.slice(0, 300);
+  }
+  if (typeof patch.rootFolderId === 'string' && patch.rootFolderId.trim()) {
+    payload.rootFolderId = patch.rootFolderId.trim().slice(0, 128);
+  }
+  if (typeof patch.rawFolderId === 'string' && patch.rawFolderId.trim()) {
+    payload.rawFolderId = patch.rawFolderId.trim().slice(0, 128);
+  }
+  if (typeof patch.retouchFolderId === 'string' && patch.retouchFolderId.trim()) {
+    payload.retouchFolderId = patch.retouchFolderId.trim().slice(0, 128);
+  }
+  if (typeof patch.pin === 'string' && /^[0-9]{4}$/.test(patch.pin.trim())) {
+    payload.pin = patch.pin.trim();
+  }
+  if (typeof patch.retouchQuota === 'number' && Number.isFinite(patch.retouchQuota)) {
+    payload.retouchQuota = Math.max(0, Math.min(200, Math.round(patch.retouchQuota)));
+  }
+  if (typeof patch.balanceAmount === 'number' && Number.isFinite(patch.balanceAmount)) {
+    payload.balanceAmount = Math.max(0, Math.min(50000000, Math.round(patch.balanceAmount)));
+  }
+  if (typeof patch.customerName === 'string') {
+    payload.customerName = patch.customerName.slice(0, 100);
+  }
+  if (typeof patch.packageName === 'string') {
+    payload.packageName = patch.packageName.slice(0, 100);
+  }
+
+  try {
+    await updateDoc(doc(db, 'galleries', cleanCode), payload);
+    return true;
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, path);
   }
 }
 
@@ -1378,17 +1712,43 @@ export async function deleteBookingFromCloud(
 
   const path = `bookings/${cleanCode}`;
   try {
-    const deletes: Promise<void>[] = [
-      deleteDoc(doc(db, 'bookings', cleanCode)),
-      deleteDoc(doc(db, 'booked_slots', cleanCode)).catch(() => {}),
-      deleteDoc(doc(db, 'galleries', cleanCode)),
-    ];
-    if (slotInfo?.date && slotInfo?.slotId) {
-      deletes.push(
-        deleteDoc(doc(db, 'booked_slots', `${slotInfo.date}_${slotInfo.slotId}`)).catch(() => {}),
-      );
+    let resolvedDate = slotInfo?.date?.trim() || '';
+    let resolvedSlotId = slotInfo?.slotId?.trim() || '';
+    if (!resolvedDate || !resolvedSlotId) {
+      const bookingSnap = await getDoc(doc(db, 'bookings', cleanCode));
+      if (bookingSnap.exists()) {
+        const data = bookingSnap.data();
+        if (!resolvedDate && typeof data.date === 'string') resolvedDate = data.date;
+        if (!resolvedSlotId && typeof data.slotId === 'string') resolvedSlotId = data.slotId;
+      }
     }
-    await Promise.all(deletes);
+
+    const batch = writeBatch(db);
+    batch.delete(doc(db, 'bookings', cleanCode));
+    batch.delete(doc(db, 'galleries', cleanCode));
+
+    let slotKey: string | null = null;
+    if (resolvedDate && resolvedSlotId) {
+      slotKey = `${resolvedDate}_${resolvedSlotId}`;
+      const slotRef = doc(db, 'booked_slots', slotKey);
+      const slotSnap = await getDoc(slotRef);
+      const slotBelongsToOtherBooking =
+        slotSnap.exists() &&
+        typeof slotSnap.data().bookingCode === 'string' &&
+        slotSnap.data().bookingCode.trim().toUpperCase() !== cleanCode;
+
+      if (!slotBelongsToOtherBooking) {
+        batch.delete(slotRef);
+        batch.delete(doc(db, 'slot_availability', slotKey));
+      }
+    }
+
+    await batch.commit();
+
+    // Best-effort cleanup of any legacy bookingCode-keyed slot doc when distinct from slotKey
+    if (cleanCode !== slotKey) {
+      await deleteDoc(doc(db, 'booked_slots', cleanCode)).catch(() => {});
+    }
     return true;
   } catch (error) {
     handleFirestoreError(error, OperationType.DELETE, path);

@@ -300,6 +300,68 @@ service cloud.firestore {
       data.updatedAt == request.time;
     }
 
+    function isValidSlotAvailability(data) {
+      return data.keys().hasAll(['date', 'slotId', 'status', 'updatedAt']) &&
+      data.keys().hasOnly(['date', 'slotId', 'status', 'updatedAt']) &&
+      data.date is string && data.date.size() == 10 && data.date.matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}$') &&
+      data.slotId in ['morning', 'afternoon', 'evening'] &&
+      data.status in ['pending', 'booked', 'cancelled'] &&
+      data.updatedAt is timestamp;
+    }
+
+    function isMatchingPendingBookingDoc(bookingDoc, bookingCode, date, slotId) {
+      return bookingDoc.bookingCode == bookingCode &&
+        bookingDoc.ownerUid == request.auth.uid &&
+        bookingDoc.date == date &&
+        bookingDoc.slotId == slotId &&
+        bookingDoc.status == 'pending';
+    }
+
+    function hasMatchingPendingBooking(slotClaim) {
+      return isValidId(slotClaim.bookingCode) &&
+        existsAfter(/databases/$(database)/documents/bookings/$(slotClaim.bookingCode)) &&
+        isMatchingPendingBookingDoc(
+          getAfter(/databases/$(database)/documents/bookings/$(slotClaim.bookingCode)).data,
+          slotClaim.bookingCode,
+          slotClaim.date,
+          slotClaim.slotId
+        );
+    }
+
+    function isMatchingPendingSlotClaim(slotClaim, slotData) {
+      return slotClaim.ownerUid == request.auth.uid &&
+        slotClaim.date == slotData.date &&
+        slotClaim.slotId == slotData.slotId &&
+        slotClaim.status == 'pending' &&
+        hasMatchingPendingBooking(slotClaim);
+    }
+
+    function hasMatchingPendingSlotClaim(slotKey, slotData) {
+      return existsAfter(/databases/$(database)/documents/booked_slots/$(slotKey)) &&
+        isMatchingPendingSlotClaim(
+          getAfter(/databases/$(database)/documents/booked_slots/$(slotKey)).data,
+          slotData
+        );
+    }
+
+    function isMatchingPendingBookedSlotDoc(slotDoc, bookingCode, date, slotId) {
+      return slotDoc.bookingCode == bookingCode &&
+        slotDoc.date == date &&
+        slotDoc.slotId == slotId &&
+        slotDoc.ownerUid == request.auth.uid &&
+        slotDoc.status == 'pending';
+    }
+
+    function hasMatchingPendingBookedSlot(bookingCode, bookingData) {
+      return existsAfter(/databases/$(database)/documents/booked_slots/$(bookingData.date + '_' + bookingData.slotId)) &&
+        isMatchingPendingBookedSlotDoc(
+          getAfter(/databases/$(database)/documents/booked_slots/$(bookingData.date + '_' + bookingData.slotId)).data,
+          bookingCode,
+          bookingData.date,
+          bookingData.slotId
+        );
+    }
+
     function isValidBookedSlot(data) {
       return data.keys().hasAll(['bookingCode', 'date', 'slotId', 'status', 'ownerUid', 'createdAt']) &&
       data.keys().hasOnly(['bookingCode', 'date', 'slotId', 'status', 'ownerUid', 'createdAt']) &&
@@ -323,7 +385,7 @@ service cloud.firestore {
         'date', 'slotId', 'packageId', 'packageName', 'addonIds', 'promoCode', 'discountAmount',
         'seasonId', 'peopleCount', 'notes', 'paymentMethod', 'bankRef', 'processedBankRefs',
         'totalAmount', 'depositAmount', 'paidAmount', 'status',
-        'allowPortfolio', 'galleryPin', 'retouchQuota', 'confirmedAtIso', 'adminNotified',
+        'allowPortfolio', 'galleryPin', 'retouchQuota', 'confirmedAtIso', 'adminNotified', 'slotConflict',
         'rootFolderId', 'rawFolderId', 'retouchFolderId', 'driveFolderUrl',
         'createdAt', 'updatedAt'
       ]) &&
@@ -348,6 +410,7 @@ service cloud.firestore {
       (!('retouchQuota' in data) || (data.retouchQuota is number && data.retouchQuota >= 0 && data.retouchQuota <= 200)) &&
       (!('confirmedAtIso' in data) || (data.confirmedAtIso is string && data.confirmedAtIso.size() <= 40)) &&
       (!('adminNotified' in data) || data.adminNotified is bool) &&
+      (!('slotConflict' in data) || data.slotConflict is bool) &&
       (!('rootFolderId' in data) || (data.rootFolderId is string && data.rootFolderId.size() <= 128)) &&
       (!('rawFolderId' in data) || (data.rawFolderId is string && data.rawFolderId.size() <= 128)) &&
       (!('retouchFolderId' in data) || (data.retouchFolderId is string && data.retouchFolderId.size() <= 128)) &&
@@ -481,25 +544,62 @@ service cloud.firestore {
 
     // PII-free booked slot index for public calendar collision checking.
     // New docs are keyed by `{date}_{slotId}` to enforce atomic anti-double-booking at the database level.
-    match /booked_slots/{slotKey} {
+    // Public calendar availability (zero PII, zero bookingCode, zero ownerUid)
+    match /slot_availability/{slotKey} {
       allow get: if isValidId(slotKey);
       allow list: if request.query.limit <= 200;
+      allow create: if isVerifiedUser() && isValidId(slotKey) && isValidSlotAvailability(incoming()) &&
+        slotKey == incoming().date + '_' + incoming().slotId &&
+        incoming().updatedAt == request.time &&
+        (
+          isAdmin() || (
+            incoming().status == 'pending' &&
+            hasMatchingPendingSlotClaim(slotKey, incoming())
+          )
+        );
+      allow update: if isVerifiedUser() && isValidId(slotKey) && isValidSlotAvailability(incoming()) &&
+        slotKey == incoming().date + '_' + incoming().slotId &&
+        incoming().updatedAt == request.time &&
+        (
+          isAdmin() || (
+            existing().status == 'cancelled' &&
+            incoming().status == 'pending' &&
+            hasMatchingPendingSlotClaim(slotKey, incoming())
+          )
+        );
+      allow delete: if isAdmin() && isValidId(slotKey);
+    }
+
+    // Internal slot claims (contains bookingCode & ownerUid — restricted to Admin or owner)
+    match /booked_slots/{slotKey} {
+      allow get: if isVerifiedUser() && isValidId(slotKey) && (isAdmin() || existing().ownerUid == request.auth.uid);
+      allow list: if isVerifiedUser() && request.query.limit <= 200 && (isAdmin() || resource.data.ownerUid == request.auth.uid);
       allow create: if isVerifiedUser() && isValidId(slotKey) && isValidBookedSlot(incoming()) &&
-        (slotKey == incoming().date + '_' + incoming().slotId || slotKey == incoming().bookingCode) &&
         incoming().createdAt == request.time &&
-        (isAdmin() || (incoming().ownerUid == request.auth.uid && incoming().status == 'pending'));
+        (
+          (
+            isAdmin() &&
+            (slotKey == incoming().date + '_' + incoming().slotId || slotKey == incoming().bookingCode)
+          ) || (
+            slotKey == incoming().date + '_' + incoming().slotId &&
+            incoming().ownerUid == request.auth.uid &&
+            incoming().status == 'pending' &&
+            hasMatchingPendingBooking(incoming())
+          )
+        );
       allow update: if isVerifiedUser() && isValidId(slotKey) && isValidBookedSlot(incoming()) &&
         (
           (
             isAdmin() &&
             incoming().createdAt == existing().createdAt
           ) || (
-            // Allow re-booking a previously cancelled `{date}_{slotId}` slot atomically
+            // Allow re-booking a previously cancelled `{date}_{slotId}` slot atomically with a real pending booking
             slotKey == incoming().date + '_' + incoming().slotId &&
             existing().status == 'cancelled' &&
             incoming().ownerUid == request.auth.uid &&
             incoming().status == 'pending' &&
-            incoming().createdAt == request.time
+            incoming().createdAt == request.time &&
+            hasMatchingPendingBooking(incoming())
           )
         );
       allow delete: if isAdmin() && isValidId(slotKey);
@@ -522,11 +622,13 @@ service cloud.firestore {
             incoming().depositAmount <= incoming().totalAmount &&
             (!('bankRef' in incoming()) || incoming().bankRef == '') &&
             !('processedBankRefs' in incoming()) &&
+            !('slotConflict' in incoming()) &&
             !('rootFolderId' in incoming()) &&
             !('rawFolderId' in incoming()) &&
             !('retouchFolderId' in incoming()) &&
             (!('driveFolderUrl' in incoming()) || incoming().driveFolderUrl == '') &&
-            (!('discountAmount' in incoming()) || incoming().discountAmount <= incoming().totalAmount * 4)
+            (!('discountAmount' in incoming()) || incoming().discountAmount <= incoming().totalAmount * 4) &&
+            hasMatchingPendingBookedSlot(bookingCode, incoming())
           )
         );
       allow update: if isVerifiedUser() && isValidId(bookingCode) && isValidBooking(incoming()) &&
@@ -571,7 +673,7 @@ service cloud.firestore {
       ]) &&
       data.keys().hasOnly([
         'threadId', 'customerName', 'customerPhone', 'bookingCode',
-        'status', 'lastMessage', 'lastMessageAtIso',
+        'status', 'lastMessage', 'lastMessageAtIso', 'lastNotifiedMessageAtIso',
         'unreadByAdmin', 'unreadByCustomer', 'createdAtIso', 'updatedAt'
       ]) &&
       isValidChatThreadId(data.threadId) &&
@@ -581,6 +683,7 @@ service cloud.firestore {
       data.status in ['open', 'resolved'] &&
       data.lastMessage is string && data.lastMessage.size() <= 1500 &&
       data.lastMessageAtIso is string && data.lastMessageAtIso.size() <= 40 &&
+      (!('lastNotifiedMessageAtIso' in data) || (data.lastNotifiedMessageAtIso is string && data.lastNotifiedMessageAtIso.size() <= 40)) &&
       data.unreadByAdmin is number && data.unreadByAdmin >= 0 && data.unreadByAdmin <= 9999 &&
       data.unreadByCustomer is number && data.unreadByCustomer >= 0 && data.unreadByCustomer <= 9999 &&
       data.createdAtIso is string && data.createdAtIso.size() <= 40 &&
@@ -608,7 +711,8 @@ service cloud.firestore {
         incoming().threadId == threadId &&
         incoming().status == 'open' &&
         incoming().unreadByAdmin <= 1 &&
-        incoming().unreadByCustomer == 0;
+        incoming().unreadByCustomer == 0 &&
+        !('lastNotifiedMessageAtIso' in incoming());
       allow update: if isValidChatThreadId(threadId) &&
         isValidChatThread(incoming()) &&
         incoming().threadId == existing().threadId &&
@@ -618,13 +722,23 @@ service cloud.firestore {
             incoming().customerName == existing().customerName &&
             incoming().customerPhone == existing().customerPhone &&
             incoming().bookingCode == existing().bookingCode &&
-            incoming().status == 'open' &&
-            incoming().unreadByAdmin <= existing().unreadByAdmin + 1 &&
-            incoming().unreadByAdmin <= 200 &&
-            incoming().unreadByCustomer <= existing().unreadByCustomer &&
-            incoming().diff(existing()).affectedKeys().hasOnly([
-              'lastMessage', 'lastMessageAtIso', 'unreadByAdmin', 'unreadByCustomer', 'status', 'updatedAt'
-            ])
+            (
+              (
+                incoming().status == 'open' &&
+                incoming().unreadByAdmin <= existing().unreadByAdmin + 1 &&
+                incoming().unreadByAdmin <= 200 &&
+                incoming().unreadByCustomer <= existing().unreadByCustomer &&
+                incoming().diff(existing()).affectedKeys().hasOnly([
+                  'lastMessage', 'lastMessageAtIso', 'unreadByAdmin', 'unreadByCustomer', 'status', 'updatedAt'
+                ])
+              ) || (
+                incoming().status == existing().status &&
+                incoming().unreadByCustomer == 0 &&
+                incoming().diff(existing()).affectedKeys().hasOnly([
+                  'unreadByCustomer', 'updatedAt'
+                ])
+              )
+            )
           )
         );
       allow delete: if isAdmin() && isValidChatThreadId(threadId);

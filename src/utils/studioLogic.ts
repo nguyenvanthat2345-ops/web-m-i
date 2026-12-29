@@ -24,6 +24,51 @@ export function getTodayVnIso(referenceDate: Date = new Date()): string {
   return vnShifted.toISOString().slice(0, 10);
 }
 
+/** Returns the final calendar date of the current Vietnam-local week (Sunday). */
+export function getCurrentWeekendEndIso(todayIso: string = getTodayVnIso()): string {
+  const [year, month, day] = todayIso.split('-').map(Number);
+  const date = new Date(year, month - 1, day);
+  const daysUntilSunday = (7 - date.getDay()) % 7;
+  date.setDate(date.getDate() + daysUntilSunday);
+  const pad = (value: number) => String(value).padStart(2, '0');
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}`;
+}
+
+export function shouldPreserveConfirmedCloudSlot(
+  cloudStatus: string,
+  localStatus: string,
+): boolean {
+  const cloudIsConfirmed = cloudStatus !== 'cancelled' && cloudStatus !== 'pending';
+  const localIsUnconfirmed = localStatus === 'cancelled' || localStatus === 'pending';
+  return cloudIsConfirmed && localIsUnconfirmed;
+}
+
+export function slotClaimBelongsToOtherActiveBooking(
+  existingBookingCode: string,
+  currentBookingCode: string,
+  existingStatus: string,
+): boolean {
+  return Boolean(existingBookingCode.trim()) &&
+    existingBookingCode.trim().toUpperCase() !== currentBookingCode.trim().toUpperCase() &&
+    existingStatus !== 'cancelled';
+}
+
+export function hasCampaignPromoCodeCollision(
+  rawCode: string,
+  campaigns: SeasonalCampaign[],
+): boolean {
+  const code = rawCode.trim().toUpperCase();
+  return Boolean(code) && campaigns.some((campaign) => campaign.promoCode.trim().toUpperCase() === code);
+}
+
+export function requiresCompletedDepositBeforeStatus(
+  nextStatus: string,
+  paidAmount: number,
+  depositAmount: number,
+): boolean {
+  return nextStatus !== 'pending' && nextStatus !== 'cancelled' && paidAmount < depositAmount;
+}
+
 /**
  * Validates common Vietnamese mobile/Zalo and landline phone formats (e.g. 09x, 03x, 05x, 07x, 08x, +84...).
  */
@@ -98,7 +143,7 @@ export function calculateQuote(input: QuoteInput): QuoteBreakdown {
 
   const subtotal = basePrice + addonsTotal;
 
-  // 3. Seasonal & Custom Promo discount resolution (custom promos checked first, then seasonal campaigns)
+  // 3. Campaign codes remain authoritative if imported legacy custom data collides.
   const normalizedCode = promoCodeInput.trim().toUpperCase();
   const todayIso = getTodayVnIso();
 
@@ -108,18 +153,22 @@ export function calculateQuote(input: QuoteInput): QuoteBreakdown {
   let freeAddonName: string | null = null;
 
   if (normalizedCode) {
-    const matchedCustom = customPromos.find(
-      (p) =>
-        p.enabled &&
-        p.code.trim().toUpperCase() === normalizedCode &&
-        (!p.expiresAt || p.expiresAt >= todayIso),
-    );
-
-    const matchedCampaign = !matchedCustom
-      ? allCampaigns.find(
-          (c) => c.enabled && c.promoCode && c.promoCode.toUpperCase() === normalizedCode,
-        )
-      : undefined;
+    const matchedCampaign =
+      activeCampaign.enabled &&
+      activeCampaign.promoCode.trim().toUpperCase() === normalizedCode
+        ? activeCampaign
+        : undefined;
+    const isReservedOtherCampaignCode =
+      !matchedCampaign && hasCampaignPromoCodeCollision(normalizedCode, allCampaigns);
+    const matchedCustom =
+      !matchedCampaign && !isReservedOtherCampaignCode
+        ? customPromos.find(
+            (p) =>
+              p.enabled &&
+              p.code.trim().toUpperCase() === normalizedCode &&
+              (!p.expiresAt || p.expiresAt >= todayIso),
+          )
+        : undefined;
 
     const promoSource = matchedCustom
       ? {
@@ -141,19 +190,35 @@ export function calculateQuote(input: QuoteInput): QuoteBreakdown {
           }
         : null;
 
-    if (promoSource && subtotal >= promoSource.minOrder) {
-      appliedPromoCode = promoSource.code;
-      appliedPromoLabel = promoSource.label;
-      if (promoSource.discountType === 'percent') {
-        discountAmount = Math.round(((subtotal * promoSource.discountValue) / 100) / 1000) * 1000;
-      } else if (promoSource.discountType === 'fixed') {
-        discountAmount = Math.min(subtotal, promoSource.discountValue);
-      } else if (promoSource.discountType === 'free_addon') {
-        const targetAddon = addons.find((a) => a.id === promoSource.freeAddonId);
-        freeAddonName = targetAddon ? targetAddon.name : 'Dịch vụ tặng kèm';
-        const userSelectedThatAddon =
-          promoSource.freeAddonId && selectedAddonToggles.includes(promoSource.freeAddonId);
-        discountAmount = userSelectedThatAddon ? Math.min(subtotal, promoSource.discountValue) : 0;
+    if (promoSource) {
+      if (promoSource.discountType === 'free_addon') {
+        const targetAddon = addons.find(
+          (a) => a.id === promoSource.freeAddonId && a.enabled !== false,
+        );
+        if (targetAddon) {
+          const userSelectedThatAddon =
+            (targetAddon.type === 'toggle' && selectedAddonToggles.includes(targetAddon.id)) ||
+            (targetAddon.type === 'quantity' && (addonQuantities[targetAddon.id] ?? 0) > 0);
+          const subtotalWithoutFreeAddon = userSelectedThatAddon
+            ? Math.max(0, subtotal - targetAddon.price)
+            : subtotal;
+          if (subtotalWithoutFreeAddon >= promoSource.minOrder) {
+            appliedPromoCode = promoSource.code;
+            appliedPromoLabel = promoSource.label;
+            freeAddonName = targetAddon.name;
+            discountAmount = userSelectedThatAddon
+              ? Math.min(subtotal, targetAddon.price)
+              : 0;
+          }
+        }
+      } else if (subtotal >= promoSource.minOrder) {
+        appliedPromoCode = promoSource.code;
+        appliedPromoLabel = promoSource.label;
+        if (promoSource.discountType === 'percent') {
+          discountAmount = Math.round(((subtotal * promoSource.discountValue) / 100) / 1000) * 1000;
+        } else if (promoSource.discountType === 'fixed') {
+          discountAmount = Math.min(subtotal, promoSource.discountValue);
+        }
       }
     }
   }
@@ -168,6 +233,7 @@ export function calculateQuote(input: QuoteInput): QuoteBreakdown {
     upsellHint =
       'Gợi ý tiết kiệm: Chỉ thêm 20.000đ lên gói Solo Plus để có thêm 15 phút chụp và +3 ảnh Retouch.';
   } else if (
+    activeCampaign.enabled &&
     activeCampaign.promoCode &&
     !appliedPromoCode &&
     subtotal >= activeCampaign.minOrder &&
@@ -215,9 +281,7 @@ export function resolveActiveSeason(
     return campaigns.find((c) => c.id === manualSeasonId) ?? defaultCampaign;
   }
 
-  const month = String(referenceDate.getMonth() + 1).padStart(2, '0');
-  const day = String(referenceDate.getDate()).padStart(2, '0');
-  const mmdd = `${month}-${day}`;
+  const mmdd = getTodayVnIso(referenceDate).slice(5);
 
   // Prioritize specific seasonal campaigns over 'default'
   const seasonalMatches = campaigns.filter(
@@ -262,8 +326,8 @@ export function resolveDaySlots(
   bookedSlots: BookedSlot[],
 ): ResolvedSlotStatus[] {
   const [y, m, d] = dateStr.split('-').map(Number);
-  const dateObj = new Date(y, m - 1, d);
-  const dayOfWeek = dateObj.getDay();
+  const dateObj = new Date(Date.UTC(y, m - 1, d));
+  const dayOfWeek = dateObj.getUTCDay();
 
   const override = overrides.find((o) => o.date === dateStr);
   let openSlots: TimeSlotId[] = profile.weeklySlots[dayOfWeek] ?? [];
@@ -287,14 +351,14 @@ export function resolveDaySlots(
     (b) => b.date === dateStr && b.status !== 'cancelled' && b.status !== 'pending',
   );
 
-  // Check if selected date is today in Vietnam UTC+7 so already-passed slots are closed
+  // Check if selected date is in the past or today in Vietnam UTC+7 so already-passed slots are closed
   const todayVn = getTodayVnIso();
-  const vnNow = new Date(Date.now() + 7 * 60 * 60_000);
+  const vnNow = new Date(Date.now() + VN_UTC_OFFSET_MS);
   const vnHour = vnNow.getUTCHours() + vnNow.getUTCMinutes() / 60;
   const SLOT_END_HOURS: Record<TimeSlotId, number> = {
-    morning: 11,
+    morning: 10.5,
     afternoon: 17,
-    evening: 21,
+    evening: 20.5,
   };
 
   return TIME_SLOTS.map((slot) => {
@@ -306,6 +370,15 @@ export function resolveDaySlots(
         timeRange: slot.timeRange,
         state: 'booked',
         reason: 'Đã có khách đặt',
+      };
+    }
+    if (dateStr < todayVn) {
+      return {
+        slotId: slot.id,
+        label: slot.label,
+        timeRange: slot.timeRange,
+        state: 'closed',
+        reason: 'Ngày chụp đã qua',
       };
     }
     if (dateStr === todayVn && vnHour >= SLOT_END_HOURS[slot.id]) {
@@ -623,14 +696,12 @@ export function detectInAppBrowser(userAgent: string): string | null {
   return null;
 }
 
-export function getUpcomingDates(startDate: Date, daysCount = 21): string[] {
+export function getUpcomingDates(startDate: Date = new Date(), daysCount = 21): string[] {
+  const [year, month, day] = getTodayVnIso(startDate).split('-').map(Number);
   const list: string[] = [];
   for (let i = 0; i < daysCount; i += 1) {
-    const d = new Date(startDate.getFullYear(), startDate.getMonth(), startDate.getDate() + i);
-    const yyyy = d.getFullYear();
-    const mm = String(d.getMonth() + 1).padStart(2, '0');
-    const dd = String(d.getDate()).padStart(2, '0');
-    list.push(`${yyyy}-${mm}-${dd}`);
+    const d = new Date(Date.UTC(year, month - 1, day + i));
+    list.push(d.toISOString().slice(0, 10));
   }
   return list;
 }

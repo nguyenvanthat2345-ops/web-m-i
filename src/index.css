@@ -1,6 +1,19 @@
 @import "tailwindcss";
 @custom-variant dark (&:where(.dark, .dark *));
 
+@theme inline {
+  --color-canvas: var(--bg-canvas);
+  --color-surface: var(--bg-surface);
+  --color-subtle: var(--bg-subtle);
+  --color-ink: var(--ink-primary);
+  --color-ink-secondary: var(--ink-secondary);
+  --color-ink-muted: var(--ink-muted);
+  --color-season: var(--accent-season);
+  --color-season-soft: var(--accent-season-soft);
+  --color-hairline: var(--border-hairline);
+  --color-strong: var(--border-strong);
+}
+
 :root {
   --bg-canvas: #F5F4F0;
   --bg-surface: #FAF9F6;
@@ -58,91 +71,48 @@ html.dark {
   font-variant-numeric: tabular-nums;
 }
 
-.bg-canvas {
-  background-color: var(--bg-canvas);
-}
+@layer components {
+  .bg-season {
+    color: var(--accent-on);
+  }
 
-.bg-surface {
-  background-color: var(--bg-surface);
-}
+  .ui-card {
+    border-radius: var(--ui-radius-card);
+  }
 
-.bg-subtle {
-  background-color: var(--bg-subtle);
-}
+  .ui-control {
+    border-radius: var(--ui-radius-control);
+  }
 
-.text-ink {
-  color: var(--ink-primary);
-}
+  .ui-btn-primary {
+    border-radius: var(--ui-radius-btn);
+    background-color: var(--accent-season);
+    color: var(--accent-on);
+    border: 1px solid var(--accent-season);
+  }
 
-.text-ink-secondary {
-  color: var(--ink-secondary);
-}
+  .ui-btn-primary[data-btn-style="outline"] {
+    background-color: transparent;
+    color: var(--accent-season);
+    border: 2px solid var(--accent-season);
+  }
 
-.text-ink-muted {
-  color: var(--ink-muted);
-}
+  .ui-btn-primary[data-btn-style="outline"]:hover {
+    background-color: var(--accent-season);
+    color: var(--accent-on);
+  }
 
-.border-hairline {
-  border-color: var(--border-hairline);
-}
+  .ui-btn-primary[data-btn-style="pill"] {
+    border-radius: 9999px;
+  }
 
-.border-strong {
-  border-color: var(--border-strong);
-}
+  .ui-btn-secondary {
+    border-radius: var(--ui-radius-btn);
+  }
 
-.bg-season {
-  background-color: var(--accent-season);
-  color: var(--accent-on);
-}
-
-.bg-season-soft {
-  background-color: var(--accent-season-soft);
-}
-
-.text-season {
-  color: var(--accent-season);
-}
-
-.border-season {
-  border-color: var(--accent-season);
-}
-
-.ui-card {
-  border-radius: var(--ui-radius-card);
-}
-
-.ui-control {
-  border-radius: var(--ui-radius-control);
-}
-
-.ui-btn-primary {
-  border-radius: var(--ui-radius-btn);
-  background-color: var(--accent-season);
-  color: var(--accent-on);
-  border: 1px solid var(--accent-season);
-}
-
-.ui-btn-primary[data-btn-style="outline"] {
-  background-color: transparent;
-  color: var(--accent-season);
-  border: 2px solid var(--accent-season);
-}
-
-.ui-btn-primary[data-btn-style="outline"]:hover {
-  background-color: var(--accent-season);
-  color: var(--accent-on);
-}
-
-.ui-btn-primary[data-btn-style="pill"] {
-  border-radius: 9999px;
-}
-
-.ui-btn-secondary {
-  border-radius: var(--ui-radius-btn);
-}
-
-.ui-btn-secondary[data-btn-style="pill"] {
-  border-radius: 9999px;
+  .ui-btn-secondary[data-btn-style="pill"] {
+    border-radius: 9999px;
+  }
 }
 
 html[data-reduced-motion="true"],

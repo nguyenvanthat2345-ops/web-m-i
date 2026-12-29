@@ -1,7 +1,8 @@
 import { ArrowRight, Camera, ChevronLeft, ChevronRight, MessageSquare, X } from 'lucide-react';
 import { useEffect, useState } from 'react';
 import { PackageCategory, PortfolioItem, SiteContent } from '../types/studio';
-import { sanitizeImageSrc } from '../utils/mediaHelper';
+import { normalizeImageUrl, sanitizeImageSrc } from '../utils/mediaHelper';
+import { BeforeAfterSlider } from './BeforeAfterSlider';
 
 interface PortfolioSectionProps {
   portfolio: PortfolioItem[];
@@ -36,6 +37,14 @@ export function PortfolioSection({
 
   const lightboxItem =
     lightboxIndex !== null && filtered[lightboxIndex] ? filtered[lightboxIndex] : null;
+
+  const beforeAfterRawUrl = sanitizeImageSrc(
+    normalizeImageUrl(siteContent.beforeAfterRawUrl || ''),
+  );
+  const beforeAfterRetouchUrl = sanitizeImageSrc(
+    normalizeImageUrl(siteContent.beforeAfterRetouchUrl || ''),
+  );
+  const hasBeforeAfter = Boolean(beforeAfterRawUrl && beforeAfterRetouchUrl);
 
   useEffect(() => {
     setLightboxIndex(null);
@@ -176,6 +185,18 @@ export function PortfolioSection({
               );
             })}
           </div>
+        )}
+
+        {/* Interactive RAW <-> Nostaldern Retouch Comparison (only renders when both URLs are valid) */}
+        {hasBeforeAfter && (
+          <BeforeAfterSlider
+            key={`${beforeAfterRawUrl}|${beforeAfterRetouchUrl}`}
+            rawUrl={beforeAfterRawUrl}
+            retouchUrl={beforeAfterRetouchUrl}
+            title={siteContent.beforeAfterTitle}
+            subtitle={siteContent.beforeAfterSubtitle}
+            exif={siteContent.beforeAfterExif}
+          />
         )}
       </div>
 

@@ -1,10 +1,12 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
+  DEFAULT_PUBLIC_WEB_ORIGIN,
   isGoogleAdminPlatformHost,
   normalizeBuildMode,
   resolveAppModeConfig,
   resolveInitialRoute,
+  resolvePublicWebOrigin,
   sanitizeRouteForMode,
 } from './appMode';
 
@@ -80,4 +82,31 @@ test('Google platform hosts always boot straight into Admin Studio while Render 
   const renderCfg = resolveAppModeConfig('hybrid', true, new URLSearchParams(), '/', renderHost);
   assert.equal(renderCfg.isDesktopAdminShell, false);
   assert.equal(resolveInitialRoute(renderCfg, new URLSearchParams(), '/'), 'home');
+});
+
+test('resolvePublicWebOrigin prefers env config, skips localhost/admin hosts, and falls back cleanly', () => {
+  assert.equal(
+    resolvePublicWebOrigin('https://custom.nostaldern.vn/', 'http://localhost:3000', 'localhost'),
+    'https://custom.nostaldern.vn',
+  );
+  assert.equal(
+    resolvePublicWebOrigin(undefined, 'http://localhost:3000', 'localhost'),
+    DEFAULT_PUBLIC_WEB_ORIGIN,
+  );
+  assert.equal(
+    resolvePublicWebOrigin(undefined, 'https://nostaldern-drive.web.app', 'nostaldern-drive.web.app'),
+    DEFAULT_PUBLIC_WEB_ORIGIN,
+  );
+  assert.equal(
+    resolvePublicWebOrigin(
+      undefined,
+      'https://nostaldern-studio.onrender.com',
+      'nostaldern-studio.onrender.com',
+    ),
+    'https://nostaldern-studio.onrender.com',
+  );
+  assert.equal(
+    resolvePublicWebOrigin('javascript:alert(1)', 'http://127.0.0.1:3100', '127.0.0.1'),
+    DEFAULT_PUBLIC_WEB_ORIGIN,
+  );
 });

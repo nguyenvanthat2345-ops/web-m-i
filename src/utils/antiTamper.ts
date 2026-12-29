@@ -163,7 +163,8 @@ export function recomputeAuthoritativeBooking(
         continue;
       }
       for (const addon of ctx.addons) {
-        if (!line.startsWith(addon.name)) continue;
+        if (addon.enabled === false) continue;
+        if (!line.startsWith(addon.name) && line !== addon.id) continue;
         if (addon.type === 'toggle') {
           inferredToggles.push(addon.id);
           break;

@@ -1,25 +1,48 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
+  streamFileFromDrive,
+  streamPreviewThumbnailFromDrive,
+  uploadFileToDrive,
+} from './driveClient';
+import { commitFirestoreWrites } from './firestoreClient';
+import {
   appendProcessedBankRef,
   buildRawFilename,
   buildResizedDriveThumbnailUrl,
   buildSignedMediaUrl,
+  buildPaymentSlotWrites,
+  buildSlotAvailabilityDoc,
+  computeAuthoritativeDeposit,
+  computeGallerySurchargeAmount,
   computeWebhookPaymentOutcome,
+  DEFAULT_PACKAGES_MAP,
   EdgeSecurityLimiter,
   extractBookingFromTransferText,
   formatBookingFolderName,
   fromFirestoreDocument,
+  getLimiterShardName,
+  getTodayVnIso,
+  isDateSlotOpenBySchedule,
   isDuplicateBankRef,
+  isReclaimableSlot,
+  isSlotEndedTodayVn,
+  isUnboundOwnerUid,
   isValidBookingCode,
+  isValidCalendarDate,
   isValidDriveFileId,
+  normalizeStoredOwnerUid,
+  parseNonNegativeInt,
   parsePaymentWebhook,
   sanitizeDownloadFilename,
   signMediaToken,
+  shouldTrashDriveFileAfterGalleryWriteFailure,
   stripDangerousKeys,
   timingSafeEqualStr,
   toFirestoreValue,
+  toPublicSlotStatus,
   validateImageOrRawMagicBytes,
+  validatePublicBookingPricing,
   verifyFirebaseIdToken,
   verifyMediaToken,
   verifyWebhookSecretHeader,
@@ -450,4 +473,675 @@ test('computeWebhookPaymentOutcome enforces deposit, full payment, and gallery-o
     paymentKind: 'balance',
   });
   assert.equal(paidGallery.isFullyPaid, true);
+});
+
+test('slot availability helpers strip identifiers and reclaim only cancelled or expired pending holds', () => {
+  const now = Date.parse('2026-12-28T12:00:00Z');
+  assert.equal(toPublicSlotStatus('cancelled'), 'cancelled');
+  assert.equal(toPublicSlotStatus('pending'), 'pending');
+  assert.equal(toPublicSlotStatus('deposited'), 'booked');
+  assert.equal(toPublicSlotStatus('retouching'), 'booked');
+  assert.equal(toPublicSlotStatus('delivered'), 'booked');
+
+  const pubDoc = buildSlotAvailabilityDoc('2026-12-30', 'afternoon', 'deposited', new Date(now));
+  assert.deepEqual(Object.keys(pubDoc).sort(), ['date', 'slotId', 'status', 'updatedAt']);
+  assert.equal(pubDoc.status, 'booked');
+
+  assert.equal(isReclaimableSlot({ status: 'cancelled' }, now), true);
+  assert.equal(
+    isReclaimableSlot({ status: 'pending', createdAt: '2026-12-28T11:45:00Z' }, now),
+    false,
+  );
+  assert.equal(
+    isReclaimableSlot({ status: 'pending', createdAt: '2026-12-28T11:20:00Z' }, now),
+    true,
+  );
+  assert.equal(
+    isReclaimableSlot({ status: 'pending' }, now),
+    false,
+  );
+  assert.equal(
+    isReclaimableSlot({ status: 'deposited', createdAt: '2026-12-20T00:00:00Z' }, now),
+    false,
+  );
+});
+
+test('payment settlement atomically upgrades an owned pending claim and public availability', () => {
+  const now = new Date('2026-12-28T12:00:00Z');
+  const writes = buildPaymentSlotWrites({
+    bookingCode: 'NS261201',
+    date: '2026-12-30',
+    slotId: 'afternoon',
+    nextStatus: 'deposited',
+    wasCancelled: false,
+    ownerUid: 'user-1',
+    createdAt: '2026-12-28T11:50:00Z',
+    slotDoc: {
+      bookingCode: 'NS261201',
+      status: 'pending',
+      _updateTime: '2026-12-28T11:50:00.000000Z',
+    },
+    now,
+  });
+
+  assert.equal(writes.length, 2);
+  assert.deepEqual(writes[0], {
+    collection: 'booked_slots',
+    docId: '2026-12-30_afternoon',
+    data: { status: 'deposited' },
+    mergeFields: true,
+    precondition: { updateTime: '2026-12-28T11:50:00.000000Z' },
+  });
+  assert.equal(writes[1].collection, 'slot_availability');
+  assert.equal(writes[1].data?.status, 'booked');
+});
+
+test('payment settlement repairs a missing claim but does not overwrite another booking', () => {
+  const now = new Date('2026-12-28T12:00:00Z');
+  const missing = buildPaymentSlotWrites({
+    bookingCode: 'NS261201',
+    date: '2026-12-30',
+    slotId: 'afternoon',
+    nextStatus: 'deposited',
+    wasCancelled: false,
+    ownerUid: 'user-1',
+    createdAt: '2026-12-28T11:50:00Z',
+    slotDoc: null,
+    now,
+  });
+  assert.equal(missing.length, 2);
+  assert.equal(missing[0].data?.status, 'deposited');
+  assert.deepEqual(missing[0].precondition, { exists: false });
+
+  assert.deepEqual(
+    buildPaymentSlotWrites({
+      bookingCode: 'NS261201',
+      date: '2026-12-30',
+      slotId: 'afternoon',
+      nextStatus: 'deposited',
+      wasCancelled: false,
+      slotDoc: { bookingCode: 'NS261202', status: 'deposited', _updateTime: 't1' },
+      now,
+    }),
+    [],
+  );
+  assert.throws(
+    () =>
+      buildPaymentSlotWrites({
+        bookingCode: 'NS261201',
+        date: '2026-12-30',
+        slotId: 'afternoon',
+        nextStatus: 'deposited',
+        wasCancelled: false,
+        slotDoc: { bookingCode: 'NS261201', status: 'pending' },
+        now,
+      }),
+    /no updateTime/,
+  );
+});
+
+test('failed gallery write only permits Drive cleanup after a successful read proves no reference', () => {
+  assert.equal(
+    shouldTrashDriveFileAfterGalleryWriteFailure(false, true, null, 'drive-1'),
+    false,
+  );
+  assert.equal(
+    shouldTrashDriveFileAfterGalleryWriteFailure(true, false, null, 'drive-1'),
+    false,
+  );
+  assert.equal(
+    shouldTrashDriveFileAfterGalleryWriteFailure(true, true, null, 'drive-1'),
+    true,
+  );
+  assert.equal(
+    shouldTrashDriveFileAfterGalleryWriteFailure(
+      true,
+      true,
+      { photos: [{ id: 'drv-drive-1', driveFileId: 'drive-1' }] },
+      'drive-1',
+    ),
+    false,
+  );
+});
+
+test('Firestore payment settlement uses one atomic commit for booking and slot writes', async () => {
+  const originalFetch = globalThis.fetch;
+  let commitBody: Record<string, unknown> | null = null;
+  const keyPair = (await crypto.subtle.generateKey(
+    {
+      name: 'RSASSA-PKCS1-v1_5',
+      modulusLength: 2048,
+      publicExponent: Uint8Array.from([1, 0, 1]),
+      hash: 'SHA-256',
+    },
+    true,
+    ['sign', 'verify'],
+  )) as CryptoKeyPair;
+  const privateKeyBytes = new Uint8Array(await crypto.subtle.exportKey('pkcs8', keyPair.privateKey));
+  let privateKeyBase64 = '';
+  for (const byte of privateKeyBytes) privateKeyBase64 += String.fromCharCode(byte);
+  const privateKeyPem =
+    '-----BEGIN PRIVATE KEY-----\\n' +
+    btoa(privateKeyBase64) +
+    '\\n-----END PRIVATE KEY-----';
+  globalThis.fetch = async (input, init) => {
+    const url = String(input);
+    if (url === 'https://oauth2.googleapis.com/token') {
+      return new Response(JSON.stringify({ access_token: 'test-token', expires_in: 3600 }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }
+    if (url.endsWith('/documents:commit')) {
+      commitBody = JSON.parse(String(init?.body || '{}')) as Record<string, unknown>;
+      return new Response(JSON.stringify({ writeResults: [], commitTime: '2026-12-28T12:00:00Z' }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }
+    throw new Error(`Unexpected mocked fetch URL: ${url}`);
+  };
+
+  try {
+    await commitFirestoreWrites(
+      {
+        FIREBASE_PROJECT_ID: 'nostaldern-drive',
+        FIREBASE_CLIENT_EMAIL: 'worker-test@example.iam.gserviceaccount.com',
+        FIREBASE_PRIVATE_KEY: privateKeyPem,
+      } as never,
+      [
+        {
+          collection: 'bookings',
+          docId: 'NS261201',
+          data: { status: 'deposited', paidAmount: 50000 },
+          mergeFields: true,
+          precondition: { updateTime: '2026-12-28T11:59:00Z' },
+        },
+        {
+          collection: 'booked_slots',
+          docId: '2026-12-30_afternoon',
+          data: { status: 'deposited' },
+          mergeFields: true,
+          precondition: { updateTime: '2026-12-28T11:50:00Z' },
+        },
+        {
+          collection: 'slot_availability',
+          docId: '2026-12-30_afternoon',
+          data: { date: '2026-12-30', slotId: 'afternoon', status: 'booked' },
+        },
+      ],
+    );
+    const commitSnapshot = commitBody as Record<string, unknown> | null;
+    assert.ok(commitSnapshot);
+    const writes = commitSnapshot.writes as Array<Record<string, unknown>>;
+    assert.equal(writes.length, 3);
+    assert.equal(
+      (writes[0].currentDocument as Record<string, unknown>).updateTime,
+      '2026-12-28T11:59:00Z',
+    );
+    assert.equal(
+      (writes[1].currentDocument as Record<string, unknown>).updateTime,
+      '2026-12-28T11:50:00Z',
+    );
+    assert.ok(writes.every((write) => 'update' in write));
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test('parsePaymentWebhook never uses SePay body.code as bankRef so deposit and balance get distinct refs', () => {
+  const deposit = parsePaymentWebhook({
+    id: 100451,
+    gateway: 'MBBank',
+    transferType: 'in',
+    transferAmount: 20000,
+    code: 'NS261201',
+    referenceCode: '',
+    content: 'COC NS261201',
+    transactionDate: '2026-12-20 09:00:00',
+  });
+  const balance = parsePaymentWebhook({
+    id: 100892,
+    gateway: 'MBBank',
+    transferType: 'in',
+    transferAmount: 59000,
+    code: 'NS261201',
+    referenceCode: '',
+    content: 'TT NS261201',
+    transactionDate: '2026-12-22 18:10:00',
+  });
+
+  assert.ok(deposit);
+  assert.ok(balance);
+  assert.equal(deposit.bankRef, 'SEPAY-100451');
+  assert.equal(balance.bankRef, 'SEPAY-100892');
+  assert.notEqual(deposit.bankRef, balance.bankRef);
+  assert.notEqual(deposit.bankRef, 'NS261201');
+  assert.equal(isDuplicateBankRef(balance.bankRef, [deposit.bankRef], deposit.bankRef), false);
+
+  // Zero/invalid id falls back to deterministic hash instead of body.code
+  const fallback = parsePaymentWebhook({
+    id: 0,
+    gateway: 'MBBank',
+    transferType: 'in',
+    transferAmount: 20000,
+    code: 'NS261201',
+    content: 'COC NS261201',
+    transactionDate: '2026-12-20 09:00:00',
+  });
+  assert.ok(fallback);
+  assert.ok(fallback.bankRef.startsWith('SEPAY-'));
+  assert.notEqual(fallback.bankRef, 'NS261201');
+  assert.notEqual(fallback.bankRef, 'SEPAY-0');
+});
+
+test('guest-local is treated as unbound and normalized to guest-web, and parseNonNegativeInt preserves 0', () => {
+  assert.equal(isUnboundOwnerUid('guest-local'), true);
+  assert.equal(isUnboundOwnerUid('guest-web'), true);
+  assert.equal(isUnboundOwnerUid('admin-upload'), true);
+  assert.equal(isUnboundOwnerUid('uid-customer-1'), false);
+
+  assert.equal(normalizeStoredOwnerUid('guest-local'), 'guest-web');
+  assert.equal(normalizeStoredOwnerUid(''), 'guest-web');
+  assert.equal(normalizeStoredOwnerUid('uid-customer-1'), 'uid-customer-1');
+
+  assert.equal(parseNonNegativeInt(0, 5, 200), 0);
+  assert.equal(parseNonNegativeInt('0', 5, 200), 0);
+  assert.equal(parseNonNegativeInt(undefined, 5, 200), 5);
+  assert.equal(parseNonNegativeInt('', 5, 200), 5);
+  assert.equal(parseNonNegativeInt(-3, 5, 200), 5);
+  assert.equal(parseNonNegativeInt(NaN, 5, 200), 5);
+  assert.equal(parseNonNegativeInt(250, 5, 200), 200);
+
+  // Quota = 0 charges surcharge from the 1st selected photo
+  assert.equal(
+    computeGallerySurchargeAmount([{ selected: true, tier: 'basic' }], 0),
+    5000,
+  );
+});
+
+test('Vietnam date/slot validation, schedule checks, and authoritative deposit policy', () => {
+  assert.equal(isValidCalendarDate('2026-12-28'), true);
+  assert.equal(isValidCalendarDate('2024-02-29'), true);
+  assert.equal(isValidCalendarDate('2026-02-29'), false);
+  assert.equal(isValidCalendarDate('2026-02-30'), false);
+  assert.equal(isValidCalendarDate('2026-13-01'), false);
+
+  // 2026-12-28T17:30:00Z is 2026-12-29 00:30 VN (UTC+7)
+  const lateUtcMs = Date.parse('2026-12-28T17:30:00Z');
+  assert.equal(getTodayVnIso(lateUtcMs), '2026-12-29');
+
+  // Morning ends at 10:30 VN (03:30 UTC), afternoon at 17:00 VN (10:00 UTC), evening at 20:30 VN (13:30 UTC)
+  assert.equal(isSlotEndedTodayVn('2026-12-29', 'morning', Date.parse('2026-12-29T03:29:00Z')), false);
+  assert.equal(isSlotEndedTodayVn('2026-12-29', 'morning', Date.parse('2026-12-29T03:30:00Z')), true);
+  assert.equal(isSlotEndedTodayVn('2026-12-29', 'afternoon', Date.parse('2026-12-29T09:59:00Z')), false);
+  assert.equal(isSlotEndedTodayVn('2026-12-29', 'afternoon', Date.parse('2026-12-29T10:00:00Z')), true);
+  assert.equal(isSlotEndedTodayVn('2026-12-29', 'evening', Date.parse('2026-12-29T13:30:00Z')), true);
+  assert.equal(isSlotEndedTodayVn('2026-12-30', 'morning', Date.parse('2026-12-29T13:30:00Z')), false);
+
+  assert.equal(computeAuthoritativeDeposit(49_000), 20_000);
+  assert.equal(computeAuthoritativeDeposit(119_000), 20_000);
+  assert.equal(computeAuthoritativeDeposit(120_000), 36_000);
+  assert.equal(computeAuthoritativeDeposit(675_000), 203_000);
+
+  // Schedule check: 2026-12-28 is Monday (day 1) -> default profile allows only afternoon
+  assert.equal(isDateSlotOpenBySchedule('2026-12-28', 'morning', null, null).open, false);
+  assert.equal(isDateSlotOpenBySchedule('2026-12-28', 'afternoon', null, null).open, true);
+  assert.equal(
+    isDateSlotOpenBySchedule('2026-12-28', 'afternoon', null, {
+      mode: 'closed',
+      reason: 'Nghỉ lễ',
+      enabledSlots: [],
+    }).open,
+    false,
+  );
+  assert.equal(
+    isDateSlotOpenBySchedule('2026-12-28', 'morning', null, {
+      mode: 'open_all',
+      enabledSlots: [],
+    }).open,
+    true,
+  );
+  assert.equal(
+    isDateSlotOpenBySchedule(
+      '2026-12-28',
+      'afternoon',
+      {
+        activeProfileId: 'exam',
+        scheduleProfiles: [{ id: 'exam', weeklySlots: { '1': [] } }],
+      },
+      null,
+    ).open,
+    false,
+  );
+});
+
+test('validatePublicBookingPricing blocks spoofed prices, deposits, retouch quotas, and disabled packages', () => {
+  assert.equal(Object.keys(DEFAULT_PACKAGES_MAP).length, 13);
+
+  // Valid solo-basic booking
+  const okSolo = validatePublicBookingPricing({
+    packageId: 'solo-basic',
+    pkgDoc: null,
+    peopleCount: 1,
+    totalAmount: 49_000,
+    depositAmount: 20_000,
+    discountAmount: 0,
+    promoCode: '',
+    retouchQuota: 5,
+  });
+  assert.equal(okSolo.ok, true);
+
+  // Valid class-yearbook (45 students = 675k, deposit 203k)
+  const okYearbook = validatePublicBookingPricing({
+    packageId: 'class-yearbook',
+    pkgDoc: null,
+    peopleCount: 45,
+    totalAmount: 675_000,
+    depositAmount: 203_000,
+    discountAmount: 0,
+    promoCode: '',
+    retouchQuota: 35,
+  });
+  assert.equal(okYearbook.ok, true);
+
+  // Valid solo-basic + 10 extra retouch (+50k) with 10% seasonal promo (-10k)
+  const okPromoExtra = validatePublicBookingPricing({
+    packageId: 'solo-basic',
+    pkgDoc: null,
+    peopleCount: 1,
+    totalAmount: 89_000,
+    depositAmount: 20_000,
+    discountAmount: 10_000,
+    promoCode: 'TET2026',
+    retouchQuota: 15,
+  });
+  assert.equal(okPromoExtra.ok, true);
+
+  // Spoof attack: 675k class-yearbook submitted as 30k total / 20k deposit / 200 retouch
+  assert.equal(
+    validatePublicBookingPricing({
+      packageId: 'class-yearbook',
+      pkgDoc: null,
+      peopleCount: 45,
+      totalAmount: 30_000,
+      depositAmount: 20_000,
+      discountAmount: 0,
+      promoCode: '',
+      retouchQuota: 200,
+    }).ok,
+    false,
+  );
+
+  // Spoof attack: valid base price but inflated retouchQuota (200 photos for 49k)
+  assert.equal(
+    validatePublicBookingPricing({
+      packageId: 'solo-basic',
+      pkgDoc: null,
+      peopleCount: 1,
+      totalAmount: 49_000,
+      depositAmount: 20_000,
+      discountAmount: 0,
+      promoCode: '',
+      retouchQuota: 200,
+    }).ok,
+    false,
+  );
+
+  // Spoof attack: underpaid deposit on 300k order (min deposit is 90k)
+  assert.equal(
+    validatePublicBookingPricing({
+      packageId: 'class-yearbook',
+      pkgDoc: null,
+      peopleCount: 20,
+      totalAmount: 300_000,
+      depositAmount: 20_000,
+      discountAmount: 0,
+      promoCode: '',
+      retouchQuota: 35,
+    }).ok,
+    false,
+  );
+
+  // Disabled package in Firestore MUST be rejected
+  assert.equal(
+    validatePublicBookingPricing({
+      packageId: 'solo-basic',
+      pkgDoc: { id: 'solo-basic', price: 49_000, retouchCount: 5, enabled: false },
+      peopleCount: 1,
+      totalAmount: 49_000,
+      depositAmount: 20_000,
+      discountAmount: 0,
+      promoCode: '',
+      retouchQuota: 5,
+    }).ok,
+    false,
+  );
+});
+
+test('toFirestoreValue encodes safe integers, unsafe large numbers, and non-finite numbers safely', () => {
+  assert.deepEqual(toFirestoreValue(42), { integerValue: '42' });
+  assert.deepEqual(toFirestoreValue(12.5), { doubleValue: 12.5 });
+  assert.deepEqual(toFirestoreValue(NaN), { nullValue: null });
+  assert.deepEqual(toFirestoreValue(Infinity), { nullValue: null });
+  assert.deepEqual(toFirestoreValue(-Infinity), { nullValue: null });
+  assert.deepEqual(toFirestoreValue(1e21), { doubleValue: 1e21 });
+});
+
+test('getLimiterShardName hashes keys deterministically into fixed 32 shards', () => {
+  const seen = new Set<string>();
+  for (let i = 0; i < 200; i += 1) {
+    const shard = getLimiterShardName(`gallery-pin:192.0.2.${i}:NS261201`, 32);
+    assert.match(shard, /^shard-(?:[0-9]|[12][0-9]|3[01])$/);
+    assert.equal(shard, getLimiterShardName(`gallery-pin:192.0.2.${i}:NS261201`, 32));
+    seen.add(shard);
+  }
+  assert.ok(seen.size > 16);
+});
+
+test('driveClient uses resumable upload for large files and rejects trashed files on stream', async () => {
+  const originalFetch = globalThis.fetch;
+  const calls: Array<{ url: string; method: string; headers: Record<string, string> }> = [];
+
+  globalThis.fetch = async (input, init) => {
+    const url = String(input);
+    const method = (init?.method || 'GET').toUpperCase();
+    const hdrs: Record<string, string> = {};
+    if (init?.headers) {
+      new Headers(init.headers).forEach((v, k) => {
+        hdrs[k.toLowerCase()] = v;
+      });
+    }
+    calls.push({ url, method, headers: hdrs });
+
+    if (url === 'https://oauth2.googleapis.com/token') {
+      return new Response(JSON.stringify({ access_token: 'drive-token', expires_in: 3600 }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }
+    if (url.includes('uploadType=resumable') && method === 'POST') {
+      return new Response(null, {
+        status: 200,
+        headers: { Location: 'https://www.googleapis.com/upload/drive/v3/files?uploadType=resumable&upload_id=abc123' },
+      });
+    }
+    if (url.includes('upload_id=abc123') && method === 'PUT') {
+      return new Response(
+        JSON.stringify({ id: '1DriveFileIdABCDEF123456', name: 'RAW_001.CR3', mimeType: 'image/x-canon-cr3', size: '12582912' }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      );
+    }
+    if (url.includes('fields=name,mimeType,size,trashed') || url.includes('fields=name,mimeType,thumbnailLink,trashed')) {
+      return new Response(
+        JSON.stringify({ name: 'deleted.jpg', mimeType: 'image/jpeg', trashed: true, thumbnailLink: 'https://lh3.googleusercontent.com/x=s220' }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      );
+    }
+    if (url.includes('alt=media')) {
+      return new Response(new Uint8Array([0xff, 0xd8, 0xff]), { status: 200 });
+    }
+    throw new Error(`Unexpected URL: ${url}`);
+  };
+
+  const mockEnv = {
+    GOOGLE_OAUTH_CLIENT_ID: 'cid',
+    GOOGLE_OAUTH_CLIENT_SECRET: 'csec',
+    GOOGLE_OAUTH_REFRESH_TOKEN: 'rtok',
+  } as never;
+
+  try {
+    const blob = new Blob([new Uint8Array(64)], { type: 'image/x-canon-cr3' });
+    const uploaded = await uploadFileToDrive(mockEnv, 'folder-1234567890', 'RAW_001.CR3', 'image/x-canon-cr3', blob);
+    assert.equal(uploaded.id, '1DriveFileIdABCDEF123456');
+    assert.equal(uploaded.size, 12582912);
+    assert.ok(calls.some((c) => c.method === 'POST' && c.url.includes('uploadType=resumable')));
+    const putCall = calls.find((c) => c.method === 'PUT' && c.url.includes('upload_id=abc123'));
+    assert.ok(putCall);
+    assert.equal(putCall.headers['content-type'], 'image/x-canon-cr3');
+    assert.equal(putCall.headers['content-length'], '64');
+
+    await assert.rejects(
+      () => streamFileFromDrive(mockEnv, '1TrashedFileId1234567890'),
+      /FILE_TRASHED/,
+    );
+    await assert.rejects(
+      () => streamPreviewThumbnailFromDrive(mockEnv, '1TrashedFileId1234567890', 720),
+      /FILE_TRASHED/,
+    );
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test('validatePublicBookingPricing enforces Firestore promo_codes & active seasonal rules (allows real >35% Admin promos, blocks fake/out-of-season codes)', () => {
+  const dec20VnMs = Date.parse('2026-12-20T05:00:00Z'); // 12:00 VN Dec 20 (Christmas season)
+  const customPromos = [
+    {
+      code: 'VIP50',
+      discountType: 'percent',
+      discountValue: 50,
+      minOrder: 100_000,
+      enabled: true,
+    },
+    {
+      code: 'OLD20',
+      discountType: 'percent',
+      discountValue: 20,
+      minOrder: 0,
+      enabled: false,
+    },
+  ];
+
+  // Legitimate 50% Admin promo on 199k school-sport-recap -> 100k off, 99k total, 20k deposit
+  assert.equal(
+    validatePublicBookingPricing({
+      packageId: 'school-sport-recap',
+      pkgDoc: null,
+      peopleCount: 1,
+      totalAmount: 99_000,
+      depositAmount: 20_000,
+      discountAmount: 100_000,
+      promoCode: 'VIP50',
+      retouchQuota: 12,
+      promoDocs: customPromos,
+      campaignDocs: [],
+      addonDocs: [],
+      nowMs: dec20VnMs,
+    }).ok,
+    true,
+  );
+
+  // Bogus fake promo code claiming 20% off is blocked
+  assert.equal(
+    validatePublicBookingPricing({
+      packageId: 'school-sport-recap',
+      pkgDoc: null,
+      peopleCount: 1,
+      totalAmount: 159_000,
+      depositAmount: 48_000,
+      discountAmount: 40_000,
+      promoCode: 'FAKE_HACK',
+      retouchQuota: 12,
+      promoDocs: customPromos,
+      campaignDocs: [],
+      addonDocs: [],
+      nowMs: dec20VnMs,
+    }).ok,
+    false,
+  );
+
+  // Disabled custom promo is blocked
+  assert.equal(
+    validatePublicBookingPricing({
+      packageId: 'school-sport-recap',
+      pkgDoc: null,
+      peopleCount: 1,
+      totalAmount: 159_000,
+      depositAmount: 48_000,
+      discountAmount: 40_000,
+      promoCode: 'OLD20',
+      retouchQuota: 12,
+      promoDocs: customPromos,
+      campaignDocs: [],
+      addonDocs: [],
+      nowMs: dec20VnMs,
+    }).ok,
+    false,
+  );
+
+  // Out-of-season TET2026 in December is blocked
+  assert.equal(
+    validatePublicBookingPricing({
+      packageId: 'school-sport-recap',
+      pkgDoc: null,
+      peopleCount: 1,
+      totalAmount: 179_000,
+      depositAmount: 54_000,
+      discountAmount: 20_000,
+      promoCode: 'TET2026',
+      retouchQuota: 12,
+      promoDocs: customPromos,
+      campaignDocs: [],
+      addonDocs: [],
+      nowMs: dec20VnMs,
+    }).ok,
+    false,
+  );
+
+  // Active Christmas free_addon NOEL2026 in December allows 25k discount (when fast-delivery selected) or 0đ gift
+  assert.equal(
+    validatePublicBookingPricing({
+      packageId: 'solo-night',
+      pkgDoc: null,
+      peopleCount: 1,
+      totalAmount: 79_000,
+      depositAmount: 20_000,
+      discountAmount: 25_000,
+      promoCode: 'NOEL2026',
+      retouchQuota: 6,
+      promoDocs: customPromos,
+      campaignDocs: [],
+      addonDocs: [],
+      nowMs: dec20VnMs,
+    }).ok,
+    true,
+  );
+  assert.equal(
+    validatePublicBookingPricing({
+      packageId: 'solo-night',
+      pkgDoc: null,
+      peopleCount: 1,
+      totalAmount: 79_000,
+      depositAmount: 20_000,
+      discountAmount: 0,
+      promoCode: 'NOEL2026',
+      retouchQuota: 6,
+      promoDocs: customPromos,
+      campaignDocs: [],
+      addonDocs: [],
+      nowMs: dec20VnMs,
+    }).ok,
+    true,
+  );
 });

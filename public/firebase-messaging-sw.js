@@ -1,4 +1,11 @@
 /* Nostaldern Admin Push Notification Service Worker (FCM Web Push) */
+function sanitizeTargetUrl(raw) {
+  if (typeof raw === 'string' && raw.startsWith('/') && !raw.startsWith('//') && !raw.startsWith('/\\')) {
+    return raw;
+  }
+  return '/?mode=admin';
+}
+
 self.addEventListener('install', () => {
   self.skipWaiting();
 });
@@ -19,7 +26,7 @@ self.addEventListener('push', (event) => {
   const data = payload.data || {};
   const title = notif.title || 'Nostaldern Admin Studio';
   const body = notif.body || 'Có cập nhật mới từ hệ thống đặt lịch.';
-  const targetUrl = data.url || '/?mode=admin';
+  const targetUrl = sanitizeTargetUrl(data.url);
 
   event.waitUntil(
     self.registration.showNotification(title, {
@@ -35,7 +42,7 @@ self.addEventListener('push', (event) => {
 
 self.addEventListener('notificationclick', (event) => {
   event.notification.close();
-  const targetUrl = (event.notification.data && event.notification.data.url) || '/?mode=admin';
+  const targetUrl = sanitizeTargetUrl(event.notification.data && event.notification.data.url);
 
   event.waitUntil(
     self.clients.matchAll({ type: 'window', includeUncontrolled: true }).then((clientList) => {

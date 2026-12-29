@@ -1,7 +1,7 @@
 import { Check, Pencil, Plus, Tag, Trash2 } from 'lucide-react';
 import { useState } from 'react';
 import { AddonItem, CustomPromoCode, SeasonalCampaign } from '../../types/studio';
-import { formatVnd } from '../../utils/studioLogic';
+import { formatVnd, hasCampaignPromoCodeCollision } from '../../utils/studioLogic';
 
 interface AdminPromosPanelProps {
   customPromos: CustomPromoCode[];
@@ -53,18 +53,40 @@ export function AdminPromosPanel({
       return;
     }
 
+    const duplicatePromo = customPromos.find(
+      (p) => p.code.trim().toUpperCase() === cleanedCode && p.id !== editingId,
+    );
+    if (duplicatePromo) {
+      setError(`Mã giảm giá "${cleanedCode}" đã tồn tại. Vui lòng chọn mã khác hoặc sửa mã đang có.`);
+      return;
+    }
+
+    const duplicateCampaign = campaigns.find(
+      (campaign) => campaign.promoCode.trim().toUpperCase() === cleanedCode,
+    );
+    if (hasCampaignPromoCodeCollision(cleanedCode, campaigns) && duplicateCampaign) {
+      setError(
+        `Mã "${cleanedCode}" đang được dùng cho chiến dịch ${duplicateCampaign.shortName}. Hãy chọn mã khác để không ghi đè ưu đãi mùa.`,
+      );
+      return;
+    }
+
     const chosenAddon = toggleAddons.find((a) => a.id === freeAddonId);
+    const rawVal = Math.max(0, Math.round(Number(discountValue) || 0));
     const finalValue =
       discountType === 'free_addon'
-        ? chosenAddon?.price ?? discountValue
-        : Math.max(0, Number(discountValue) || 0);
+        ? Math.min(50_000_000, chosenAddon?.price ?? rawVal)
+        : discountType === 'percent'
+          ? Math.min(100, rawVal)
+          : Math.min(50_000_000, rawVal);
+    const safeMinOrder = Math.min(50_000_000, Math.max(0, Math.round(Number(minOrder) || 0)));
 
     const autoLabel =
       discountType === 'percent'
-        ? `Giảm ${finalValue}% (đơn từ ${formatVnd(minOrder)})`
+        ? `Giảm ${finalValue}% (đơn từ ${formatVnd(safeMinOrder)})`
         : discountType === 'free_addon'
-          ? `Tặng ${chosenAddon?.name || 'Add-on'} (đơn từ ${formatVnd(minOrder)})`
-          : `Giảm ${formatVnd(finalValue)} (đơn từ ${formatVnd(minOrder)})`;
+          ? `Tặng ${chosenAddon?.name || 'Add-on'} (đơn từ ${formatVnd(safeMinOrder)})`
+          : `Giảm ${formatVnd(finalValue)} (đơn từ ${formatVnd(safeMinOrder)})`;
 
     const existing = editingId ? customPromos.find((p) => p.id === editingId) : null;
 
@@ -75,7 +97,7 @@ export function AdminPromosPanel({
       discountType,
       discountValue: finalValue,
       freeAddonId: discountType === 'free_addon' ? freeAddonId : undefined,
-      minOrder: Math.max(0, Number(minOrder) || 0),
+      minOrder: safeMinOrder,
       enabled: existing ? existing.enabled : true,
       expiresAt: expiresAt.trim() || undefined,
       note: note.trim() || undefined,
@@ -146,9 +168,13 @@ export function AdminPromosPanel({
             <select
               id="promo-type"
               value={discountType}
-              onChange={(e) =>
-                setDiscountType(e.target.value as 'fixed' | 'percent' | 'free_addon')
-              }
+              onChange={(e) => {
+                const nextType = e.target.value as 'fixed' | 'percent' | 'free_addon';
+                setDiscountType(nextType);
+                if (nextType === 'percent') {
+                  setDiscountValue((v) => Math.min(100, Math.max(0, v)));
+                }
+              }}
               className="mt-1 w-full rounded-xl border border-hairline bg-canvas px-3.5 py-2 text-sm text-ink"
             >
               <option value="fixed">Giảm thẳng tiền (VNĐ)</option>
@@ -184,10 +210,15 @@ export function AdminPromosPanel({
                 id="promo-val"
                 type="number"
                 min={0}
-                max={discountType === 'percent' ? 100 : 10000000}
+                max={discountType === 'percent' ? 100 : 50000000}
                 step={discountType === 'percent' ? 1 : 1000}
                 value={discountValue}
-                onChange={(e) => setDiscountValue(Math.max(0, Number(e.target.value) || 0))}
+                onChange={(e) => {
+                  const raw = Math.max(0, Math.round(Number(e.target.value) || 0));
+                  setDiscountValue(
+                    discountType === 'percent' ? Math.min(100, raw) : Math.min(50_000_000, raw),
+                  );
+                }}
                 className="font-mono-num mt-1 w-full rounded-xl border border-hairline bg-canvas px-3.5 py-2 text-sm text-ink"
               />
             </div>
@@ -201,9 +232,12 @@ export function AdminPromosPanel({
               id="promo-min"
               type="number"
               min={0}
+              max={50000000}
               step={1000}
               value={minOrder}
-              onChange={(e) => setMinOrder(Math.max(0, Number(e.target.value) || 0))}
+              onChange={(e) =>
+                setMinOrder(Math.min(50_000_000, Math.max(0, Math.round(Number(e.target.value) || 0))))
+              }
               className="font-mono-num mt-1 w-full rounded-xl border border-hairline bg-canvas px-3.5 py-2 text-sm text-ink"
             />
           </div>
@@ -237,7 +271,7 @@ export function AdminPromosPanel({
         </div>
 
         {error && (
-          <p role="alert" className="mt-3 text-xs font-medium text-red-700">
+          <p role="alert" className="mt-3 text-xs font-medium text-red-700 dark:text-red-300">
             {error}
           </p>
         )}
@@ -266,7 +300,7 @@ export function AdminPromosPanel({
             Chưa có mã giảm giá riêng nào. Tạo mã đầu tiên ở khung phía trên!
           </p>
         ) : (
-          <div className="mt-4 divide-y divide-black/10">
+          <div className="mt-4 divide-y divide-[var(--border-hairline)]">
             {customPromos.map((promo) => (
               <div
                 key={promo.id}
@@ -291,7 +325,7 @@ export function AdminPromosPanel({
                     </span>
                     <span
                       className={`text-xs font-semibold ${
-                        promo.enabled ? 'text-emerald-700' : 'text-ink-muted'
+                        promo.enabled ? 'text-emerald-700 dark:text-emerald-400' : 'text-ink-muted'
                       }`}
                     >
                       {promo.enabled ? 'Đang bật' : 'Đang tắt'}
@@ -325,9 +359,14 @@ export function AdminPromosPanel({
                   </button>
                   <button
                     type="button"
-                    onClick={() => onDeletePromo(promo.id)}
+                    onClick={() => {
+                      if (editingId === promo.id) {
+                        resetForm();
+                      }
+                      onDeletePromo(promo.id);
+                    }}
                     aria-label={`Xóa mã ${promo.code}`}
-                    className="rounded-lg border border-hairline bg-canvas p-2 text-red-700 hover:bg-red-50"
+                    className="rounded-lg border border-hairline bg-canvas p-2 text-red-700 hover:bg-red-50 dark:text-red-300 dark:hover:bg-red-950/40"
                   >
                     <Trash2 className="h-3.5 w-3.5" />
                   </button>

@@ -87,6 +87,7 @@ export default defineConfig(({command, mode}) => {
           skipWaiting: true,
           clientsClaim: true,
           cleanupOutdatedCaches: true,
+          navigateFallbackDenylist: [/^\/api\//],
           // Precache only core app shell & small icons; large showcase images load lazily via CacheFirst runtimeCaching
           globPatterns: ['**/*.{js,css,html,ico,svg,woff,woff2}'],
           maximumFileSizeToCacheInBytes: 2 * 1024 * 1024,
@@ -159,16 +160,16 @@ export default defineConfig(({command, mode}) => {
         },
       },
     ],
-    esbuild:
-      command === 'build'
-        ? {
-            drop: ['debugger'],
-            pure: ['console.log', 'console.debug', 'console.info'],
-          }
-        : undefined,
     build: {
       sourcemap: false,
+      minify: 'oxc',
       rollupOptions: {
+        treeshake:
+          command === 'build'
+            ? {
+                manualPureFunctions: ['console.log', 'console.debug', 'console.info'],
+              }
+            : undefined,
         output: {
           manualChunks(id) {
             if (!id.includes('node_modules')) return undefined;

@@ -35,6 +35,10 @@ import {
 } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
 import { DEFAULT_SEASONAL_CAMPAIGNS, TIME_SLOTS } from '../data/catalog';
+import {
+  clearSavedAdminBridgeConfig,
+  hydrateAdminBridgeConfig,
+} from '../services/bridgeApi';
 import { subscribeAllChatThreadsForAdmin } from '../services/chatStore';
 import { isVerifiedAdminUser, signInWithGoogle, signOutUser } from '../services/firebase';
 import {
@@ -78,6 +82,7 @@ import {
   generatePin,
   generateRawFilterScripts,
   getTodayVnIso,
+  requiresCompletedDepositBeforeStatus,
 } from '../utils/studioLogic';
 import { loadAdminPrefs, saveAdminPrefs } from '../utils/adminPrefs';
 import { isLocalhostHostname } from '../utils/uiUxHelpers';
@@ -121,10 +126,15 @@ interface AdminViewProps {
   onUpdateCampaign: (next: SeasonalCampaign) => void;
   onUpsertOverride: (ov: DateOverride) => void;
   onDeleteOverride: (dateStr: string) => void;
-  onCreateBookingManual: (booking: BookingRecord) => void;
-  onUpdateBooking: (updated: BookingRecord) => void;
+  onCreateBookingManual: (
+    booking: BookingRecord,
+  ) => void | Promise<{ ok: boolean; error?: string; localOnly?: boolean }>;
+  onUpdateBooking: (updated: BookingRecord, options?: { skipCloudSync?: boolean }) => void;
   onDeleteBooking: (bookingCode: string) => void;
-  onUpdateGallery: (updated: GalleryRecord, options?: { skipCloudSync?: boolean }) => void;
+  onUpdateGallery: (
+    updated: GalleryRecord,
+    options?: { skipCloudSync?: boolean; mergePhoto?: GalleryPhoto },
+  ) => void;
   onMergeCloudGalleries?: (incoming: GalleryRecord[]) => void;
   onPreviewSeasonOnHome: (seasonId: SeasonId) => void;
   onImportFullBackup: (backup: Record<string, unknown>) => boolean;
@@ -140,6 +150,11 @@ const KANBAN_STATUSES: { id: BookingStatus; label: string }[] = [
   { id: 'retouching', label: 'Đang Retouch' },
   { id: 'delivered', label: 'Đã giao' },
 ];
+
+const CANCELLED_STATUS_COLUMN: { id: BookingStatus; label: string } = {
+  id: 'cancelled',
+  label: 'Đơn đã hủy',
+};
 
 const WEEKDAYS_ORDER = [
   { day: 1, label: 'Thứ 2' },
@@ -204,21 +219,39 @@ export function AdminView({
   const [authError, setAuthError] = useState<string | null>(null);
   const [screenLocked, setScreenLocked] = useState<boolean>(() => {
     if (typeof window === 'undefined') return false;
-    return window.sessionStorage.getItem('nostaldern_admin_locked') === '1';
+    return window.localStorage.getItem('nostaldern_admin_locked') === '1';
   });
   const [lockReason, setLockReason] = useState<'idle' | 'manual' | null>(() => {
     if (typeof window === 'undefined') return null;
-    return window.sessionStorage.getItem('nostaldern_admin_locked') === '1' ? 'manual' : null;
+    return window.localStorage.getItem('nostaldern_admin_locked') === '1' ? 'manual' : null;
   });
+
+  // Hydrate saved Worker bridge credentials immediately when AdminView mounts
+  useEffect(() => {
+    hydrateAdminBridgeConfig();
+  }, []);
 
   useEffect(() => {
     if (typeof window === 'undefined') return;
     if (screenLocked) {
-      window.sessionStorage.setItem('nostaldern_admin_locked', '1');
+      window.localStorage.setItem('nostaldern_admin_locked', '1');
     } else {
-      window.sessionStorage.removeItem('nostaldern_admin_locked');
+      window.localStorage.removeItem('nostaldern_admin_locked');
     }
   }, [screenLocked]);
+
+  // Synchronize Admin lock screen state across tabs via localStorage storage events
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const onStorage = (e: StorageEvent) => {
+      if (e.key !== 'nostaldern_admin_locked') return;
+      const nextLocked = e.newValue === '1';
+      setScreenLocked(nextLocked);
+      setLockReason(nextLocked ? 'manual' : null);
+    };
+    window.addEventListener('storage', onStorage);
+    return () => window.removeEventListener('storage', onStorage);
+  }, []);
   const lastActivityRef = useRef<number>(Date.now());
   const [activeTab, setActiveTabState] = useState<AdminSectionId>(
     () => loadAdminPrefs().activeTab,
@@ -265,6 +298,15 @@ export function AdminView({
   const [manualPackageId, setManualPackageId] = useState<string>(packages[0]?.id ?? 'solo-standard');
   const [manualNotes, setManualNotes] = useState('');
   const [manualDeposited, setManualDeposited] = useState(true);
+  const [manualSubmitting, setManualSubmitting] = useState(false);
+  const [manualError, setManualError] = useState<string | null>(null);
+  const [depositPrompt, setDepositPrompt] = useState<{
+    booking: BookingRecord;
+    nextStatus: BookingStatus;
+    amountInput: string;
+    error: string | null;
+    confirmOverpay: boolean;
+  } | null>(null);
 
   // Schedule profile creation state
   const [newProfileName, setNewProfileName] = useState('');
@@ -286,6 +328,34 @@ export function AdminView({
   const [galleryFilename, setGalleryFilename] = useState('');
   const [scriptLang, setScriptLang] = useState<'powershell' | 'python'>('powershell');
   const [copiedScript, setCopiedScript] = useState(false);
+
+  const selectedGallery: GalleryRecord | undefined = selectedGalleryCode
+    ? galleries.find((g) => g.bookingCode.toUpperCase() === selectedGalleryCode.toUpperCase())
+    : galleries[0];
+  const selectedBookingMissingGallery =
+    !selectedGallery && selectedGalleryCode
+      ? bookings.find((b) => b.bookingCode.toUpperCase() === selectedGalleryCode.toUpperCase())
+      : undefined;
+
+  const [driveUrlDraft, setDriveUrlDraft] = useState(selectedGallery?.driveFolderUrl || '');
+  const driveUrlTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    if (driveUrlTimerRef.current !== null) {
+      window.clearTimeout(driveUrlTimerRef.current);
+      driveUrlTimerRef.current = null;
+    }
+    setDriveUrlDraft(selectedGallery?.driveFolderUrl || '');
+  }, [selectedGallery?.bookingCode, selectedGallery?.driveFolderUrl]);
+
+  useEffect(() => {
+    return () => {
+      if (driveUrlTimerRef.current !== null) {
+        window.clearTimeout(driveUrlTimerRef.current);
+        driveUrlTimerRef.current = null;
+      }
+    };
+  }, []);
 
   const isRealAdmin = isVerifiedAdminUser(authUser);
   const hasAccess = isRealAdmin || (canUseLocalBypass && demoAccess);
@@ -474,7 +544,7 @@ export function AdminView({
           {authError && (
             <div
               role="alert"
-              className="mt-4 rounded-xl border border-amber-300 bg-amber-50 px-4 py-3 text-xs text-amber-900"
+              className="mt-4 rounded-xl border border-amber-300 bg-amber-50 px-4 py-3 text-xs text-amber-900 dark:border-amber-700/60 dark:bg-amber-950/40 dark:text-amber-200"
             >
               {authError}
             </div>
@@ -530,7 +600,7 @@ export function AdminView({
           {authError && (
             <div
               role="alert"
-              className="mt-4 rounded-xl border border-amber-300 bg-amber-50 px-3.5 py-2.5 text-left text-xs text-amber-900"
+              className="mt-4 rounded-xl border border-amber-300 bg-amber-50 px-3.5 py-2.5 text-left text-xs text-amber-900 dark:border-amber-700/60 dark:bg-amber-950/40 dark:text-amber-200"
             >
               {authError}
             </div>
@@ -578,11 +648,13 @@ export function AdminView({
             <button
               type="button"
               onClick={() => {
+                clearSavedAdminBridgeConfig();
                 setScreenLocked(false);
                 setLockReason(null);
                 setDemoAccess(false);
                 if (typeof window !== 'undefined') {
                   window.sessionStorage.removeItem('nostaldern_admin_session');
+                  window.localStorage.removeItem('nostaldern_admin_locked');
                 }
                 void signOutUser().catch(() => {});
                 onGoHome();
@@ -604,9 +676,6 @@ export function AdminView({
 
   const editingCampaign =
     campaigns.find((c) => c.id === editingSeasonId) ?? campaigns[0];
-
-  const selectedGallery =
-    galleries.find((g) => g.bookingCode === selectedGalleryCode) ?? galleries[0];
 
   const toggleProfileWeeklySlot = (dayOfWeek: number, slotId: TimeSlotId) => {
     const currentSlots = activeProfile.weeklySlots[dayOfWeek] ?? [];
@@ -738,12 +807,14 @@ export function AdminView({
     }
   };
 
-  const handleCreateManualBooking = (e: React.FormEvent) => {
+  const handleCreateManualBooking = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (manualSubmitting) return;
     if (!manualName.trim() || !manualPhone.trim()) return;
     const pkg = packages.find((p) => p.id === manualPackageId) ?? packages[0];
     if (!pkg) return;
 
+    setManualError(null);
     const totalAmount = pkg.isPerStudent
       ? Math.max(pkg.minTotal ?? 250000, (pkg.minStudents ?? 20) * pkg.price)
       : pkg.price;
@@ -781,11 +852,21 @@ export function AdminView({
       confirmedAtIso: manualDeposited ? nowIso : undefined,
     };
 
-    onCreateBookingManual(record);
-    setManualName('');
-    setManualPhone('');
-    setManualNotes('');
-    setShowManualForm(false);
+    setManualSubmitting(true);
+    try {
+      const res = await onCreateBookingManual(record);
+      if (res && !res.ok) {
+        setManualError(res.error || 'Không thể lưu đơn thủ công lên hệ thống.');
+        return;
+      }
+      setManualName('');
+      setManualPhone('');
+      setManualNotes('');
+      setManualError(null);
+      setShowManualForm(false);
+    } finally {
+      setManualSubmitting(false);
+    }
   };
 
   const NAV_GROUPS: {
@@ -901,7 +982,15 @@ export function AdminView({
           ) : (
             <button
               type="button"
-              onClick={() => signOutUser()}
+              onClick={() => {
+                clearSavedAdminBridgeConfig();
+                setDemoAccess(false);
+                if (typeof window !== 'undefined') {
+                  window.sessionStorage.removeItem('nostaldern_admin_session');
+                  window.localStorage.removeItem('nostaldern_admin_locked');
+                }
+                void signOutUser().catch(() => {});
+              }}
               className="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-xl border border-hairline bg-surface px-3.5 py-2 text-xs font-semibold text-ink"
             >
               <LogOut className="h-3.5 w-3.5" />
@@ -917,10 +1006,10 @@ export function AdminView({
           role="status"
           className={`mt-4 flex flex-wrap items-center justify-between gap-3 rounded-2xl border px-4 py-3 text-xs ${
             updateError
-              ? 'border-red-300 bg-red-50 text-red-900'
+              ? 'border-red-300 bg-red-50 text-red-900 dark:border-red-800/60 dark:bg-red-950/40 dark:text-red-200'
               : updateNotice
-                ? 'border-emerald-300 bg-emerald-50 text-emerald-950'
-                : 'border-amber-300 bg-amber-50 text-amber-950'
+                ? 'border-emerald-300 bg-emerald-50 text-emerald-950 dark:border-emerald-700/60 dark:bg-emerald-950/40 dark:text-emerald-200'
+                : 'border-amber-300 bg-amber-50 text-amber-950 dark:border-amber-700/60 dark:bg-amber-950/40 dark:text-amber-200'
           }`}
         >
           <div className="min-w-0 flex-1">
@@ -930,7 +1019,7 @@ export function AdminView({
               <p className="font-semibold">{updateNotice}</p>
             ) : (
               <p>
-                <strong className="text-amber-900">
+                <strong className="text-amber-900 dark:text-amber-200">
                   Hệ thống chưa đồng bộ mới nhất:
                 </strong>{' '}
                 {systemStatus.behindCount > 0 && (
@@ -1274,7 +1363,7 @@ export function AdminView({
                         <span className="font-mono-num font-bold text-ink">
                           {camp.promoCode || 'Chuẩn'}
                         </span>
-                        <span className={isLive ? 'font-bold text-emerald-700' : 'text-ink-muted'}>
+                        <span className={isLive ? 'font-bold text-emerald-700 dark:text-emerald-400' : 'text-ink-muted'}>
                           {isLive ? 'Đang chạy' : camp.enabled ? 'Sẵn sàng' : 'Đang tắt'}
                         </span>
                       </div>
@@ -1299,7 +1388,7 @@ export function AdminView({
                         onChange={(e) =>
                           onUpdateCampaign({ ...editingCampaign, enabled: e.target.checked })
                         }
-                        className="h-4 w-4 accent-black"
+                        className="h-4 w-4 accent-[var(--accent-season)]"
                       />
                       Bật mùa này
                     </label>
@@ -1431,12 +1520,17 @@ export function AdminView({
                     </label>
                     <select
                       value={editingCampaign.discountType}
-                      onChange={(e) =>
+                      onChange={(e) => {
+                        const nextType = e.target.value as 'fixed' | 'percent' | 'free_addon';
                         onUpdateCampaign({
                           ...editingCampaign,
-                          discountType: e.target.value as 'fixed' | 'percent' | 'free_addon',
-                        })
-                      }
+                          discountType: nextType,
+                          discountValue:
+                            nextType === 'percent'
+                              ? Math.min(100, Math.max(0, editingCampaign.discountValue))
+                              : editingCampaign.discountValue,
+                        });
+                      }}
                       className="mt-1.5 w-full rounded-xl border border-hairline bg-canvas px-3.5 py-2 text-sm text-ink"
                     >
                       <option value="fixed">Giảm tiền trực tiếp (VNĐ)</option>
@@ -1454,13 +1548,19 @@ export function AdminView({
                       </label>
                       <input
                         type="number"
+                        min={0}
+                        max={editingCampaign.discountType === 'percent' ? 100 : 50000000}
                         value={editingCampaign.discountValue}
-                        onChange={(e) =>
+                        onChange={(e) => {
+                          const raw = Math.max(0, Number(e.target.value) || 0);
                           onUpdateCampaign({
                             ...editingCampaign,
-                            discountValue: Math.max(0, Number(e.target.value) || 0),
-                          })
-                        }
+                            discountValue:
+                              editingCampaign.discountType === 'percent'
+                                ? Math.min(100, raw)
+                                : Math.min(50_000_000, raw),
+                          });
+                        }}
                         className="font-mono-num mt-1.5 w-full rounded-xl border border-hairline bg-canvas px-3.5 py-2 text-sm text-ink"
                       />
                     </div>
@@ -1649,7 +1749,7 @@ export function AdminView({
                         <button
                           type="button"
                           onClick={() => onUpdateCampaign({ ...editingCampaign, heroImage: '' })}
-                          className="text-xs text-red-700 underline"
+                          className="text-xs text-red-700 underline dark:text-red-300"
                         >
                           Xóa
                         </button>
@@ -1841,7 +1941,7 @@ export function AdminView({
                         ))}
                       </tr>
                     </thead>
-                    <tbody className="divide-y divide-black/10">
+                    <tbody className="divide-y divide-[var(--border-hairline)]">
                       {WEEKDAYS_ORDER.map((row) => {
                         const enabled = activeProfile.weeklySlots[row.day] ?? [];
                         const isWeekend = row.day === 0 || row.day === 6;
@@ -1935,7 +2035,7 @@ export function AdminView({
                   <h3 className="text-base font-semibold text-ink">
                     Danh sách ngày ngoại lệ đang áp dụng ({dateOverrides.length})
                   </h3>
-                  <div className="mt-4 divide-y divide-black/10">
+                  <div className="mt-4 divide-y divide-[var(--border-hairline)]">
                     {dateOverrides.length === 0 ? (
                       <p className="py-4 text-xs text-ink-muted">Chưa có ngày khóa/mở lẻ nào.</p>
                     ) : (
@@ -1949,7 +2049,9 @@ export function AdminView({
                               {formatDateVi(ov.date)} ·{' '}
                               <span
                                 className={
-                                  ov.mode === 'closed' ? 'text-red-700' : 'text-emerald-700'
+                                  ov.mode === 'closed'
+                                    ? 'text-red-700 dark:text-red-300'
+                                    : 'text-emerald-700 dark:text-emerald-400'
                                 }
                               >
                                 {ov.mode === 'closed' ? 'Khóa cả ngày' : 'Mở full 3 ca'}
@@ -1961,7 +2063,7 @@ export function AdminView({
                             type="button"
                             onClick={() => onDeleteOverride(ov.date)}
                             aria-label={`Xóa ngoại lệ ngày ${ov.date}`}
-                            className="rounded-lg border border-hairline p-2 text-ink-muted hover:text-red-700"
+                            className="rounded-lg border border-hairline p-2 text-ink-muted hover:text-red-700 dark:hover:text-red-300"
                           >
                             <Trash2 className="h-4 w-4" />
                           </button>
@@ -1989,10 +2091,15 @@ export function AdminView({
               return matchesQuery && matchesStatus;
             });
 
+            const hasCancelled = filteredBookings.some((b) => b.status === 'cancelled');
             const visibleColumns =
               bookingStatusFilter === 'all'
-                ? KANBAN_STATUSES
-                : KANBAN_STATUSES.filter((c) => c.id === bookingStatusFilter);
+                ? hasCancelled
+                  ? [...KANBAN_STATUSES, CANCELLED_STATUS_COLUMN]
+                  : KANBAN_STATUSES
+                : bookingStatusFilter === 'cancelled'
+                  ? [CANCELLED_STATUS_COLUMN]
+                  : KANBAN_STATUSES.filter((c) => c.id === bookingStatusFilter);
 
             return (
               <div className="space-y-5">
@@ -2023,6 +2130,10 @@ export function AdminView({
                           {s.label} ({bookings.filter((b) => b.status === s.id).length})
                         </option>
                       ))}
+                      <option value="cancelled">
+                        {CANCELLED_STATUS_COLUMN.label} (
+                        {bookings.filter((b) => b.status === 'cancelled').length})
+                      </option>
                     </select>
                   </div>
 
@@ -2155,13 +2266,22 @@ export function AdminView({
                       </div>
                     </div>
 
+                    {manualError && (
+                      <p
+                        role="alert"
+                        className="mt-3 rounded-xl border border-red-300 bg-red-50 px-3.5 py-2 text-xs font-medium text-red-800 dark:border-red-800/60 dark:bg-red-950/40 dark:text-red-200"
+                      >
+                        {manualError}
+                      </p>
+                    )}
+
                     <div className="mt-4 flex flex-wrap items-center justify-between gap-4 border-t border-hairline pt-4">
                       <label className="flex cursor-pointer items-center gap-2 text-xs font-medium text-ink">
                         <input
                           type="checkbox"
                           checked={manualDeposited}
                           onChange={(e) => setManualDeposited(e.target.checked)}
-                          className="h-4 w-4 accent-black"
+                          className="h-4 w-4 accent-[var(--accent-season)]"
                         />
                         Đánh dấu đã nhận cọc (khóa lịch ngay lập tức)
                       </label>
@@ -2169,17 +2289,21 @@ export function AdminView({
                       <div className="flex items-center gap-2">
                         <button
                           type="button"
-                          onClick={() => setShowManualForm(false)}
+                          onClick={() => {
+                            setManualError(null);
+                            setShowManualForm(false);
+                          }}
                           className="rounded-xl border border-hairline bg-canvas px-4 py-2 text-xs font-semibold text-ink hover:bg-subtle"
                         >
                           Hủy
                         </button>
                         <button
                           type="submit"
-                          className="inline-flex items-center gap-1.5 rounded-xl bg-season px-5 py-2 text-xs font-semibold"
+                          disabled={manualSubmitting}
+                          className="inline-flex items-center gap-1.5 rounded-xl bg-season px-5 py-2 text-xs font-semibold disabled:opacity-60"
                         >
                           <Check className="h-3.5 w-3.5" />
-                          Lưu &amp; Khóa ca lịch
+                          {manualSubmitting ? 'Đang lưu Cloud...' : 'Lưu & Khóa ca lịch'}
                         </button>
                       </div>
                     </div>
@@ -2256,12 +2380,28 @@ export function AdminView({
                                   <select
                                     aria-label={`Đổi trạng thái đơn ${b.bookingCode}`}
                                     value={b.status}
-                                    onChange={(e) =>
+                                    onChange={(e) => {
+                                      const nextStatus = e.target.value as BookingStatus;
+                                      const requiresDepositCheck = requiresCompletedDepositBeforeStatus(
+                                        nextStatus,
+                                        b.paidAmount,
+                                        b.depositAmount,
+                                      );
+                                      if (requiresDepositCheck) {
+                                        setDepositPrompt({
+                                          booking: b,
+                                          nextStatus,
+                                          amountInput: String(Math.max(b.depositAmount, b.paidAmount)),
+                                          error: null,
+                                          confirmOverpay: false,
+                                        });
+                                        return;
+                                      }
                                       onUpdateBooking({
                                         ...b,
-                                        status: e.target.value as BookingStatus,
-                                      })
-                                    }
+                                        status: nextStatus,
+                                      });
+                                    }}
                                     className="min-w-[110px] flex-1 rounded-lg border border-hairline bg-surface px-2 py-1.5 text-[11px] font-medium text-ink"
                                   >
                                     {KANBAN_STATUSES.map((s) => (
@@ -2279,7 +2419,7 @@ export function AdminView({
                                         onUpdateBooking({
                                           ...b,
                                           status: 'deposited',
-                                          paidAmount: b.depositAmount,
+                                          paidAmount: Math.max(b.paidAmount, b.depositAmount),
                                           confirmedAtIso: new Date().toISOString(),
                                         })
                                       }
@@ -2345,7 +2485,7 @@ export function AdminView({
                                       type="button"
                                       onClick={() => setConfirmDeleteBookingCode(b.bookingCode)}
                                       aria-label={`Xóa đơn ${b.bookingCode}`}
-                                      className="rounded-lg border border-hairline bg-surface p-1.5 text-ink-muted hover:border-red-300 hover:text-red-700"
+                                      className="rounded-lg border border-hairline bg-surface p-1.5 text-ink-muted hover:border-red-300 hover:text-red-700 dark:hover:border-red-700 dark:hover:text-red-300"
                                     >
                                       <Trash2 className="h-3.5 w-3.5" />
                                     </button>
@@ -2366,24 +2506,113 @@ export function AdminView({
           {/* TAB: GALLERY UPLOADER, CANON DPP 4 & RAW .CR2/.CR3 SCRIPT */}
           {activeTab === 'gallery_raw' && !selectedGallery && (
             <div className="rounded-2xl border border-hairline bg-surface p-10 text-center">
-              <h2 className="text-base font-semibold text-ink">
-                Chưa có đơn hàng nào để mở Gallery &amp; Canon DPP 4
-              </h2>
-              <p className="mt-1.5 text-xs text-ink-secondary">
-                Khi có khách đặt lịch hoặc bạn tạo đơn thủ công, thư viện ảnh và công cụ lọc file
-                RAW mở Canon DPP 4 sẽ tự động hiện sẵn tại đây.
-              </p>
-              <button
-                type="button"
-                onClick={() => {
-                  setActiveTab('kanban');
-                  setShowManualForm(true);
-                }}
-                className="mt-4 inline-flex items-center gap-1.5 rounded-xl bg-season px-4 py-2 text-xs font-semibold"
-              >
-                <Plus className="h-3.5 w-3.5" />
-                Tạo đơn chụp mới
-              </button>
+              {selectedBookingMissingGallery ? (
+                <>
+                  <p className="font-mono-num text-xs font-bold text-season">
+                    Đơn {selectedBookingMissingGallery.bookingCode} · PIN{' '}
+                    {selectedBookingMissingGallery.galleryPin}
+                  </p>
+                  <h2 className="mt-1.5 text-base font-semibold text-ink">
+                    Đơn của {selectedBookingMissingGallery.customerName} chưa khởi tạo thư viện
+                    Gallery
+                  </h2>
+                  <p className="mx-auto mt-1.5 max-w-lg text-xs text-ink-secondary">
+                    Hệ thống không tự mở nhầm Gallery của đơn khác. Bạn có thể mở mục Kho ảnh &amp;
+                    Drive 5 TB để tạo thư mục Drive cho đơn này, hoặc tạo khung Gallery rỗng ngay
+                    tại đây.
+                  </p>
+                  <div className="mt-5 flex flex-wrap items-center justify-center gap-2.5">
+                    <button
+                      type="button"
+                      onClick={() => setActiveTab('photos')}
+                      className="inline-flex items-center gap-1.5 rounded-xl bg-season px-4 py-2 text-xs font-semibold text-[var(--accent-on)]"
+                    >
+                      <ImagePlus className="h-3.5 w-3.5" />
+                      Mở Kho Drive 5 TB cho đơn {selectedBookingMissingGallery.bookingCode}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const b = selectedBookingMissingGallery;
+                        onUpdateGallery({
+                          bookingCode: b.bookingCode,
+                          ownerUid: b.ownerUid,
+                          customerName: b.customerName,
+                          packageName: b.packageName,
+                          pin: b.galleryPin,
+                          driveFolderUrl: b.driveFolderUrl || '',
+                          rootFolderId: b.rootFolderId,
+                          rawFolderId: b.rawFolderId,
+                          retouchFolderId: b.retouchFolderId,
+                          retouchQuota: b.retouchQuota,
+                          selectionLocked: false,
+                          balancePaid: b.paidAmount >= b.totalAmount && b.totalAmount > 0,
+                          balanceAmount: Math.max(0, b.totalAmount - Math.max(b.paidAmount, b.depositAmount)),
+                          photos: [],
+                          updatedAtIso: new Date().toISOString(),
+                        });
+                      }}
+                      className="inline-flex items-center gap-1.5 rounded-xl border border-hairline bg-canvas px-4 py-2 text-xs font-semibold text-ink hover:bg-subtle"
+                    >
+                      <Plus className="h-3.5 w-3.5" />
+                      Khởi tạo khung Gallery ngay
+                    </button>
+                  </div>
+                  {galleries.length > 0 && (
+                    <div className="mt-5 flex items-center justify-center gap-2 text-xs">
+                      <span className="text-ink-muted">Hoặc chuyển sang Gallery đã có:</span>
+                      <select
+                        aria-label="Chọn đơn Gallery khác"
+                        value=""
+                        onChange={(e) => {
+                          if (e.target.value) setSelectedGalleryCode(e.target.value);
+                        }}
+                        className="rounded-xl border border-hairline bg-canvas px-3 py-1.5 text-xs font-semibold text-ink"
+                      >
+                        <option value="">-- Chọn đơn khác --</option>
+                        {galleries.map((g) => (
+                          <option key={g.bookingCode} value={g.bookingCode}>
+                            {g.bookingCode} — {g.customerName}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                  )}
+                </>
+              ) : (
+                <>
+                  <h2 className="text-base font-semibold text-ink">
+                    {selectedGalleryCode
+                      ? `Chưa tìm thấy Gallery cho đơn ${selectedGalleryCode}`
+                      : 'Chưa có đơn hàng nào để mở Gallery & Canon DPP 4'}
+                  </h2>
+                  <p className="mt-1.5 text-xs text-ink-secondary">
+                    Khi có khách đặt lịch hoặc bạn tạo đơn thủ công, thư viện ảnh và công cụ lọc
+                    file RAW mở Canon DPP 4 sẽ tự động hiện sẵn tại đây.
+                  </p>
+                  <div className="mt-4 flex flex-wrap items-center justify-center gap-2.5">
+                    <button
+                      type="button"
+                      onClick={() => setActiveTab('photos')}
+                      className="inline-flex items-center gap-1.5 rounded-xl border border-hairline bg-canvas px-4 py-2 text-xs font-semibold text-ink hover:bg-subtle"
+                    >
+                      <ImagePlus className="h-3.5 w-3.5 text-season" />
+                      Mở Kho Drive 5 TB
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setActiveTab('kanban');
+                        setShowManualForm(true);
+                      }}
+                      className="inline-flex items-center gap-1.5 rounded-xl bg-season px-4 py-2 text-xs font-semibold"
+                    >
+                      <Plus className="h-3.5 w-3.5" />
+                      Tạo đơn chụp mới
+                    </button>
+                  </div>
+                </>
+              )}
             </div>
           )}
 
@@ -2490,7 +2719,7 @@ export function AdminView({
                               })
                             }
                             aria-label={`Xóa ảnh ${ph.filename}`}
-                            className="text-red-700"
+                            className="text-red-700 dark:text-red-300"
                           >
                             <Trash2 className="h-3 w-3" />
                           </button>
@@ -2515,10 +2744,34 @@ export function AdminView({
                     </label>
                     <input
                       type="url"
-                      value={selectedGallery.driveFolderUrl}
-                      onChange={(e) =>
-                        onUpdateGallery({ ...selectedGallery, driveFolderUrl: e.target.value })
-                      }
+                      value={driveUrlDraft}
+                      onChange={(e) => {
+                        const nextUrl = e.target.value;
+                        setDriveUrlDraft(nextUrl);
+                        if (driveUrlTimerRef.current !== null) {
+                          window.clearTimeout(driveUrlTimerRef.current);
+                        }
+                        const targetGallery = selectedGallery;
+                        driveUrlTimerRef.current = window.setTimeout(() => {
+                          driveUrlTimerRef.current = null;
+                          onUpdateGallery({
+                            ...targetGallery,
+                            driveFolderUrl: nextUrl,
+                            updatedAtIso: new Date().toISOString(),
+                          });
+                        }, 400);
+                      }}
+                      onBlur={() => {
+                        if (driveUrlTimerRef.current !== null) {
+                          window.clearTimeout(driveUrlTimerRef.current);
+                          driveUrlTimerRef.current = null;
+                          onUpdateGallery({
+                            ...selectedGallery,
+                            driveFolderUrl: driveUrlDraft,
+                            updatedAtIso: new Date().toISOString(),
+                          });
+                        }
+                      }}
                       className="mt-1.5 w-full rounded-xl border border-hairline bg-canvas px-3 py-2 text-xs text-ink"
                     />
                   </div>
@@ -2634,7 +2887,11 @@ export function AdminView({
           {/* TAB: QR STUDIO & VIETQR BANK SETTINGS */}
           {activeTab === 'qr_bank' && (
             <div className="space-y-6">
-              <QrStudioPanel bookings={bookings} activeCampaign={activeCampaign} />
+              <QrStudioPanel
+                bookings={bookings}
+                activeCampaign={activeCampaign}
+                packages={packages}
+              />
 
               <div className="rounded-2xl border border-hairline bg-surface p-6">
                 <h3 className="text-base font-semibold text-ink">
@@ -2773,6 +3030,222 @@ export function AdminView({
           )}
         </div>
       </div>
+
+      {/* Quick prompt for actual paid amount when switching an unpaid order to deposited/later status */}
+      {depositPrompt && (() => {
+        const rawTrimmed = depositPrompt.amountInput.trim();
+        const numericVal = rawTrimmed === '' ? Number.NaN : Number(rawTrimmed);
+        const parsedAmount =
+          Number.isFinite(numericVal) && Math.round(numericVal) > 0
+            ? Math.round(numericVal)
+            : null;
+        const isOverMaxCap = parsedAmount !== null && parsedAmount > 50_000_000;
+        const isBelowDeposit =
+          parsedAmount !== null && parsedAmount < depositPrompt.booking.depositAmount;
+        const isOverTotal =
+          parsedAmount !== null && !isOverMaxCap && parsedAmount > depositPrompt.booking.totalAmount;
+
+        return (
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="deposit-prompt-title"
+            onClick={() => setDepositPrompt(null)}
+            onKeyDown={(e) => {
+              if (e.key === 'Escape') setDepositPrompt(null);
+            }}
+            className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4 backdrop-blur-xs"
+          >
+            <form
+              noValidate
+              onClick={(e) => e.stopPropagation()}
+              onSubmit={(e) => {
+                e.preventDefault();
+                if (parsedAmount === null) {
+                  setDepositPrompt((prev) =>
+                    prev
+                      ? {
+                          ...prev,
+                          error: 'Vui lòng nhập số tiền thực nhận hợp lệ lớn hơn 0đ.',
+                        }
+                      : null,
+                  );
+                  return;
+                }
+                if (isOverMaxCap) {
+                  setDepositPrompt((prev) =>
+                    prev
+                      ? {
+                          ...prev,
+                          error: 'Số tiền thực nhận không được vượt quá 50.000.000đ.',
+                        }
+                      : null,
+                  );
+                  return;
+                }
+                if (isBelowDeposit) {
+                  setDepositPrompt((prev) =>
+                    prev
+                      ? {
+                          ...prev,
+                          error: 'Số tiền đã nhận phải đạt tối thiểu tiền cọc trước khi chuyển trạng thái.',
+                        }
+                      : null,
+                  );
+                  return;
+                }
+                if (isOverTotal && !depositPrompt.confirmOverpay) {
+                  setDepositPrompt((prev) =>
+                    prev
+                      ? {
+                          ...prev,
+                          error:
+                            'Vui lòng tích xác nhận thu vượt tổng đơn ban đầu (có phụ phí) trước khi lưu.',
+                        }
+                      : null,
+                  );
+                  return;
+                }
+                const { booking, nextStatus } = depositPrompt;
+                onUpdateBooking({
+                  ...booking,
+                  status: nextStatus,
+                  paidAmount: parsedAmount,
+                  ...(!booking.confirmedAtIso
+                    ? { confirmedAtIso: new Date().toISOString() }
+                    : {}),
+                });
+                setDepositPrompt(null);
+              }}
+              className="w-full max-w-sm rounded-2xl border border-hairline bg-surface p-6 shadow-xl"
+            >
+              <h3 id="deposit-prompt-title" className="text-base font-semibold text-ink">
+                Xác nhận số tiền thực nhận ({depositPrompt.booking.bookingCode})
+              </h3>
+              <p className="mt-1.5 text-xs leading-relaxed text-ink-secondary">
+                Bạn đang chuyển đơn của <strong>{depositPrompt.booking.customerName}</strong> sang{' '}
+                <strong>
+                  {KANBAN_STATUSES.find((s) => s.id === depositPrompt.nextStatus)?.label ??
+                    depositPrompt.nextStatus}
+                </strong>{' '}
+                nhưng đơn chưa ghi nhận tiền cọc. Nhập số tiền thực nhận để doanh thu khớp chuẩn:
+              </p>
+              <div className="mt-4">
+                <label
+                  htmlFor="deposit-prompt-amount"
+                  className="block text-xs font-medium text-ink-secondary"
+                >
+                  Số tiền thực nhận (VNĐ · cọc {formatVnd(depositPrompt.booking.depositAmount)} /
+                  tổng đơn {formatVnd(depositPrompt.booking.totalAmount)})
+                </label>
+                <input
+                  id="deposit-prompt-amount"
+                  type="number"
+                  min={depositPrompt.booking.depositAmount}
+                  max={50000000}
+                  step={1000}
+                  autoFocus
+                  aria-invalid={Boolean(depositPrompt.error || isOverMaxCap || isBelowDeposit)}
+                  value={depositPrompt.amountInput}
+                  onChange={(e) =>
+                    setDepositPrompt((prev) =>
+                      prev
+                        ? {
+                            ...prev,
+                            amountInput: e.target.value,
+                            error: null,
+                            confirmOverpay: false,
+                          }
+                        : null,
+                    )
+                  }
+                  className="font-mono-num mt-1.5 w-full rounded-xl border border-hairline bg-canvas px-3.5 py-2.5 text-sm font-bold text-ink"
+                />
+              </div>
+
+              {isOverMaxCap && (
+                <p
+                  role="alert"
+                  className="mt-2.5 rounded-xl border border-red-300 bg-red-50 px-3 py-2 text-xs font-medium text-red-800 dark:border-red-800/60 dark:bg-red-950/40 dark:text-red-200"
+                >
+                  Số tiền thực nhận không được vượt quá 50.000.000đ.
+                </p>
+              )}
+
+              {isBelowDeposit && (
+                <p
+                  role="alert"
+                  className="mt-2.5 rounded-xl border border-red-300 bg-red-50 px-3 py-2 text-xs font-medium text-red-800 dark:border-red-800/60 dark:bg-red-950/40 dark:text-red-200"
+                >
+                  Số tiền đã nhận phải đạt tối thiểu tiền cọc trước khi chuyển trạng thái.
+                </p>
+              )}
+
+              {isOverTotal && parsedAmount !== null && (
+                <div className="mt-3 rounded-xl border border-amber-300 bg-amber-50 p-3 text-xs text-amber-950 dark:border-amber-700/60 dark:bg-amber-950/40 dark:text-amber-200">
+                  <p className="leading-relaxed">
+                    Số tiền <strong className="font-mono-num">{formatVnd(parsedAmount)}</strong> lớn
+                    hơn tổng đơn ban đầu (
+                    <strong className="font-mono-num">
+                      {formatVnd(depositPrompt.booking.totalAmount)}
+                    </strong>
+                    ), có thể do phụ phí retouch thêm hoặc phát sinh.
+                  </p>
+                  <label className="mt-2.5 flex cursor-pointer items-start gap-2 font-semibold">
+                    <input
+                      type="checkbox"
+                      checked={depositPrompt.confirmOverpay}
+                      onChange={(e) =>
+                        setDepositPrompt((prev) =>
+                          prev
+                            ? {
+                                ...prev,
+                                confirmOverpay: e.target.checked,
+                                error: e.target.checked ? null : prev.error,
+                              }
+                            : null,
+                        )
+                      }
+                      className="mt-0.5 h-4 w-4 shrink-0 accent-[var(--accent-season)]"
+                    />
+                    <span>Xác nhận thu vượt tổng đơn ban đầu (có phụ phí)</span>
+                  </label>
+                </div>
+              )}
+
+              {depositPrompt.error && !isOverMaxCap && (
+                <p
+                  role="alert"
+                  className="mt-2.5 rounded-xl border border-red-300 bg-red-50 px-3 py-2 text-xs font-medium text-red-800 dark:border-red-800/60 dark:bg-red-950/40 dark:text-red-200"
+                >
+                  {depositPrompt.error}
+                </p>
+              )}
+
+              <div className="mt-5 flex justify-end gap-2">
+                <button
+                  type="button"
+                  onClick={() => setDepositPrompt(null)}
+                  className="rounded-xl border border-hairline bg-canvas px-4 py-2 text-xs font-semibold text-ink hover:bg-subtle"
+                >
+                  Hủy
+                </button>
+                <button
+                  type="submit"
+                  disabled={
+                    isBelowDeposit ||
+                    isOverMaxCap ||
+                    (isOverTotal && !depositPrompt.confirmOverpay)
+                  }
+                  className="rounded-xl bg-season px-4 py-2 text-xs font-semibold text-[var(--accent-on)] transition-opacity hover:opacity-90 disabled:opacity-50"
+                >
+                  Xác nhận lưu
+                </button>
+              </div>
+            </form>
+          </div>
+        );
+      })()}
     </section>
   );
 }

@@ -29,6 +29,7 @@ import { ADMIN_EMAIL, RETOUCH_TAGS } from '../data/catalog';
 import { signInWithGoogle, signOutUser } from '../services/firebase';
 import {
   formatFileSize,
+  GalleryUnlockError,
   isBridgeConfigured,
   resolvePhotoDownloadUrl,
   resolvePhotoPreviewUrl,
@@ -103,15 +104,22 @@ export function GalleryView({
   const [codeInput, setCodeInput] = useState(initialBookingCode || '');
   const [pinInput, setPinInput] = useState(initialPin || '');
   const [unlockedCode, setUnlockedCode] = useState<string | null>(null);
-  const [unlockedPin, setUnlockedPin] = useState<string>(initialPin || '');
+  const [unlockedPin, setUnlockedPin] = useState<string>('');
   const [remoteGallery, setRemoteGallery] = useState<GalleryRecord | null>(null);
   const [unlocking, setUnlocking] = useState(false);
   const [syncingSelection, setSyncingSelection] = useState(false);
+  const [lockingSelection, setLockingSelection] = useState(false);
+  const [selectionSyncError, setSelectionSyncError] = useState<string | null>(null);
+  const [pendingRetryLock, setPendingRetryLock] = useState(false);
   const [authError, setAuthError] = useState<string | null>(null);
   const [folderTab, setFolderTab] = useState<'all' | 'raw' | 'retouch'>('all');
   const [selectionFilter, setSelectionFilter] = useState<'all' | 'selected' | 'unselected'>('all');
   const [shareCopied, setShareCopied] = useState(false);
   const [referralCopied, setReferralCopied] = useState(false);
+  const [inAppLinkCopied, setInAppLinkCopied] = useState(false);
+  const [qrSaveHint, setQrSaveHint] = useState<string | null>(null);
+  const [qrSaveNeedsDirectLink, setQrSaveNeedsDirectLink] = useState(false);
+  const [paidMsgCopied, setPaidMsgCopied] = useState(false);
   const [activePhotoId, setActivePhotoId] = useState<string | null>(null);
   const [lightboxPhotoId, setLightboxPhotoId] = useState<string | null>(null);
   const [compareOpen, setCompareOpen] = useState(false);
@@ -121,23 +129,49 @@ export function GalleryView({
   const [qrBalanceError, setQrBalanceError] = useState(false);
   const selectionDebounceRef = useRef<number | null>(null);
   const selectionSeqRef = useRef(0);
+  const pendingDraftGalleryRef = useRef<GalleryRecord | null>(null);
+  const flushSelectionToWorkerRef = useRef<(next: GalleryRecord) => Promise<boolean>>(
+    async () => true,
+  );
+  const zipAbortRef = useRef<AbortController | null>(null);
+
+  const flushPendingDraft = useCallback(() => {
+    if (selectionDebounceRef.current !== null) {
+      window.clearTimeout(selectionDebounceRef.current);
+      selectionDebounceRef.current = null;
+    }
+    const pendingDraft = pendingDraftGalleryRef.current;
+    if (pendingDraft) {
+      pendingDraftGalleryRef.current = null;
+      void flushSelectionToWorkerRef.current(pendingDraft);
+    }
+  }, []);
 
   // Sync prefilled booking code / PIN when opened from OrderTrackerModal while Gallery is already mounted
   useEffect(() => {
-    if (initialBookingCode) setCodeInput(initialBookingCode);
-    if (initialPin) {
-      setPinInput(initialPin);
-      setUnlockedPin(initialPin);
+    const cleanCode = initialBookingCode.trim().toUpperCase();
+    if (cleanCode) setCodeInput(cleanCode);
+    if (initialPin) setPinInput(initialPin);
+    if (cleanCode && unlockedCode && cleanCode !== unlockedCode.toUpperCase()) {
+      flushPendingDraft();
+      zipAbortRef.current?.abort();
+      zipAbortRef.current = null;
+      setUnlockedCode(null);
+      setUnlockedPin('');
+      setRemoteGallery(null);
+      setActivePhotoId(null);
+      setLightboxPhotoId(null);
+      setBrokenPhotoIds({});
     }
-  }, [initialBookingCode, initialPin]);
+  }, [initialBookingCode, initialPin, unlockedCode, flushPendingDraft]);
 
   useEffect(() => {
     return () => {
-      if (selectionDebounceRef.current !== null) {
-        window.clearTimeout(selectionDebounceRef.current);
-      }
+      flushPendingDraft();
+      zipAbortRef.current?.abort();
+      zipAbortRef.current = null;
     };
-  }, []);
+  }, [flushPendingDraft]);
   const [checkingPayment, setCheckingPayment] = useState(false);
   const [brokenPhotoIds, setBrokenPhotoIds] = useState<Record<string, boolean>>({});
   const [pinLockout, setPinLockout] = useState<PinLockoutState>(() => readPinLockState());
@@ -156,9 +190,19 @@ export function GalleryView({
   // Immediately lock Gallery whenever Google session signs out
   useEffect(() => {
     if (!isVerifiedCustomer) {
+      if (selectionDebounceRef.current !== null) {
+        window.clearTimeout(selectionDebounceRef.current);
+        selectionDebounceRef.current = null;
+      }
+      pendingDraftGalleryRef.current = null;
+      zipAbortRef.current?.abort();
+      zipAbortRef.current = null;
       setUnlockedCode(null);
+      setUnlockedPin('');
       setRemoteGallery(null);
+      setActivePhotoId(null);
       setLightboxPhotoId(null);
+      setBrokenPhotoIds({});
     }
   }, [isVerifiedCustomer]);
 
@@ -180,8 +224,8 @@ export function GalleryView({
 
   const refreshFromWorkerRef = useRef<(manual?: boolean) => Promise<void>>(async () => {});
   const commitGalleryChangeRef = useRef<
-    (next: GalleryRecord, persistSelectionToCloud?: boolean) => Promise<void>
-  >(async () => {});
+    (next: GalleryRecord, persistSelectionToCloud?: boolean) => Promise<boolean>
+  >(async () => true);
 
   // Poll Worker when waiting for Round 2 balance payment webhook or cloud gallery changes
   const refreshFromWorker = useCallback(
@@ -191,8 +235,9 @@ export function GalleryView({
       try {
         const fresh = await unlockGalleryViaWorker(activeGallery.bookingCode, unlockedPin);
         if (fresh) {
+          setBrokenPhotoIds({});
           setRemoteGallery(fresh);
-          onUpdateGallery(fresh);
+          onUpdateGallery(fresh, { skipCloudSync: true });
         }
       } catch {
         // Ignore transient network failures
@@ -250,7 +295,7 @@ export function GalleryView({
           ...(patch.balancePaid !== undefined ? { balancePaid: patch.balancePaid } : {}),
           ...(patch.photos ? { photos: patch.photos } : {}),
         };
-        onUpdateGallery(merged);
+        onUpdateGallery(merged, { skipCloudSync: true });
         return merged;
       });
     });
@@ -341,9 +386,13 @@ export function GalleryView({
     return () => window.clearInterval(timer);
   }, [pinLockout]);
 
-  // Reset tamper shield when switching galleries or after balance is verified paid
+  // Reset tamper shield, broken thumbnails, and QR fallback hints when switching galleries or after balance is verified paid
   useEffect(() => {
     setWatermarkTampered(false);
+    setQrSaveHint(null);
+    setQrSaveNeedsDirectLink(false);
+    setQrBalanceError(false);
+    setBrokenPhotoIds({});
   }, [activeGallery?.bookingCode, activeGallery?.balancePaid]);
 
   // Watch unpaid photo grid for DevTools watermark deletion or CSS hiding
@@ -447,6 +496,7 @@ export function GalleryView({
           const cloudGallery = await unlockGalleryViaWorker(cleanCode, cleanPin);
           if (cloudGallery) {
             clearPinFailure();
+            setBrokenPhotoIds({});
             setRemoteGallery(cloudGallery);
             onUpdateGallery(cloudGallery, { skipCloudSync: true });
             setUnlockedCode(cloudGallery.bookingCode);
@@ -454,8 +504,15 @@ export function GalleryView({
             return;
           }
         } catch (err) {
-          const msg = err instanceof Error ? err.message : 'Sai mã đơn hoặc mã PIN 4 số.';
-          registerPinFailure(msg);
+          if (err instanceof GalleryUnlockError && err.kind === 'invalid_pin') {
+            registerPinFailure(err.message);
+          } else {
+            const msg =
+              err instanceof Error
+                ? err.message
+                : 'Không thể kết nối máy chủ Gallery. Vui lòng thử lại.';
+            setAuthError(msg);
+          }
           return;
         }
       }
@@ -470,12 +527,17 @@ export function GalleryView({
       }
       const isStudioAdmin = (authUser.email || '').toLowerCase() === ADMIN_EMAIL.toLowerCase();
       const boundUid = (matched.ownerUid || '').trim();
-      const isUnbound = !boundUid || boundUid === 'guest-web' || boundUid === 'admin-upload';
+      const isUnbound =
+        !boundUid ||
+        boundUid === 'guest-web' ||
+        boundUid === 'guest-local' ||
+        boundUid === 'admin-upload';
       if (!isUnbound && boundUid !== authUser.uid && !isStudioAdmin) {
         setAuthError('Bộ ảnh này thuộc tài khoản Google khác. Vui lòng đăng nhập đúng Gmail đã đặt lịch.');
         return;
       }
       clearPinFailure();
+      setBrokenPhotoIds({});
       setRemoteGallery(null);
       setUnlockedCode(matched.bookingCode);
       setUnlockedPin(cleanPin);
@@ -485,19 +547,39 @@ export function GalleryView({
   };
 
   const flushSelectionToWorker = useCallback(
-    async (next: GalleryRecord) => {
-      if (!bridgeActive || !unlockedPin) return;
+    async (next: GalleryRecord): Promise<boolean> => {
+      if (!bridgeActive || !unlockedPin) return true;
       const mySeq = ++selectionSeqRef.current;
       setSyncingSelection(true);
       try {
-        await saveGallerySelectionViaWorker(
+        const ok = await saveGallerySelectionViaWorker(
           next.bookingCode,
           unlockedPin,
           next.photos,
           next.selectionLocked,
         );
-      } catch {
-        // Keep local state resilient if network blips
+        if (!ok) {
+          if (mySeq === selectionSeqRef.current) {
+            setSelectionSyncError(
+              'Chưa lưu được danh sách ảnh lên máy chủ. Vui lòng kiểm tra mạng và bấm thử lại.',
+            );
+          }
+          return false;
+        }
+        if (mySeq === selectionSeqRef.current) {
+          setSelectionSyncError(null);
+          setPendingRetryLock(false);
+        }
+        return true;
+      } catch (err) {
+        if (mySeq === selectionSeqRef.current) {
+          setSelectionSyncError(
+            err instanceof Error
+              ? err.message
+              : 'Chưa lưu được danh sách ảnh lên máy chủ. Vui lòng kiểm tra mạng và bấm thử lại.',
+          );
+        }
+        return false;
       } finally {
         if (mySeq === selectionSeqRef.current) {
           setSyncingSelection(false);
@@ -506,12 +588,13 @@ export function GalleryView({
     },
     [bridgeActive, unlockedPin],
   );
+  flushSelectionToWorkerRef.current = flushSelectionToWorker;
 
   const commitGalleryChange = async (
     next: GalleryRecord,
     persistSelectionToCloud = true,
     immediate = false,
-  ) => {
+  ): Promise<boolean> => {
     setRemoteGallery(next);
     onUpdateGallery(next, { skipCloudSync: bridgeActive });
     if (persistSelectionToCloud && bridgeActive && unlockedPin) {
@@ -520,14 +603,21 @@ export function GalleryView({
         selectionDebounceRef.current = null;
       }
       if (immediate) {
-        await flushSelectionToWorker(next);
+        pendingDraftGalleryRef.current = null;
+        return flushSelectionToWorker(next);
       } else {
+        pendingDraftGalleryRef.current = next;
         selectionDebounceRef.current = window.setTimeout(() => {
           selectionDebounceRef.current = null;
-          void flushSelectionToWorker(next);
+          const draft = pendingDraftGalleryRef.current;
+          pendingDraftGalleryRef.current = null;
+          if (draft) {
+            void flushSelectionToWorker(draft);
+          }
         }, 450);
       }
     }
+    return true;
   };
   commitGalleryChangeRef.current = commitGalleryChange;
 
@@ -539,17 +629,40 @@ export function GalleryView({
       photos: nextPhotos,
       updatedAtIso: new Date().toISOString(),
     };
+    setPendingRetryLock(false);
     void commitGalleryChange(nextGallery, true, false);
   };
 
-  const handleLockSelection = () => {
-    if (!activeGallery || !summary || summary.selectedCount === 0) return;
+  const handleLockSelection = async () => {
+    if (!activeGallery || !summary || summary.selectedCount === 0 || lockingSelection) return;
     const nextGallery: GalleryRecord = {
       ...activeGallery,
       selectionLocked: true,
       updatedAtIso: new Date().toISOString(),
     };
-    void commitGalleryChange(nextGallery, true, true);
+
+    if (bridgeActive && unlockedPin) {
+      if (selectionDebounceRef.current !== null) {
+        window.clearTimeout(selectionDebounceRef.current);
+        selectionDebounceRef.current = null;
+      }
+      pendingDraftGalleryRef.current = null;
+      setLockingSelection(true);
+      try {
+        const synced = await flushSelectionToWorker(nextGallery);
+        if (!synced) {
+          setPendingRetryLock(true);
+          return;
+        }
+        setRemoteGallery(nextGallery);
+        onUpdateGallery(nextGallery, { skipCloudSync: true });
+      } finally {
+        setLockingSelection(false);
+      }
+      return;
+    }
+
+    await commitGalleryChange(nextGallery, true, true);
   };
 
   const handleDownloadSingle = (photo: GalleryPhoto) => {
@@ -562,73 +675,125 @@ export function GalleryView({
     a.click();
   };
 
-  const handleDownloadZip = async () => {
+  const handleDownloadZip = async (mode: 'all' | 'filtered' = 'all') => {
     if (!activeGallery || !activeGallery.balancePaid || isZipping) return;
-    const retouched = activeGallery.photos.filter((p) => p.folderType === 'retouch');
-    const selected = activeGallery.photos.filter((p) => p.selected);
-    const listToZip =
-      folderTab === 'retouch' && retouched.length > 0
-        ? retouched
-        : folderTab === 'raw' && rawPhotos.length > 0
-          ? rawPhotos
-          : selected.length > 0
-            ? selected
-            : activeGallery.photos;
-
+    const listToZip = mode === 'filtered' ? visiblePhotos : activeGallery.photos;
     if (listToZip.length === 0) return;
+
+    zipAbortRef.current?.abort();
+    const controller = new AbortController();
+    zipAbortRef.current = controller;
+
     setIsZipping(true);
     setZipProgress(`Đang nén 0/${listToZip.length} ảnh gốc...`);
 
-    try {
-      const files: { name: string; input: Blob }[] = [];
-      const usedEntryNames = new Set<string>();
-      const buildUniqueZipPath = (photo: GalleryPhoto): string => {
-        const folderPrefix = photo.folderType === 'retouch' ? '02_Retouch' : '01_Anh_Goc';
-        const baseName = photo.filename || `${photo.id}.jpg`;
-        let candidate = `${folderPrefix}/${baseName}`;
-        let counter = 2;
-        while (usedEntryNames.has(candidate.toLowerCase())) {
-          const dotIdx = baseName.lastIndexOf('.');
-          const stem = dotIdx > 0 ? baseName.slice(0, dotIdx) : baseName;
-          const ext = dotIdx > 0 ? baseName.slice(dotIdx) : '';
-          candidate = `${folderPrefix}/${stem}_${counter}${ext}`;
-          counter += 1;
-        }
-        usedEntryNames.add(candidate.toLowerCase());
-        return candidate;
-      };
+    const usedEntryNames = new Set<string>();
+    const buildUniqueZipPath = (photo: GalleryPhoto): string => {
+      const folderPrefix = photo.folderType === 'retouch' ? '02_Retouch' : '01_Anh_Goc';
+      const baseName = photo.filename || `${photo.id}.jpg`;
+      let candidate = `${folderPrefix}/${baseName}`;
+      let counter = 2;
+      while (usedEntryNames.has(candidate.toLowerCase())) {
+        const dotIdx = baseName.lastIndexOf('.');
+        const stem = dotIdx > 0 ? baseName.slice(0, dotIdx) : baseName;
+        const ext = dotIdx > 0 ? baseName.slice(dotIdx) : '';
+        candidate = `${folderPrefix}/${stem}_${counter}${ext}`;
+        counter += 1;
+      }
+      usedEntryNames.add(candidate.toLowerCase());
+      return candidate;
+    };
 
-      const chunkSize = 3;
-      for (let i = 0; i < listToZip.length; i += chunkSize) {
-        const batch = listToZip.slice(i, i + chunkSize);
-        const blobs = await Promise.all(
-          batch.map(async (photo) => {
-            const url = resolvePhotoDownloadUrl(photo);
-            const res = await fetch(url);
-            if (!res.ok) throw new Error(`HTTP ${res.status}`);
-            const blob = await res.blob();
-            return { name: buildUniqueZipPath(photo), input: blob };
-          }),
-        );
-        files.push(...blobs);
+    const fetchWithSingleRetry = async (photo: GalleryPhoto): Promise<Blob> => {
+      const url = resolvePhotoDownloadUrl(photo);
+      if (!url) throw new Error('Thiếu đường dẫn tải ảnh');
+      let lastError: unknown;
+      for (let attempt = 0; attempt < 2; attempt += 1) {
+        if (controller.signal.aborted) {
+          throw new DOMException('Aborted', 'AbortError');
+        }
+        try {
+          const res = await fetch(url, { signal: controller.signal });
+          if (!res.ok) throw new Error(`HTTP ${res.status}`);
+          return await res.blob();
+        } catch (err) {
+          if (controller.signal.aborted || (err instanceof DOMException && err.name === 'AbortError')) {
+            throw err;
+          }
+          lastError = err;
+          if (attempt === 0) {
+            await new Promise((resolve) => window.setTimeout(resolve, 400));
+          }
+        }
+      }
+      throw lastError instanceof Error ? lastError : new Error('Lỗi tải tệp');
+    };
+
+    let processedCount = 0;
+    let succeededCount = 0;
+    const failedFilenames: string[] = [];
+
+    async function* generateZipEntries(): AsyncGenerator<{ name: string; input: Blob }> {
+      for (const photo of listToZip) {
+        if (controller.signal.aborted) return;
+        try {
+          const blob = await fetchWithSingleRetry(photo);
+          if (controller.signal.aborted) return;
+          succeededCount += 1;
+          yield { name: buildUniqueZipPath(photo), input: blob };
+        } catch (err) {
+          if (controller.signal.aborted || (err instanceof DOMException && err.name === 'AbortError')) {
+            return;
+          }
+          failedFilenames.push(photo.filename || photo.id);
+        } finally {
+          processedCount += 1;
+          if (!controller.signal.aborted) {
+            setZipProgress(`Đang nén ${processedCount}/${listToZip.length} ảnh gốc...`);
+          }
+        }
+      }
+    }
+
+    try {
+      const zipBlob = await downloadZip(generateZipEntries()).blob();
+      if (controller.signal.aborted) return;
+
+      if (succeededCount === 0) {
         setZipProgress(
-          `Đang nén ${Math.min(i + chunkSize, listToZip.length)}/${listToZip.length} ảnh gốc...`,
+          'Không tải được ảnh nào để nén .ZIP. Hãy thử làm mới hoặc mở thư mục Google Drive.',
         );
+        return;
       }
 
-      const zipBlob = await downloadZip(files).blob();
       const url = URL.createObjectURL(zipBlob);
       const a = document.createElement('a');
       a.href = url;
-      a.download = `Nostaldern_${activeGallery.bookingCode}_Originals.zip`;
+      a.download = `Nostaldern_${activeGallery.bookingCode}_${mode === 'filtered' ? 'Filtered' : 'Originals'}.zip`;
       a.click();
       window.setTimeout(() => URL.revokeObjectURL(url), 4000);
-      setZipProgress('Đã tải xong file .ZIP nguyên bản!');
-      window.setTimeout(() => setZipProgress(null), 2600);
-    } catch {
+
+      if (failedFilenames.length > 0) {
+        const preview =
+          failedFilenames.slice(0, 3).join(', ') +
+          (failedFilenames.length > 3 ? ` (+${failedFilenames.length - 3} tệp)` : '');
+        setZipProgress(
+          `Đã tải ${succeededCount}/${listToZip.length} ảnh. Lỗi ${failedFilenames.length} tệp: ${preview}`,
+        );
+      } else {
+        setZipProgress('Đã tải xong file .ZIP nguyên bản!');
+        window.setTimeout(() => setZipProgress(null), 2600);
+      }
+    } catch (err) {
+      if (controller.signal.aborted || (err instanceof DOMException && err.name === 'AbortError')) {
+        return;
+      }
       setZipProgress('Không thể nén tự động, hãy tải từng ảnh hoặc mở thư mục Google Drive.');
     } finally {
-      setIsZipping(false);
+      if (zipAbortRef.current === controller) {
+        zipAbortRef.current = null;
+        setIsZipping(false);
+      }
     }
   };
 
@@ -644,14 +809,37 @@ export function GalleryView({
       {inAppBrowser && (
         <div
           role="status"
-          className="mb-6 flex items-start gap-3 rounded-xl border border-amber-300 bg-amber-50 px-4 py-3 text-xs text-amber-950"
+          className="mb-6 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-amber-300 bg-amber-50 px-4 py-3 text-xs text-amber-950 dark:border-amber-700/60 dark:bg-amber-950/40 dark:text-amber-200"
         >
-          <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
-          <p>
-            Bạn đang mở trang bằng trình duyệt bên trong <strong>{inAppBrowser}</strong>. Để tải
-            file ảnh gốc không nén, file .ZIP hoặc PDF ổn định nhất, hãy bấm dấu ba chấm góc phải và
-            chọn <strong>“Mở bằng Safari / Chrome”</strong>.
-          </p>
+          <div className="flex items-start gap-3">
+            <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
+            <p>
+              Bạn đang mở trang bằng trình duyệt bên trong <strong>{inAppBrowser}</strong>. Để đăng
+              nhập Google, tải ảnh gốc không nén, file .ZIP hoặc PDF ổn định nhất, hãy bấm dấu ba
+              chấm góc phải và chọn <strong>“Mở bằng Safari / Chrome”</strong>.
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={() => {
+              const url = typeof window !== 'undefined' ? window.location.href : '';
+              void navigator.clipboard
+                ?.writeText(url)
+                .then(() => {
+                  setInAppLinkCopied(true);
+                  window.setTimeout(() => setInAppLinkCopied(false), 2200);
+                })
+                .catch(() => {});
+            }}
+            className="inline-flex shrink-0 items-center gap-1.5 rounded-lg border border-amber-400/70 bg-surface px-3 py-1.5 font-semibold text-ink hover:bg-subtle"
+          >
+            {inAppLinkCopied ? (
+              <Check className="h-3.5 w-3.5 text-season" />
+            ) : (
+              <Copy className="h-3.5 w-3.5 text-season" />
+            )}
+            {inAppLinkCopied ? 'Đã chép link!' : 'Chép link mở Safari / Chrome'}
+          </button>
         </div>
       )}
 
@@ -677,7 +865,7 @@ export function GalleryView({
                 Bước 1 · Xác thực tài khoản Google
               </p>
               {isVerifiedCustomer && (
-                <span className="inline-flex items-center gap-1 text-[11px] font-semibold text-emerald-700">
+                <span className="inline-flex items-center gap-1 text-[11px] font-semibold text-emerald-700 dark:text-emerald-400">
                   <ShieldCheck className="h-3.5 w-3.5" />
                   Đã xác minh
                 </span>
@@ -769,7 +957,7 @@ export function GalleryView({
             </div>
 
             {authError && (
-              <p role="alert" className="text-xs font-medium text-red-700">
+              <p role="alert" className="text-xs font-medium text-red-700 dark:text-red-300">
                 {authError}
               </p>
             )}
@@ -829,7 +1017,7 @@ export function GalleryView({
                     {summary.selectedCount} / {activeGallery.retouchQuota} tấm
                   </p>
                   {summary.surchargeTotal > 0 && (
-                    <p className="font-mono-num text-[11px] font-bold text-amber-800">
+                    <p className="font-mono-num text-[11px] font-bold text-amber-800 dark:text-amber-300">
                       Phụ phí thêm: +{formatVnd(summary.surchargeTotal)}
                     </p>
                   )}
@@ -839,15 +1027,19 @@ export function GalleryView({
                   {!activeGallery.selectionLocked ? (
                     <button
                       type="button"
-                      disabled={summary.selectedCount === 0}
-                      onClick={handleLockSelection}
+                      disabled={summary.selectedCount === 0 || lockingSelection}
+                      onClick={() => void handleLockSelection()}
                       className="inline-flex items-center justify-center gap-1.5 whitespace-nowrap rounded-xl bg-season px-4 py-2.5 text-xs font-semibold transition-opacity hover:opacity-90 disabled:opacity-50"
                     >
-                      <Check className="h-4 w-4" />
-                      Chốt danh sách chọn ảnh
+                      {lockingSelection ? (
+                        <Loader2 className="h-4 w-4 animate-spin" />
+                      ) : (
+                        <Check className="h-4 w-4" />
+                      )}
+                      {lockingSelection ? 'Đang lưu & chốt ảnh...' : 'Chốt danh sách chọn ảnh'}
                     </button>
                   ) : (
-                    <span className="inline-flex items-center gap-1.5 font-mono-num text-xs font-semibold text-emerald-700">
+                    <span className="inline-flex items-center gap-1.5 font-mono-num text-xs font-semibold text-emerald-700 dark:text-emerald-400">
                       <CheckCircle2 className="h-4 w-4" />
                       Đã chốt {summary.selectedCount} ảnh cho thợ
                     </span>
@@ -886,8 +1078,15 @@ export function GalleryView({
                     <button
                       type="button"
                       onClick={() => {
+                        flushPendingDraft();
+                        zipAbortRef.current?.abort();
+                        zipAbortRef.current = null;
                         setUnlockedCode(null);
+                        setUnlockedPin('');
                         setRemoteGallery(null);
+                        setActivePhotoId(null);
+                        setLightboxPhotoId(null);
+                        setBrokenPhotoIds({});
                       }}
                       className="text-ink-muted underline underline-offset-4 hover:text-ink"
                     >
@@ -899,9 +1098,41 @@ export function GalleryView({
             )}
           </div>
 
+          {/* Selection sync error banner with retry button */}
+          {selectionSyncError && (
+            <div
+              role="alert"
+              className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-red-300 bg-red-50 px-4 py-3 text-xs text-red-900 dark:border-red-800/60 dark:bg-red-950/40 dark:text-red-300"
+            >
+              <div className="flex items-start gap-2.5">
+                <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
+                <span>
+                  {pendingRetryLock
+                    ? `Chưa chốt được danh sách ảnh lên máy chủ: ${selectionSyncError}`
+                    : selectionSyncError}
+                </span>
+              </div>
+              <button
+                type="button"
+                disabled={syncingSelection || lockingSelection}
+                onClick={() =>
+                  void (pendingRetryLock
+                    ? handleLockSelection()
+                    : flushSelectionToWorker(activeGallery))
+                }
+                className="inline-flex shrink-0 items-center gap-1.5 rounded-lg border border-red-300 bg-white px-3 py-1.5 font-semibold text-red-800 hover:bg-red-100 disabled:opacity-50 dark:border-red-700 dark:bg-red-950/60 dark:text-red-200 dark:hover:bg-red-900/60"
+              >
+                <RefreshCw
+                  className={`h-3.5 w-3.5 ${syncingSelection || lockingSelection ? 'animate-spin' : ''}`}
+                />
+                {pendingRetryLock ? 'Thử lại chốt ảnh' : 'Thử lưu lại'}
+              </button>
+            </div>
+          )}
+
           {/* Surcharge warning banner if exceeding quota */}
           {summary && summary.surchargeTotal > 0 && !activeGallery.selectionLocked && (
-            <div className="flex items-start gap-3 rounded-xl border border-amber-300 bg-amber-50 px-4 py-3 text-xs text-amber-950">
+            <div className="flex items-start gap-3 rounded-xl border border-amber-300 bg-amber-50 px-4 py-3 text-xs text-amber-950 dark:border-amber-700/60 dark:bg-amber-950/40 dark:text-amber-300">
               <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
               <p>
                 Bạn đã chọn vượt định mức hoặc nâng cấp Beauty Pro:{' '}
@@ -950,12 +1181,34 @@ export function GalleryView({
                         type="button"
                         onClick={() => void refreshFromWorker(true)}
                         disabled={checkingPayment}
-                        className="inline-flex items-center gap-2 rounded-xl bg-season px-4 py-2.5 text-xs font-semibold transition-opacity hover:opacity-90 disabled:opacity-60"
+                        className="inline-flex items-center gap-2 rounded-xl bg-season px-4 py-2.5 text-xs font-semibold text-[var(--accent-on)] transition-opacity hover:opacity-90 disabled:opacity-60"
                       >
                         <RefreshCw
                           className={`h-3.5 w-3.5 ${checkingPayment ? 'animate-spin' : ''}`}
                         />
                         {checkingPayment ? 'Đang kiểm tra thanh toán...' : 'Kiểm tra trạng thái thanh toán'}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const totalDue = activeGallery.balanceAmount + summary.surchargeTotal;
+                          const msg = `Mình đã thanh toán phần còn lại đơn ${activeGallery.bookingCode} số tiền ${formatVnd(totalDue)} (ND: TT ${activeGallery.bookingCode}), nhờ Nostaldern mở khóa tải ảnh gốc giúp nhé!`;
+                          void navigator.clipboard
+                            ?.writeText(msg)
+                            .then(() => {
+                              setPaidMsgCopied(true);
+                              window.setTimeout(() => setPaidMsgCopied(false), 2200);
+                            })
+                            .catch(() => {});
+                        }}
+                        className="inline-flex items-center gap-1.5 rounded-xl border border-hairline bg-canvas px-3.5 py-2.5 text-xs font-semibold text-ink hover:bg-subtle"
+                      >
+                        {paidMsgCopied ? (
+                          <Check className="h-3.5 w-3.5 text-season" />
+                        ) : (
+                          <Copy className="h-3.5 w-3.5 text-season" />
+                        )}
+                        {paidMsgCopied ? 'Đã chép tin báo TT!' : 'Copy tin báo đã TT'}
                       </button>
                       <span className="inline-flex items-center gap-1.5 text-[11px] font-medium text-ink-muted">
                         <Lock className="h-3.5 w-3.5 text-season" />
@@ -963,50 +1216,125 @@ export function GalleryView({
                       </span>
                     </div>
                   </div>
-                  <div className="flex flex-col items-center justify-center md:col-span-5">
-                    {!qrBalanceError ? (
-                      <img
-                        src={resolvePaymentQrUrl(
-                          bank,
-                          activeGallery.balanceAmount + summary.surchargeTotal,
-                          activeGallery.bookingCode,
-                          'TT',
+                  {(() => {
+                    const qrBalanceUrl = resolvePaymentQrUrl(
+                      bank,
+                      activeGallery.balanceAmount + summary.surchargeTotal,
+                      activeGallery.bookingCode,
+                      'TT',
+                    );
+                    const trimmedQrBalanceUrl = qrBalanceUrl.trim();
+                    const safeQrBalanceHref =
+                      sanitizeExternalHref(trimmedQrBalanceUrl) ||
+                      (trimmedQrBalanceUrl.startsWith('/assets/') &&
+                      !trimmedQrBalanceUrl.includes('..')
+                        ? trimmedQrBalanceUrl
+                        : '');
+
+                    return (
+                      <div className="flex flex-col items-center justify-center md:col-span-5">
+                        {!qrBalanceError ? (
+                          <img
+                            src={qrBalanceUrl}
+                            alt={`Mã QR chuyển khoản ${bank.bankAccountName}`}
+                            referrerPolicy="no-referrer"
+                            onError={() => setQrBalanceError(true)}
+                            className="w-52 rounded-xl border border-hairline bg-white"
+                          />
+                        ) : (
+                          <div className="rounded-xl border border-hairline bg-canvas p-4 text-center font-mono-num text-xs">
+                            <p className="font-bold text-ink">{bank.bankAccount}</p>
+                            <p className="mt-1 text-season">TT {activeGallery.bookingCode}</p>
+                          </div>
                         )}
-                        alt={`Mã QR chuyển khoản ${bank.bankAccountName}`}
-                        referrerPolicy="no-referrer"
-                        onError={() => setQrBalanceError(true)}
-                        className="w-52 rounded-xl border border-hairline bg-white"
-                      />
-                    ) : (
-                      <div className="rounded-xl border border-hairline bg-canvas p-4 text-center font-mono-num text-xs">
-                        <p className="font-bold text-ink">{bank.bankAccount}</p>
-                        <p className="mt-1 text-season">TT {activeGallery.bookingCode}</p>
+                        <p className="mt-2 text-center text-[11px] text-ink-muted">
+                          {bank.bankName} ·{' '}
+                          <strong className="font-mono-num text-ink">{bank.bankAccount}</strong>
+                        </p>
+                        {!qrBalanceError && (
+                          <div className="mt-2 flex flex-col items-center gap-1.5">
+                            <button
+                              type="button"
+                              onClick={async () => {
+                                setQrSaveHint(null);
+                                setQrSaveNeedsDirectLink(false);
+                                try {
+                                  if (!safeQrBalanceHref) throw new Error('Invalid QR URL');
+                                  const res = await fetch(safeQrBalanceHref, { mode: 'cors' });
+                                  if (!res.ok) throw new Error('CORS blocked');
+                                  const blob = await res.blob();
+                                  if (blob.size <= 0) throw new Error('Empty blob');
+                                  const objectUrl = URL.createObjectURL(blob);
+                                  const link = document.createElement('a');
+                                  link.href = objectUrl;
+                                  link.download = `VietQR_TT_${activeGallery.bookingCode}.png`;
+                                  document.body.appendChild(link);
+                                  link.click();
+                                  document.body.removeChild(link);
+                                  window.setTimeout(() => URL.revokeObjectURL(objectUrl), 1500);
+                                  setQrSaveHint(
+                                    'Đã tải ảnh QR. Mở app Ngân hàng → Quét từ thư viện ảnh.',
+                                  );
+                                } catch {
+                                  setQrSaveNeedsDirectLink(true);
+                                  setQrSaveHint(
+                                    'Nguồn ảnh QR chặn tải trực tiếp trên trình duyệt này. Hãy nhấn giữ trực tiếp vào ảnh QR ở trên hoặc bấm “Mở ảnh QR trực tiếp” bên dưới để lưu về máy.',
+                                  );
+                                }
+                              }}
+                              className="inline-flex items-center gap-1.5 rounded-lg border border-hairline bg-canvas px-3 py-1.5 text-[11px] font-semibold text-ink hover:bg-subtle"
+                            >
+                              <Download className="h-3.5 w-3.5 text-season" />
+                              Lưu ảnh QR về máy
+                            </button>
+                            {safeQrBalanceHref && (
+                              <a
+                                href={safeQrBalanceHref}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                className={
+                                  qrSaveNeedsDirectLink
+                                    ? 'inline-flex items-center gap-1 rounded-lg bg-season px-3 py-1.5 text-[11px] font-semibold text-[var(--accent-on)] hover:opacity-90'
+                                    : 'inline-flex items-center gap-1 text-[11px] font-medium text-season underline underline-offset-2 hover:opacity-80'
+                                }
+                              >
+                                Mở ảnh QR trực tiếp
+                                <ExternalLink className="h-3 w-3" />
+                              </a>
+                            )}
+                          </div>
+                        )}
+                        {qrSaveHint && (
+                          <p
+                            role="status"
+                            className="mt-1.5 text-center text-[11px] leading-snug text-ink-secondary"
+                          >
+                            {qrSaveHint}
+                          </p>
+                        )}
                       </div>
-                    )}
-                    <p className="mt-2 text-center text-[11px] text-ink-muted">
-                      {bank.bankName} · <strong className="font-mono-num text-ink">{bank.bankAccount}</strong>
-                    </p>
-                  </div>
+                    );
+                  })()}
                 </div>
               ) : (
                 <div className="flex flex-col justify-between gap-4 sm:flex-row sm:items-center">
                   <div>
-                    <p className="font-mono-num text-xs text-emerald-700">
+                    <p className="font-mono-num text-xs text-emerald-700 dark:text-emerald-400">
                       Đã thanh toán hoàn tất · Sẵn sàng tải chất lượng nguyên bản từ Drive 5 TB
                     </p>
                     <h2 className="mt-1 text-lg font-bold text-ink">
                       Tải file gốc không nén ({activeGallery.photos.length} tệp)
                     </h2>
                     <p className="mt-1 text-xs text-ink-secondary">
-                      Mọi ảnh đều truyền trực tiếp từ Google Drive không nén mờ. Trên điện thoại,
-                      hệ thống nén .ZIP theo lô 3 ảnh/lượt để tránh tràn RAM.
+                      Mọi ảnh đều truyền trực tiếp từ Google Drive không nén mờ. Hệ thống tải tuần
+                      tự dạng luồng để hạn chế tràn RAM trên điện thoại.
                     </p>
                   </div>
                   <div className="flex flex-wrap gap-2.5">
                     <button
                       type="button"
                       disabled={isZipping}
-                      onClick={handleDownloadZip}
+                      onClick={() => void handleDownloadZip('all')}
                       className="inline-flex items-center gap-2 whitespace-nowrap rounded-xl bg-season px-4 py-2.5 text-xs font-semibold transition-opacity hover:opacity-90"
                     >
                       <FolderArchive className="h-4 w-4" />
@@ -1055,7 +1383,7 @@ export function GalleryView({
                 >
                   {referralCopied ? (
                     <>
-                      <Check className="h-3.5 w-3.5 text-emerald-700" />
+                      <Check className="h-3.5 w-3.5 text-emerald-700 dark:text-emerald-400" />
                       Đã sao chép link!
                     </>
                   ) : (
@@ -1170,12 +1498,12 @@ export function GalleryView({
                 {activeGallery.balancePaid && (
                   <button
                     type="button"
-                    disabled={isZipping}
-                    onClick={handleDownloadZip}
-                    className="inline-flex items-center gap-1.5 text-xs font-semibold text-season hover:underline"
+                    disabled={isZipping || visiblePhotos.length === 0}
+                    onClick={() => void handleDownloadZip('filtered')}
+                    className="inline-flex items-center gap-1.5 text-xs font-semibold text-season hover:underline disabled:opacity-50"
                   >
                     <Download className="h-3.5 w-3.5" />
-                    {zipProgress || 'Tải .ZIP đang lọc'}
+                    {zipProgress || `Tải .ZIP đang lọc (${visiblePhotos.length})`}
                   </button>
                 )}
               </div>
@@ -1213,7 +1541,7 @@ export function GalleryView({
               {watermarkTampered && !activeGallery.balancePaid && (
                 <div
                   role="alert"
-                  className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-rose-300 bg-rose-50 px-4 py-3 text-xs text-rose-900"
+                  className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-rose-300 bg-rose-50 px-4 py-3 text-xs text-rose-900 dark:border-rose-800/60 dark:bg-rose-950/40 dark:text-rose-200"
                 >
                   <div className="flex items-center gap-2">
                     <ShieldAlert className="h-4 w-4 shrink-0" />
@@ -1569,7 +1897,10 @@ export function GalleryView({
           aria-modal="true"
           aria-label={`Ghi chú retouch ${editingPhoto.filename}`}
           className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4"
-          onClick={() => setActivePhotoId(null)}
+          onClick={() => {
+            flushPendingDraft();
+            setActivePhotoId(null);
+          }}
         >
           <div
             className="w-full max-w-lg rounded-2xl border border-hairline bg-surface p-6"
@@ -1686,7 +2017,10 @@ export function GalleryView({
             <div className="mt-5 flex justify-end gap-2">
               <button
                 type="button"
-                onClick={() => setActivePhotoId(null)}
+                onClick={() => {
+                  flushPendingDraft();
+                  setActivePhotoId(null);
+                }}
                 className="rounded-xl bg-season px-5 py-2.5 text-xs font-semibold"
               >
                 Lưu &amp; Đóng

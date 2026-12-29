@@ -1,15 +1,28 @@
-import { Check, CheckCircle2, Copy, Download, ExternalLink, RefreshCw, X } from 'lucide-react';
+import {
+  CalendarPlus,
+  Check,
+  CheckCircle2,
+  Copy,
+  Download,
+  ExternalLink,
+  RefreshCw,
+  X,
+} from 'lucide-react';
 import { useCallback, useEffect, useState } from 'react';
 import { CONTACT_INFO } from '../data/catalog';
 import { fetchBookingStatusFromWorker, isBridgeConfigured } from '../services/bridgeApi';
 import { subscribeBookingRealtime } from '../services/studioStore';
 import { BankConfig, BookingRecord } from '../types/studio';
+import { downloadCustomerBookingIcs } from '../utils/calendarExport';
+import { sanitizeExternalHref } from '../utils/mediaHelper';
 import { downloadAgreementPdf } from '../utils/pdfAgreement';
 import { formatDateVi, formatVnd, resolvePaymentQrUrl } from '../utils/studioLogic';
 
 interface VietQrModalProps {
   booking: BookingRecord;
   bank: BankConfig;
+  zaloUrl?: string;
+  zaloPhone?: string;
   onClose: () => void;
   onConfirmPayment: (bookingCode: string, paidAmount: number, bankRef: string) => void;
   onOpenGallery: (bookingCode: string, pin: string) => void;
@@ -18,6 +31,8 @@ interface VietQrModalProps {
 export function VietQrModal({
   booking,
   bank,
+  zaloUrl,
+  zaloPhone,
   onClose,
   onConfirmPayment,
   onOpenGallery,
@@ -28,6 +43,15 @@ export function VietQrModal({
   const [checkNote, setCheckNote] = useState<string | null>(null);
   const [pdfLoading, setPdfLoading] = useState(false);
   const [qrImgFailed, setQrImgFailed] = useState(false);
+  const [qrSaveHint, setQrSaveHint] = useState<string | null>(null);
+  const [qrSaveNeedsDirectLink, setQrSaveNeedsDirectLink] = useState(false);
+
+  const safeZaloHref =
+    sanitizeExternalHref(zaloUrl) ||
+    sanitizeExternalHref(
+      zaloPhone ? `https://zalo.me/${zaloPhone.replace(/\D/g, '')}` : CONTACT_INFO.zaloUrl,
+    ) ||
+    CONTACT_INFO.zaloUrl;
 
   const remainingDeposit = Math.max(0, booking.depositAmount - booking.paidAmount);
   const isDeposited =
@@ -35,6 +59,10 @@ export function VietQrModal({
     (booking.paidAmount >= booking.depositAmount && booking.depositAmount > 0);
   const qrAmount = remainingDeposit > 0 ? remainingDeposit : booking.depositAmount;
   const qrUrl = resolvePaymentQrUrl(bank, qrAmount, booking.bookingCode, 'COC');
+  const trimmedQrUrl = qrUrl.trim();
+  const safeQrHref =
+    sanitizeExternalHref(trimmedQrUrl) ||
+    (trimmedQrUrl.startsWith('/assets/') && !trimmedQrUrl.includes('..') ? trimmedQrUrl : '');
   const isCustomQrImage = Boolean(bank.qrImageUrl?.trim());
   const transferNote = `COC ${booking.bookingCode}`;
 
@@ -178,7 +206,7 @@ export function VietQrModal({
           <div className="flex flex-col items-center justify-center rounded-2xl border border-hairline bg-canvas p-4 md:col-span-5">
             {isDeposited ? (
               <div className="py-6 text-center">
-                <CheckCircle2 className="mx-auto h-14 w-14 text-emerald-700" />
+                <CheckCircle2 className="mx-auto h-14 w-14 text-emerald-700 dark:text-emerald-400" />
                 <p className="mt-3 text-base font-bold text-ink">Lịch đã được khóa!</p>
                 <p className="mt-1 text-xs text-ink-secondary">
                   Đã nhận {formatVnd(booking.paidAmount)} · Ref:{' '}
@@ -199,7 +227,7 @@ export function VietQrModal({
                     className="w-full max-w-[230px] rounded-xl border border-hairline bg-white"
                   />
                 ) : (
-                  <div className="flex h-48 w-48 flex-col items-center justify-center rounded-xl border border-hairline bg-white p-4 text-center text-xs text-ink-secondary">
+                  <div className="flex h-48 w-48 flex-col items-center justify-center rounded-xl border border-hairline bg-surface p-4 text-center text-xs text-ink-secondary">
                     <p className="font-mono-num font-bold text-ink">{bank.bankName}</p>
                     <p className="font-mono-num mt-1 text-sm font-bold text-season">
                       {bank.bankAccount}
@@ -219,8 +247,64 @@ export function VietQrModal({
                   <p className="font-mono-num text-xs text-ink-muted">
                     Giữ lịch trong: <strong className="text-ink">{mins}:{secs}</strong>
                   </p>
+                  {!qrImgFailed && (
+                    <div className="mt-2.5 flex flex-col items-center gap-1.5">
+                      <button
+                        type="button"
+                        onClick={async () => {
+                          setQrSaveHint(null);
+                          setQrSaveNeedsDirectLink(false);
+                          try {
+                            if (!safeQrHref) throw new Error('Invalid QR URL');
+                            const res = await fetch(safeQrHref, { mode: 'cors' });
+                            if (!res.ok) throw new Error('CORS blocked');
+                            const blob = await res.blob();
+                            if (blob.size <= 0) throw new Error('Empty blob');
+                            const objectUrl = URL.createObjectURL(blob);
+                            const link = document.createElement('a');
+                            link.href = objectUrl;
+                            link.download = `VietQR_${booking.bookingCode}.png`;
+                            document.body.appendChild(link);
+                            link.click();
+                            document.body.removeChild(link);
+                            window.setTimeout(() => URL.revokeObjectURL(objectUrl), 1500);
+                            setQrSaveHint('Đã tải ảnh QR. Mở app Ngân hàng → Quét từ thư viện ảnh.');
+                          } catch {
+                            setQrSaveNeedsDirectLink(true);
+                            setQrSaveHint(
+                              'Nguồn ảnh QR chặn tải trực tiếp trên trình duyệt này. Hãy nhấn giữ trực tiếp vào ảnh QR ở trên hoặc bấm “Mở ảnh QR trực tiếp” bên dưới để lưu về máy.',
+                            );
+                          }
+                        }}
+                        className="inline-flex items-center gap-1.5 rounded-lg border border-hairline bg-surface px-3 py-1.5 text-[11px] font-semibold text-ink hover:bg-subtle"
+                      >
+                        <Download className="h-3.5 w-3.5 text-season" />
+                        Lưu ảnh QR về máy
+                      </button>
+                      {safeQrHref && (
+                        <a
+                          href={safeQrHref}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className={
+                            qrSaveNeedsDirectLink
+                              ? 'inline-flex items-center gap-1 rounded-lg bg-season px-3 py-1.5 text-[11px] font-semibold text-[var(--accent-on)] hover:opacity-90'
+                              : 'inline-flex items-center gap-1 text-[11px] font-medium text-season underline underline-offset-2 hover:opacity-80'
+                          }
+                        >
+                          Mở ảnh QR trực tiếp
+                          <ExternalLink className="h-3 w-3" />
+                        </a>
+                      )}
+                      {qrSaveHint && (
+                        <p role="status" className="text-[11px] leading-snug text-ink-secondary">
+                          {qrSaveHint}
+                        </p>
+                      )}
+                    </div>
+                  )}
                   {booking.paidAmount > 0 && remainingDeposit > 0 && (
-                    <p className="mt-1 text-xs font-semibold text-amber-800">
+                    <p className="mt-1 text-xs font-semibold text-amber-800 dark:text-amber-300">
                       Đã nhận {formatVnd(booking.paidAmount)} — Số tiền còn thiếu:{' '}
                       {formatVnd(remainingDeposit)}
                     </p>
@@ -350,23 +434,62 @@ export function VietQrModal({
               </button>
 
               {isDeposited ? (
-                <button
-                  type="button"
-                  onClick={() => onOpenGallery(booking.bookingCode, booking.galleryPin)}
-                  className="inline-flex shrink-0 items-center justify-center gap-1.5 whitespace-nowrap rounded-xl bg-season px-4 py-2.5 text-xs font-semibold"
-                >
-                  Mở Gallery đơn này
-                </button>
+                <>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      downloadCustomerBookingIcs({
+                        bookingCode: booking.bookingCode,
+                        packageName: booking.packageName,
+                        date: booking.date,
+                        slotId: booking.slotId,
+                        slotLabel: booking.slotLabel,
+                        location: booking.location,
+                        studioZaloPhone: zaloPhone,
+                      })
+                    }
+                    className="inline-flex shrink-0 items-center justify-center gap-1.5 whitespace-nowrap rounded-xl border border-hairline bg-canvas px-4 py-2.5 text-xs font-semibold text-ink hover:bg-subtle"
+                  >
+                    <CalendarPlus className="h-4 w-4 shrink-0 text-season" />
+                    Lưu lịch (.ics)
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => onOpenGallery(booking.bookingCode, booking.galleryPin)}
+                    className="inline-flex shrink-0 items-center justify-center gap-1.5 whitespace-nowrap rounded-xl bg-season px-4 py-2.5 text-xs font-semibold text-[var(--accent-on)]"
+                  >
+                    Mở Gallery đơn này
+                  </button>
+                </>
               ) : (
-                <a
-                  href={CONTACT_INFO.zaloUrl}
-                  target="_blank"
-                  rel="noreferrer"
-                  className="inline-flex shrink-0 items-center justify-center gap-1.5 whitespace-nowrap rounded-xl border border-hairline px-4 py-2.5 text-xs font-medium text-ink hover:bg-subtle"
-                >
-                  Nhắn Zalo duyệt nhanh
-                  <ExternalLink className="h-3.5 w-3.5 shrink-0" />
-                </a>
+                <>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      copyText(
+                        'paidMsg',
+                        `Mình đã cọc đơn ${booking.bookingCode} số tiền ${formatVnd(qrAmount)} (ND: ${transferNote}), nhờ Nostaldern kiểm tra giữ lịch giúp nhé!`,
+                      )
+                    }
+                    className="inline-flex shrink-0 items-center justify-center gap-1.5 whitespace-nowrap rounded-xl border border-hairline bg-canvas px-3.5 py-2.5 text-xs font-semibold text-ink hover:bg-subtle"
+                  >
+                    {copiedField === 'paidMsg' ? (
+                      <Check className="h-3.5 w-3.5 text-season" />
+                    ) : (
+                      <Copy className="h-3.5 w-3.5 text-season" />
+                    )}
+                    {copiedField === 'paidMsg' ? 'Đã chép tin báo cọc' : 'Copy tin báo đã cọc'}
+                  </button>
+                  <a
+                    href={safeZaloHref}
+                    target="_blank"
+                    rel="noreferrer"
+                    className="inline-flex shrink-0 items-center justify-center gap-1.5 whitespace-nowrap rounded-xl border border-hairline px-4 py-2.5 text-xs font-medium text-ink hover:bg-subtle"
+                  >
+                    Nhắn Zalo duyệt nhanh
+                    <ExternalLink className="h-3.5 w-3.5 shrink-0" />
+                  </a>
+                </>
               )}
             </div>
           </div>

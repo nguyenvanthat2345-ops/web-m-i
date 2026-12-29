@@ -14,7 +14,7 @@ import {
   SeasonalCampaign,
   SiteContent,
 } from '../types/studio';
-import { getUpcomingDates, resolveDaySlots } from '../utils/studioLogic';
+import { getTodayVnIso, getUpcomingDates, resolveDaySlots } from '../utils/studioLogic';
 import { AppRoute } from './Navbar';
 
 interface CustomerAiWidgetProps {
@@ -136,6 +136,16 @@ export function CustomerAiWidget({
   }, [persona.assistantName, greetingOverride]);
 
   const containerRef = useRef<HTMLDivElement | null>(null);
+  const requestSeqRef = useRef(0);
+  const abortControllerRef = useRef<AbortController | null>(null);
+
+  useEffect(() => {
+    return () => {
+      requestSeqRef.current += 1;
+      abortControllerRef.current?.abort();
+      abortControllerRef.current = null;
+    };
+  }, []);
 
   useEffect(() => {
     const el = containerRef.current;
@@ -154,7 +164,7 @@ export function CustomerAiWidget({
     });
 
     return {
-      todayIso: new Date().toISOString().slice(0, 10),
+      todayIso: getTodayVnIso(),
       brandName: siteContent.brandName,
       region: siteContent.region,
       zaloPhone: siteContent.zaloPhone,
@@ -207,8 +217,15 @@ export function CustomerAiWidget({
     siteContent,
   ]);
 
-  const buildHandoffSummary = (): string => {
-    const userQueries = messages
+  const buildHandoffSummary = (
+    historyOverride?: AiChatMessage[],
+    explicitSummary?: string,
+  ): string => {
+    if (explicitSummary && explicitSummary.trim()) {
+      return explicitSummary.trim();
+    }
+    const source = historyOverride ?? messages;
+    const userQueries = source
       .filter((m) => m.role === 'user')
       .slice(-2)
       .map((m) => m.text.trim())
@@ -217,8 +234,11 @@ export function CustomerAiWidget({
     return `[Chuyển từ ${persona.assistantName}] Mình vừa hỏi: "${userQueries.join(' · ').slice(0, 220)}" — nhờ thợ chụp tư vấn thêm giúp mình nhé!`;
   };
 
-  const triggerLiveChatHandoff = () => {
-    const summary = buildHandoffSummary();
+  const triggerLiveChatHandoff = (
+    historyOverride?: AiChatMessage[],
+    explicitSummary?: string,
+  ) => {
+    const summary = buildHandoffSummary(historyOverride, explicitSummary);
     setOpen(false);
     if (onHandoffToLiveChat && summary) {
       onHandoffToLiveChat(summary);
@@ -227,20 +247,26 @@ export function CustomerAiWidget({
     }
   };
 
-  const executeSingleAction = (action: AiAgentAction) => {
+  const executeSingleAction = (
+    action: AiAgentAction,
+    historyOverride?: AiChatMessage[],
+  ) => {
     if (action.type === 'navigate_to_section') {
       onNavigate(action.route, action.sectionId);
     } else if (action.type === 'prefill_booking') {
       onPrefillBooking(action.payload);
       onNavigate('home', 'booking');
     } else if (action.type === 'open_live_chat') {
-      triggerLiveChatHandoff();
+      triggerLiveChatHandoff(historyOverride, action.summary);
     }
   };
 
-  const executeCustomerActions = (actions: AiAgentAction[]) => {
+  const executeCustomerActions = (
+    actions: AiAgentAction[],
+    historyOverride?: AiChatMessage[],
+  ) => {
     for (const action of actions) {
-      executeSingleAction(action);
+      executeSingleAction(action, historyOverride);
     }
   };
 
@@ -261,18 +287,40 @@ export function CustomerAiWidget({
     if (overrideText === undefined) setDraft('');
     setLoading(true);
 
+    abortControllerRef.current?.abort();
+    const controller = new AbortController();
+    abortControllerRef.current = controller;
+    const reqSeq = ++requestSeqRef.current;
+
     try {
-      const result = await sendAiAgentMessage({
-        scope: 'customer',
-        messages: nextHistory
-          .filter((m) => m.id !== 'welcome' && !m.isError)
-          .map((m) => ({ role: m.role, text: m.text })),
-        studioContext,
-        persona,
+      const abortPromise = new Promise<never>((_, reject) => {
+        if (controller.signal.aborted) {
+          reject(new DOMException('Aborted', 'AbortError'));
+          return;
+        }
+        controller.signal.addEventListener(
+          'abort',
+          () => reject(new DOMException('Aborted', 'AbortError')),
+          { once: true },
+        );
       });
 
+      const result = await Promise.race([
+        sendAiAgentMessage({
+          scope: 'customer',
+          messages: nextHistory
+            .filter((m) => m.id !== 'welcome' && !m.isError)
+            .map((m) => ({ role: m.role, text: m.text })),
+          studioContext,
+          persona,
+        }),
+        abortPromise,
+      ]);
+
+      if (controller.signal.aborted || reqSeq !== requestSeqRef.current) return;
+
       if (result.actions.length > 0) {
-        executeCustomerActions(result.actions);
+        executeCustomerActions(result.actions, nextHistory);
       }
 
       setMessages((prev) => [
@@ -286,6 +334,13 @@ export function CustomerAiWidget({
         },
       ]);
     } catch (err) {
+      if (
+        controller.signal.aborted ||
+        reqSeq !== requestSeqRef.current ||
+        (err instanceof DOMException && err.name === 'AbortError')
+      ) {
+        return;
+      }
       setMessages((prev) => [
         ...prev,
         {
@@ -300,11 +355,18 @@ export function CustomerAiWidget({
         },
       ]);
     } finally {
-      setLoading(false);
+      if (reqSeq === requestSeqRef.current) {
+        abortControllerRef.current = null;
+        setLoading(false);
+      }
     }
   };
 
   const handleReset = () => {
+    requestSeqRef.current += 1;
+    abortControllerRef.current?.abort();
+    abortControllerRef.current = null;
+    setLoading(false);
     setMessages([
       {
         id: 'welcome',
@@ -388,7 +450,7 @@ export function CustomerAiWidget({
                       isUser
                         ? 'whitespace-pre-wrap bg-season text-[var(--accent-on)]'
                         : msg.isError
-                          ? 'whitespace-pre-wrap border border-amber-300 bg-amber-50 text-amber-950'
+                          ? 'whitespace-pre-wrap border border-amber-300 bg-amber-50 text-amber-950 dark:border-amber-700/60 dark:bg-amber-950/40 dark:text-amber-200'
                           : 'border border-hairline bg-canvas text-ink'
                     }`}
                   >
@@ -400,7 +462,7 @@ export function CustomerAiWidget({
                         <button
                           key={`${msg.id}_act_${idx}`}
                           type="button"
-                          onClick={() => executeSingleAction(act)}
+                          onClick={() => executeSingleAction(act, messages)}
                           className="inline-flex items-center gap-1 rounded-lg border border-season/40 bg-season-soft px-2.5 py-1 font-mono-num text-[11px] font-semibold text-season transition-colors hover:bg-season hover:text-[var(--accent-on)]"
                         >
                           <ArrowUpRight className="h-3 w-3 shrink-0" />
@@ -446,7 +508,7 @@ export function CustomerAiWidget({
               <span>Cần chốt lịch trực tiếp với thợ chụp?</span>
               <button
                 type="button"
-                onClick={triggerLiveChatHandoff}
+                onClick={() => triggerLiveChatHandoff()}
                 className="shrink-0 font-semibold text-season hover:underline"
               >
                 Chuyển sang Chat →
@@ -461,7 +523,7 @@ export function CustomerAiWidget({
           >
             <button
               type="button"
-              onClick={triggerLiveChatHandoff}
+              onClick={() => triggerLiveChatHandoff()}
               title="Chuyển sang Chat trực tiếp với thợ chụp"
               aria-label="Chuyển sang Chat trực tiếp với thợ chụp"
               className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl border border-hairline bg-canvas text-ink-secondary transition-colors hover:text-season"

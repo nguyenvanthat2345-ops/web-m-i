@@ -36,6 +36,7 @@ import {
   SiteContent,
   StudioSettings,
 } from '../../types/studio';
+import { getPublicWebOrigin } from '../../utils/appMode';
 import { downloadBookingIcs } from '../../utils/calendarExport';
 import { downloadAgreementPdf } from '../../utils/pdfAgreement';
 import { formatDateVi, formatVnd, getTodayVnIso } from '../../utils/studioLogic';
@@ -110,7 +111,9 @@ export function AdminOverviewPanel({
   const activePromosCount = customPromos.filter((p) => p.enabled).length;
   const visiblePackagesCount = packages.filter((p) => p.enabled !== false).length;
 
-  const recentBookings = activeBookings.slice(0, 5);
+  const recentBookings = [...activeBookings]
+    .sort((a, b) => (b.createdAtIso || '').localeCompare(a.createdAtIso || ''))
+    .slice(0, 5);
 
   // Current month (Vietnam UTC+7) revenue & top-package insights
   const currentMonthPrefix = getTodayVnIso().slice(0, 7); // YYYY-MM
@@ -175,8 +178,10 @@ export function AdminOverviewPanel({
   const readyCount = launchChecklist.filter((item) => item.done).length;
 
   const handleCopyStudioUrl = (kind: 'public' | 'admin') => {
-    const origin = typeof window !== 'undefined' ? window.location.origin : '';
-    const targetUrl = kind === 'admin' ? `${origin}/?mode=admin` : `${origin}/`;
+    const publicOrigin = getPublicWebOrigin();
+    const adminOrigin =
+      typeof window !== 'undefined' ? window.location.origin : publicOrigin;
+    const targetUrl = kind === 'admin' ? `${adminOrigin}/?mode=admin` : `${publicOrigin}/`;
     try {
       void navigator.clipboard.writeText(targetUrl);
       setCopiedUrlKey(kind);
@@ -207,7 +212,7 @@ export function AdminOverviewPanel({
     link.href = url;
     link.download = `nostaldern-backup-${new Date().toISOString().slice(0, 10)}.json`;
     link.click();
-    URL.revokeObjectURL(url);
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
     setBackupMessage('Đã tải tệp sao lưu toàn bộ cấu hình & đơn hàng (.json).');
   };
 
@@ -614,7 +619,11 @@ export function AdminOverviewPanel({
                   type="file"
                   accept="application/json"
                   className="sr-only"
-                  onChange={(e) => void handleImportFile(e.target.files?.[0])}
+                  onChange={(e) => {
+                    const file = e.target.files?.[0];
+                    e.target.value = '';
+                    void handleImportFile(file);
+                  }}
                 />
               </label>
             </div>
@@ -647,7 +656,7 @@ export function AdminOverviewPanel({
             <p className="mt-1 font-mono-num text-xl font-bold text-ink">
               {formatVnd(monthProjected)}
             </p>
-            <p className="mt-0.5 text-[11px] text-emerald-700">
+            <p className="mt-0.5 text-[11px] text-emerald-700 dark:text-emerald-400">
               Đã thu thực tế: <strong>{formatVnd(monthPaid)}</strong>
             </p>
           </div>
@@ -758,7 +767,7 @@ export function AdminOverviewPanel({
                               onUpdateBooking({
                                 ...b,
                                 status: 'deposited',
-                                paidAmount: b.depositAmount,
+                                paidAmount: Math.max(b.paidAmount, b.depositAmount),
                                 confirmedAtIso: new Date().toISOString(),
                               })
                             }

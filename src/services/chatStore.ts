@@ -2,7 +2,9 @@ import {
   collection,
   deleteDoc,
   doc,
+  DocumentReference,
   getDocs,
+  increment,
   limit,
   onSnapshot,
   orderBy,
@@ -10,6 +12,8 @@ import {
   serverTimestamp,
   setDoc,
   Unsubscribe,
+  updateDoc,
+  WriteBatch,
   writeBatch,
 } from 'firebase/firestore';
 import { ChatMessage, ChatSenderRole, ChatThread, ChatThreadStatus } from '../types/studio';
@@ -32,6 +36,73 @@ const BROADCAST_CHANNEL_NAME = 'nostaldern_live_chat_bus_v1';
 type ChatBusEvent =
   | { type: 'threads_updated' }
   | { type: 'messages_updated'; threadId: string };
+
+/**
+ * Writes the thread summary and its message in one Firestore batch. Keeping this
+ * helper explicit makes it harder for strict-sync paths to persist only one side.
+ */
+export async function commitStrictChatWrites(
+  batch: WriteBatch,
+  threadRef: DocumentReference,
+  messageRef: DocumentReference,
+  thread: ChatThread,
+  message: ChatMessage,
+  options?: { updateExisting?: boolean },
+): Promise<void> {
+  if (options?.updateExisting) {
+    batch.update(threadRef, {
+      status: 'open',
+      lastMessage: thread.lastMessage,
+      lastMessageAtIso: thread.lastMessageAtIso,
+      unreadByAdmin: message.sender === 'customer' ? increment(1) : 0,
+      unreadByCustomer: message.sender === 'admin' ? increment(1) : 0,
+      updatedAt: serverTimestamp(),
+    });
+  } else {
+    batch.set(
+      threadRef,
+      {
+        ...thread,
+        updatedAt: serverTimestamp(),
+      },
+      { merge: true },
+    );
+  }
+  batch.set(messageRef, {
+    ...message,
+    createdAt: serverTimestamp(),
+  });
+  await batch.commit();
+}
+
+async function persistChatMessageToFirestore(
+  threadRef: DocumentReference,
+  messageRef: DocumentReference,
+  nextThread: ChatThread,
+  message: ChatMessage,
+): Promise<void> {
+  try {
+    await commitStrictChatWrites(writeBatch(db), threadRef, messageRef, nextThread, message, {
+      updateExisting: true,
+    });
+  } catch (err) {
+    const code = (err as { code?: unknown } | null)?.code;
+    if (code === 'not-found' || code === 'firestore/not-found') {
+      await setDoc(threadRef, {
+        ...nextThread,
+        unreadByAdmin: message.sender === 'customer' ? 1 : 0,
+        unreadByCustomer: message.sender === 'admin' ? 1 : 0,
+        updatedAt: serverTimestamp(),
+      });
+      await setDoc(messageRef, {
+        ...message,
+        createdAt: serverTimestamp(),
+      });
+      return;
+    }
+    throw err;
+  }
+}
 
 function broadcastChatUpdate(event: ChatBusEvent) {
   if (typeof window === 'undefined' || typeof BroadcastChannel === 'undefined') return;
@@ -175,6 +246,7 @@ export async function startCustomerChatThread(params: {
   customerPhone: string;
   bookingCode?: string;
   initialMessage?: string;
+  strictSync?: boolean;
 }): Promise<ChatThread> {
   const threadId = generateChatThreadId();
   const nowIso = new Date().toISOString();
@@ -186,7 +258,12 @@ export async function startCustomerChatThread(params: {
     customerPhone: sanitizeChatText(params.customerPhone, 24),
     bookingCode: sanitizeChatText(params.bookingCode || '', 32).toUpperCase(),
     status: 'open',
-    lastMessage: firstText || 'Khách vừa mở cuộc trò chuyện mới',
+    // A strict initial message is saved by the following atomic batch. If that
+    // batch fails, keep the already-created thread summary truthful.
+    lastMessage:
+      params.strictSync && firstText
+        ? 'Khách vừa mở cuộc trò chuyện mới'
+        : firstText || 'Khách vừa mở cuộc trò chuyện mới',
     lastMessageAtIso: nowIso,
     // Keep 0 here so the subsequent sendChatMessage(firstText) increments unreadByAdmin to exactly 1
     unreadByAdmin: 0,
@@ -194,25 +271,42 @@ export async function startCustomerChatThread(params: {
     createdAtIso: nowIso,
   };
 
-  saveCustomerThreadId(threadId);
-  upsertLocalThread(thread);
-
-  try {
+  if (params.strictSync) {
     await setDoc(doc(db, 'chat_threads', threadId), {
       ...thread,
       updatedAt: serverTimestamp(),
     });
-  } catch (err) {
-    console.warn('Firestore chat thread sync fallback (local cache active):', err);
+    saveCustomerThreadId(threadId);
+    upsertLocalThread(thread);
+  } else {
+    saveCustomerThreadId(threadId);
+    upsertLocalThread(thread);
+    try {
+      await setDoc(doc(db, 'chat_threads', threadId), {
+        ...thread,
+        updatedAt: serverTimestamp(),
+      });
+    } catch (err) {
+      console.warn('Firestore chat thread sync fallback (local cache active):', err);
+    }
   }
 
   if (firstText) {
-    await sendChatMessage({
+    const sent = await sendChatMessage({
       thread,
       sender: 'customer',
       senderName: thread.customerName,
       text: firstText,
+      strictSync: params.strictSync,
     });
+    if (params.strictSync && sent) {
+      return {
+        ...thread,
+        lastMessage: firstText,
+        lastMessageAtIso: sent.createdAtIso,
+        unreadByAdmin: 1,
+      };
+    }
   }
 
   return thread;
@@ -226,6 +320,7 @@ export async function sendChatMessage(params: {
   sender: ChatSenderRole;
   senderName: string;
   text: string;
+  strictSync?: boolean;
 }): Promise<ChatMessage | null> {
   const cleanText = sanitizeChatText(params.text);
   if (!cleanText || !isValidChatThreadId(params.thread.threadId)) return null;
@@ -249,6 +344,29 @@ export async function sendChatMessage(params: {
     unreadByCustomer: params.sender === 'admin' ? (params.thread.unreadByCustomer || 0) + 1 : 0,
   };
 
+  const threadRef = doc(db, 'chat_threads', params.thread.threadId);
+  const messageRef = doc(db, 'chat_threads', params.thread.threadId, 'messages', message.id);
+
+  if (params.strictSync) {
+    await persistChatMessageToFirestore(threadRef, messageRef, nextThread, message);
+    const currentLocal = loadLocalChatMessages(params.thread.threadId);
+    saveLocalChatMessages(
+      params.thread.threadId,
+      mergeChatMessagesIdempotent(currentLocal, [message]),
+    );
+    upsertLocalThread(nextThread);
+    broadcastChatUpdate({ type: 'messages_updated', threadId: params.thread.threadId });
+    if (params.sender === 'customer') {
+      notifyAdminEventFireAndForget({
+        type: 'new_chat',
+        threadId: params.thread.threadId,
+        customerName: params.thread.customerName,
+        preview: cleanText.slice(0, 120),
+      });
+    }
+    return message;
+  }
+
   const currentLocal = loadLocalChatMessages(params.thread.threadId);
   saveLocalChatMessages(
     params.thread.threadId,
@@ -257,27 +375,16 @@ export async function sendChatMessage(params: {
   upsertLocalThread(nextThread);
   broadcastChatUpdate({ type: 'messages_updated', threadId: params.thread.threadId });
 
-  if (params.sender === 'customer') {
-    notifyAdminEventFireAndForget({
-      type: 'new_chat',
-      customerName: params.thread.customerName,
-      preview: cleanText.slice(0, 120),
-    });
-  }
-
   try {
-    await setDoc(
-      doc(db, 'chat_threads', params.thread.threadId),
-      {
-        ...nextThread,
-        updatedAt: serverTimestamp(),
-      },
-      { merge: true },
-    );
-    await setDoc(doc(db, 'chat_threads', params.thread.threadId, 'messages', message.id), {
-      ...message,
-      createdAt: serverTimestamp(),
-    });
+    await persistChatMessageToFirestore(threadRef, messageRef, nextThread, message);
+    if (params.sender === 'customer') {
+      notifyAdminEventFireAndForget({
+        type: 'new_chat',
+        threadId: params.thread.threadId,
+        customerName: params.thread.customerName,
+        preview: cleanText.slice(0, 120),
+      });
+    }
   } catch (err) {
     console.warn('Firestore chat message sync fallback (local cache active):', err);
   }
@@ -297,14 +404,10 @@ export async function markChatThreadRead(thread: ChatThread, role: ChatSenderRol
   upsertLocalThread(nextThread);
 
   try {
-    await setDoc(
-      doc(db, 'chat_threads', thread.threadId),
-      {
-        ...nextThread,
-        updatedAt: serverTimestamp(),
-      },
-      { merge: true },
-    );
+    await updateDoc(doc(db, 'chat_threads', thread.threadId), {
+      ...(role === 'admin' ? { unreadByAdmin: 0 } : { unreadByCustomer: 0 }),
+      updatedAt: serverTimestamp(),
+    });
   } catch {
     // local cache already updated
   }
@@ -380,6 +483,7 @@ export function subscribeSingleChatThread(
       doc(db, 'chat_threads', threadId),
       (snap) => {
         if (!snap.exists()) {
+          removeLocalThread(threadId);
           saveCustomerThreadId(null);
           onChange(null);
           return;
@@ -442,15 +546,17 @@ export function subscribeChatMessages(
   try {
     const q = query(
       collection(db, 'chat_threads', threadId, 'messages'),
-      orderBy('createdAtIso', 'asc'),
+      orderBy('createdAtIso', 'desc'),
       limit(100),
     );
     unsubFirestore = onSnapshot(
       q,
       (snap) => {
-        const remote = snap.docs.map((d) =>
-          normalizeMessageFromDoc(d.id, threadId, d.data() as Record<string, unknown>),
-        );
+        const remote = snap.docs
+          .map((d) =>
+            normalizeMessageFromDoc(d.id, threadId, d.data() as Record<string, unknown>),
+          )
+          .reverse();
         const merged = mergeChatMessagesIdempotent(loadLocalChatMessages(threadId), remote);
         saveLocalChatMessages(threadId, merged);
         onChange(merged);
@@ -499,20 +605,11 @@ export function subscribeAllChatThreadsForAdmin(
   isCloudAdmin: boolean,
   onChange: (threads: ChatThread[]) => void,
 ): () => void {
-  const emitMerged = (remoteThreads: ChatThread[] = []) => {
-    const map = new Map<string, ChatThread>();
-    for (const local of loadLocalChatThreads()) {
-      map.set(local.threadId, local);
-    }
-    for (const remote of remoteThreads) {
-      map.set(remote.threadId, remote);
-    }
-    const merged = sortChatThreads(Array.from(map.values()));
-    saveLocalChatThreads(merged);
-    onChange(merged);
+  const emitLocal = () => {
+    onChange(loadLocalChatThreads());
   };
 
-  emitMerged();
+  emitLocal();
 
   let unsubFirestore: Unsubscribe | null = null;
   if (isCloudAdmin) {
@@ -521,10 +618,13 @@ export function subscribeAllChatThreadsForAdmin(
       unsubFirestore = onSnapshot(
         q,
         (snap) => {
-          const remote = snap.docs.map((d) =>
-            normalizeThreadFromDoc(d.id, d.data() as Record<string, unknown>),
+          const remoteThreads = sortChatThreads(
+            snap.docs.map((d) =>
+              normalizeThreadFromDoc(d.id, d.data() as Record<string, unknown>),
+            ),
           );
-          emitMerged(remote);
+          saveLocalChatThreads(remoteThreads);
+          onChange(remoteThreads);
         },
         () => {
           // fallback to local threads
@@ -539,13 +639,13 @@ export function subscribeAllChatThreadsForAdmin(
   if (typeof BroadcastChannel !== 'undefined') {
     try {
       channel = new BroadcastChannel(BROADCAST_CHANNEL_NAME);
-      channel.onmessage = () => emitMerged();
+      channel.onmessage = () => emitLocal();
     } catch {
       channel = null;
     }
   }
   const onStorage = (e: StorageEvent) => {
-    if (e.key === LOCAL_THREADS_KEY) emitMerged();
+    if (e.key === LOCAL_THREADS_KEY) emitLocal();
   };
   if (typeof window !== 'undefined') {
     window.addEventListener('storage', onStorage);

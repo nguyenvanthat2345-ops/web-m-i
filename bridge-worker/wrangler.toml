@@ -19,3 +19,13 @@ crons = ["*/14 * * * *"]
 
 [observability]
 enabled = true
+
+# Globally shared SQLite-backed Durable Object for rate limiting & brute-force lockouts
+[durable_objects]
+bindings = [
+  { name = "SECURITY_LIMITER", class_name = "SecurityLimiterDO" }
+]
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["SecurityLimiterDO"]

@@ -1,4 +1,5 @@
 import { MediaTokenMode, ParsedPaymentWebhook, VerifiedFirebaseUser } from './types';
+import type { FirestoreWriteOp } from './firestoreClient';
 
 const BOOKING_CODE_RE = /^[A-Z0-9_-]{3,32}$/;
 const DRIVE_FILE_ID_RE = /^[a-zA-Z0-9_-]{10,128}$/;
@@ -37,6 +38,50 @@ export function stripDangerousKeys<T>(input: T, depth = 0): T {
     clean[key] = stripDangerousKeys(value, depth + 1);
   }
   return { ...clean } as T;
+}
+
+export const UNBOUND_OWNER_UIDS = new Set([
+  '',
+  'guest-web',
+  'guest-local',
+  'admin-upload',
+  'admin-manual',
+]);
+
+export function isUnboundOwnerUid(raw: unknown): boolean {
+  const uid = typeof raw === 'string' ? raw.trim() : '';
+  return UNBOUND_OWNER_UIDS.has(uid);
+}
+
+export function normalizeStoredOwnerUid(raw: unknown): string {
+  const uid = typeof raw === 'string' ? raw.trim().slice(0, 128) : '';
+  if (!uid || uid === 'guest-local') return 'guest-web';
+  return uid;
+}
+
+export function parseNonNegativeInt(
+  val: unknown,
+  fallback: number,
+  max = Number.MAX_SAFE_INTEGER,
+): number {
+  if (val === null || val === undefined || val === '') return fallback;
+  const num = typeof val === 'number' ? val : Number(val);
+  if (!Number.isFinite(num) || num < 0) return fallback;
+  return Math.min(max, Math.round(num));
+}
+
+export function fnv1a32(input: string): number {
+  let hash = 0x811c9dc5;
+  for (let i = 0; i < input.length; i += 1) {
+    hash ^= input.charCodeAt(i);
+    hash = Math.imul(hash, 0x01000193);
+  }
+  return hash >>> 0;
+}
+
+export function getLimiterShardName(key: string, shardCount = 32): string {
+  const safeShards = Math.max(1, Math.floor(shardCount));
+  return `shard-${fnv1a32(key) % safeShards}`;
 }
 
 export function normalizeBookingCode(raw: unknown): string {
@@ -112,6 +157,31 @@ export interface MediaTokenPayload {
   exp: number; // Unix seconds
 }
 
+const hmacKeyCache = new Map<string, Promise<CryptoKey>>();
+const MAX_HMAC_KEY_CACHE = 8;
+
+function getHmacSha256Key(secret: string): Promise<CryptoKey> {
+  const existing = hmacKeyCache.get(secret);
+  if (existing) return existing;
+  if (hmacKeyCache.size >= MAX_HMAC_KEY_CACHE) {
+    hmacKeyCache.clear();
+  }
+  const keyPromise = crypto.subtle
+    .importKey(
+      'raw',
+      new TextEncoder().encode(secret),
+      { name: 'HMAC', hash: 'SHA-256' },
+      false,
+      ['sign'],
+    )
+    .catch((err) => {
+      hmacKeyCache.delete(secret);
+      throw err;
+    });
+  hmacKeyCache.set(secret, keyPromise);
+  return keyPromise;
+}
+
 export async function signMediaToken(
   secret: string,
   payload: MediaTokenPayload,
@@ -120,15 +190,8 @@ export async function signMediaToken(
     throw new Error('Invalid media token signing parameters');
   }
   const canonical = `v1|${payload.fileId}|${payload.bookingCode}|${payload.mode}|${Math.floor(payload.exp)}`;
-  const enc = new TextEncoder();
-  const key = await crypto.subtle.importKey(
-    'raw',
-    enc.encode(secret),
-    { name: 'HMAC', hash: 'SHA-256' },
-    false,
-    ['sign'],
-  );
-  const sigBuf = await crypto.subtle.sign('HMAC', key, enc.encode(canonical));
+  const key = await getHmacSha256Key(secret);
+  const sigBuf = await crypto.subtle.sign('HMAC', key, new TextEncoder().encode(canonical));
   return bytesToBase64Url(new Uint8Array(sigBuf));
 }
 
@@ -221,18 +284,11 @@ export async function derivePreviewAesKeyBytes(
   bookingCode: string,
   expSec: number,
 ): Promise<Uint8Array> {
-  const enc = new TextEncoder();
-  const hmacKey = await crypto.subtle.importKey(
-    'raw',
-    enc.encode(secret),
-    { name: 'HMAC', hash: 'SHA-256' },
-    false,
-    ['sign'],
-  );
+  const hmacKey = await getHmacSha256Key(secret);
   const sig = await crypto.subtle.sign(
     'HMAC',
     hmacKey,
-    enc.encode(`ns-aes-preview:v1:${bookingCode.toUpperCase()}:${Math.floor(expSec)}`),
+    new TextEncoder().encode(`ns-aes-preview:v1:${bookingCode.toUpperCase()}:${Math.floor(expSec)}`),
   );
   return new Uint8Array(sig);
 }
@@ -890,8 +946,25 @@ export function parsePaymentWebhook(payload: unknown): ParsedPaymentWebhook | nu
     const content = String(body.content ?? body.description ?? '');
     const parsed = extractBookingFromTransferText(content);
     if (!parsed || !Number.isFinite(amount) || amount <= 0) return null;
+    // Never use `body.code` as bankRef because SePay populates `body.code` with the
+    // shared booking code (e.g. "NS261201") across deposit + balance transfers!
+    const referenceCode = firstNonEmptyTrimmed(body.referenceCode);
+    const rawIdStr = typeof body.id === 'string' ? body.id.trim() : '';
+    const sepayIdNum =
+      typeof body.id === 'number'
+        ? body.id
+        : rawIdStr && /^\d+$/.test(rawIdStr)
+          ? Number(rawIdStr)
+          : NaN;
+    const sepayIdRef =
+      Number.isSafeInteger(sepayIdNum) && sepayIdNum > 0
+        ? `SEPAY-${sepayIdNum}`
+        : rawIdStr.length > 0 && !/^-?\d+(?:\.\d+)?$/.test(rawIdStr)
+          ? `SEPAY-${rawIdStr}`
+          : '';
     const bankRef = (
-      firstNonEmptyTrimmed(body.referenceCode, body.code, body.id) ||
+      referenceCode ||
+      sepayIdRef ||
       deterministicFallbackRef('SEPAY', parsed.bookingCode, Math.round(amount), content, body.transactionDate)
     ).slice(0, 80);
     return {
@@ -943,7 +1016,10 @@ export function toFirestoreValue(val: unknown): FirestoreValue {
     return { booleanValue: val };
   }
   if (typeof val === 'number') {
-    if (Number.isInteger(val)) {
+    if (!Number.isFinite(val)) {
+      return { nullValue: null };
+    }
+    if (Number.isSafeInteger(val)) {
       return { integerValue: String(val) };
     }
     return { doubleValue: val };
@@ -1017,7 +1093,7 @@ export function computeGallerySurchargeAmount(
   photos: Array<{ selected?: boolean; tier?: string }>,
   retouchQuota: number,
 ): number {
-  const safeQuota = Math.max(0, Math.round(Number(retouchQuota) || 0));
+  const safeQuota = parseNonNegativeInt(retouchQuota, 0);
   const selected = photos.filter((p) => p && p.selected === true);
   if (selected.length === 0) return 0;
 
@@ -1076,4 +1152,833 @@ export function computeWebhookPaymentOutcome(params: {
     isDepositMet && currentStatus === 'pending' ? 'deposited' : currentStatus || 'deposited';
 
   return { nextPaid, isDepositMet, isFullyPaid, nextStatus };
+}
+
+// ---------------------------------------------------------------------------
+// Booking Slot Availability Helpers (shared by Worker & tests)
+// ---------------------------------------------------------------------------
+
+export const SLOT_AVAILABILITY_COLLECTION = 'slot_availability';
+export const PENDING_SLOT_HOLD_TTL_MS = 30 * 60_000;
+
+export type PublicSlotStatus = 'pending' | 'booked' | 'cancelled';
+
+/**
+ * Maps internal booking statuses to a minimal public availability state
+ * so `/slot_availability` never exposes order progress, bookingCode, or ownerUid.
+ */
+export function toPublicSlotStatus(rawStatus: unknown): PublicSlotStatus {
+  if (rawStatus === 'cancelled') return 'cancelled';
+  if (rawStatus === 'pending') return 'pending';
+  return 'booked';
+}
+
+export function buildSlotAvailabilityDoc(
+  date: string,
+  slotId: string,
+  rawStatus: unknown,
+  updatedAt: Date,
+): { date: string; slotId: string; status: PublicSlotStatus; updatedAt: Date } {
+  return {
+    date,
+    slotId,
+    status: toPublicSlotStatus(rawStatus),
+    updatedAt,
+  };
+}
+
+/**
+ * Returns true if an existing `booked_slots` doc may be reclaimed by a new booking:
+ * cancelled slots, or stale pending holds older than 30 minutes.
+ */
+export function isReclaimableSlot(
+  existingSlot: Record<string, unknown>,
+  nowMs = Date.now(),
+  holdTtlMs = PENDING_SLOT_HOLD_TTL_MS,
+): boolean {
+  if (existingSlot.status === 'cancelled') return true;
+  if (existingSlot.status !== 'pending') return false;
+  const createdRaw = existingSlot.createdAt;
+  const createdMs =
+    typeof createdRaw === 'string'
+      ? Date.parse(createdRaw)
+      : createdRaw instanceof Date
+        ? createdRaw.getTime()
+        : NaN;
+  return Number.isFinite(createdMs) && nowMs - createdMs > holdTtlMs;
+}
+
+/**
+ * Builds the slot writes to commit in the same Firestore transaction as a payment update.
+ * A missing claim is repaired as a booked claim; an existing other customer's claim is left alone.
+ */
+export function buildPaymentSlotWrites(params: {
+  bookingCode: string;
+  date: string;
+  slotId: string;
+  nextStatus: string;
+  wasCancelled: boolean;
+  ownerUid?: unknown;
+  createdAt?: unknown;
+  slotDoc: Record<string, unknown> | null;
+  now: Date;
+}): FirestoreWriteOp[] {
+  if (params.wasCancelled || !params.date || !params.slotId) return [];
+
+  const slotKey = `${params.date}_${params.slotId}`;
+  const slotBookingCode =
+    typeof params.slotDoc?.bookingCode === 'string'
+      ? params.slotDoc.bookingCode.trim().toUpperCase()
+      : '';
+  if (params.slotDoc && slotBookingCode !== params.bookingCode.trim().toUpperCase()) {
+    return [];
+  }
+
+  const slotWrite: FirestoreWriteOp = params.slotDoc
+    ? {
+        collection: 'booked_slots',
+        docId: slotKey,
+        data: { status: params.nextStatus },
+        mergeFields: true,
+        precondition:
+          typeof params.slotDoc._updateTime === 'string' && params.slotDoc._updateTime
+            ? { updateTime: params.slotDoc._updateTime }
+            : undefined,
+      }
+    : {
+        collection: 'booked_slots',
+        docId: slotKey,
+        data: {
+          bookingCode: params.bookingCode,
+          date: params.date,
+          slotId: params.slotId,
+          status: params.nextStatus,
+          ownerUid: normalizeStoredOwnerUid(params.ownerUid),
+          createdAt:
+            typeof params.createdAt === 'string' && Number.isFinite(Date.parse(params.createdAt))
+              ? new Date(params.createdAt)
+              : params.createdAt instanceof Date
+                ? params.createdAt
+                : params.now,
+        },
+        precondition: { exists: false },
+      };
+
+  if (params.slotDoc && !slotWrite.precondition) {
+    throw new Error(`Cannot safely settle booking ${params.bookingCode}: slot has no updateTime`);
+  }
+
+  return [
+    slotWrite,
+    {
+      collection: SLOT_AVAILABILITY_COLLECTION,
+      docId: slotKey,
+      data: buildSlotAvailabilityDoc(params.date, params.slotId, params.nextStatus, params.now),
+    },
+  ];
+}
+
+/** Returns whether a Drive upload is proven unreferenced after a failed Firestore response. */
+export function shouldTrashDriveFileAfterGalleryWriteFailure(
+  writeDefinitelyRejected: boolean,
+  readSucceeded: boolean,
+  gallery: Record<string, unknown> | null,
+  driveFileId: string,
+): boolean {
+  if (!writeDefinitelyRejected || !readSucceeded) return false;
+  const photos = Array.isArray(gallery?.photos) ? gallery.photos : [];
+  return !photos.some((photo) => {
+    if (!photo || typeof photo !== 'object') return false;
+    const record = photo as Record<string, unknown>;
+    return record.driveFileId === driveFileId || record.id === `drv-${driveFileId}`;
+  });
+}
+
+// ---------------------------------------------------------------------------
+// Authoritative Catalog Defaults, Vietnam Calendar & Public Booking Validation
+// ---------------------------------------------------------------------------
+
+const VN_UTC_OFFSET_MS = 7 * 60 * 60 * 1000;
+const VN_SLOT_END_HOURS: Record<string, number> = {
+  morning: 10.5,
+  afternoon: 17,
+  evening: 20.5,
+};
+
+export interface DefaultPackageSpec {
+  id: string;
+  price: number;
+  retouchCount: number;
+  isPerStudent?: boolean;
+  minTotal?: number;
+  minStudents?: number;
+  maxStudents?: number;
+}
+
+export interface DefaultAddonSpec {
+  id: string;
+  price: number;
+  type: 'toggle' | 'quantity' | 'distance';
+  maxQty?: number;
+  addsRetouch?: boolean;
+}
+
+/**
+ * Authoritative fallback table for all 13 Nostaldern packages (mirrors `src/data/catalog.ts`).
+ * Firestore `packages/{packageId}` takes precedence when present.
+ */
+export const DEFAULT_PACKAGES_MAP: Record<string, DefaultPackageSpec> = {
+  'solo-basic': { id: 'solo-basic', price: 49_000, retouchCount: 5 },
+  'solo-plus': { id: 'solo-plus', price: 69_000, retouchCount: 8 },
+  'solo-night': { id: 'solo-night', price: 79_000, retouchCount: 6 },
+  'duo-pack': { id: 'duo-pack', price: 79_000, retouchCount: 8 },
+  'squad-trio': { id: 'squad-trio', price: 99_000, retouchCount: 12 },
+  'squad-max': { id: 'squad-max', price: 120_000, retouchCount: 16 },
+  'group-mini': { id: 'group-mini', price: 150_000, retouchCount: 20 },
+  'school-event': { id: 'school-event', price: 180_000, retouchCount: 20 },
+  'class-yearbook': {
+    id: 'class-yearbook',
+    price: 15_000,
+    retouchCount: 35,
+    isPerStudent: true,
+    minTotal: 250_000,
+    minStudents: 20,
+    maxStudents: 45,
+  },
+  'match-standard': { id: 'match-standard', price: 75_000, retouchCount: 10 },
+  'tournament-pack': { id: 'tournament-pack', price: 140_000, retouchCount: 20 },
+  'creator-combo': { id: 'creator-combo', price: 129_000, retouchCount: 6 },
+  'school-sport-recap': { id: 'school-sport-recap', price: 199_000, retouchCount: 12 },
+};
+
+/**
+ * Authoritative fallback table for studio add-ons (mirrors `src/data/catalog.ts`).
+ */
+export const DEFAULT_ADDONS_MAP: Record<string, DefaultAddonSpec> = {
+  'extra-person': { id: 'extra-person', price: 25_000, type: 'quantity', maxQty: 2 },
+  'extra-time': { id: 'extra-time', price: 20_000, type: 'quantity', maxQty: 4 },
+  'extra-location': { id: 'extra-location', price: 20_000, type: 'quantity', maxQty: 3 },
+  'far-distance': { id: 'far-distance', price: 20_000, type: 'distance' },
+  'extra-retouch-basic': {
+    id: 'extra-retouch-basic',
+    price: 5_000,
+    type: 'quantity',
+    maxQty: 30,
+    addsRetouch: true,
+  },
+  'beauty-pro': {
+    id: 'beauty-pro',
+    price: 12_000,
+    type: 'quantity',
+    maxQty: 20,
+    addsRetouch: true,
+  },
+  'full-color-preset': { id: 'full-color-preset', price: 35_000, type: 'toggle' },
+  'fast-delivery': { id: 'fast-delivery', price: 25_000, type: 'toggle' },
+  'mini-reels': { id: 'mini-reels', price: 60_000, type: 'toggle' },
+  'action-cam-bts': { id: 'action-cam-bts', price: 30_000, type: 'toggle' },
+};
+
+export const DEFAULT_WEEKLY_SLOTS: Record<number, readonly string[]> = {
+  0: ['morning', 'afternoon', 'evening'],
+  1: ['afternoon'],
+  2: ['afternoon'],
+  3: ['afternoon'],
+  4: ['afternoon'],
+  5: ['afternoon', 'evening'],
+  6: ['morning', 'afternoon', 'evening'],
+};
+
+const MAX_BOOKING_AMOUNT = 50_000_000;
+const MAX_BOOKING_DISCOUNT = 10_000_000;
+const MIN_BOOKING_TOTAL = 30_000;
+const MAX_PROMO_DISCOUNT_RATIO = 0.35;
+const MAX_EXTRA_RETOUCH_ADDONS =
+  (DEFAULT_ADDONS_MAP['extra-retouch-basic'].maxQty ?? 30) +
+  (DEFAULT_ADDONS_MAP['beauty-pro'].maxQty ?? 20);
+const MIN_EXTRA_RETOUCH_UNIT_PRICE = DEFAULT_ADDONS_MAP['extra-retouch-basic'].price;
+
+/**
+ * Verifies a `YYYY-MM-DD` string is a real Gregorian calendar date (rejects e.g. 2026-02-30).
+ */
+export function isValidCalendarDate(dateStr: string): boolean {
+  if (typeof dateStr !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(dateStr)) {
+    return false;
+  }
+  const [year, month, day] = dateStr.split('-').map(Number);
+  if (year < 2000 || year > 2100 || month < 1 || month > 12 || day < 1 || day > 31) {
+    return false;
+  }
+  const dt = new Date(Date.UTC(year, month - 1, day));
+  return (
+    dt.getUTCFullYear() === year &&
+    dt.getUTCMonth() === month - 1 &&
+    dt.getUTCDate() === day
+  );
+}
+
+/**
+ * Returns today's date (`YYYY-MM-DD`) in Vietnam local time (UTC+7).
+ */
+export function getTodayVnIso(nowMs = Date.now()): string {
+  return new Date(nowMs + VN_UTC_OFFSET_MS).toISOString().slice(0, 10);
+}
+
+/**
+ * Returns true if `dateStr` is today in Vietnam (UTC+7) and `slotId` has already ended
+ * (`morning: 10.5`, `afternoon: 17`, `evening: 20.5`).
+ */
+export function isSlotEndedTodayVn(
+  dateStr: string,
+  slotId: string,
+  nowMs = Date.now(),
+): boolean {
+  if (dateStr !== getTodayVnIso(nowMs)) return false;
+  const endHour = VN_SLOT_END_HOURS[slotId];
+  if (endHour === undefined) return false;
+  const vnNow = new Date(nowMs + VN_UTC_OFFSET_MS);
+  const vnHour = vnNow.getUTCHours() + vnNow.getUTCMinutes() / 60;
+  return vnHour >= endHour;
+}
+
+/**
+ * Authoritative deposit policy:
+ * - Total < 120.000đ: 20.000đ (capped at totalAmount if < 20.000đ)
+ * - Total >= 120.000đ: 30% rounded to nearest 1.000đ
+ */
+export function computeAuthoritativeDeposit(totalAmount: number): number {
+  if (!Number.isFinite(totalAmount) || totalAmount <= 0) return 0;
+  const safeTotal = Math.round(totalAmount);
+  if (safeTotal < 120_000) {
+    return Math.min(20_000, safeTotal);
+  }
+  return Math.round((safeTotal * 0.3) / 1000) * 1000;
+}
+
+/**
+ * Evaluates whether `(dateStr, slotId)` is open under `date_overrides/{date}` and the active
+ * weekly schedule profile from `studio_settings/main`.
+ */
+export function isDateSlotOpenBySchedule(
+  dateStr: string,
+  slotId: string,
+  studioSettings: Record<string, unknown> | null,
+  dateOverride: Record<string, unknown> | null,
+): { open: boolean; reason?: string } {
+  if (!isValidCalendarDate(dateStr)) {
+    return { open: false, reason: 'Ngày chụp không hợp lệ.' };
+  }
+
+  if (dateOverride) {
+    const mode = typeof dateOverride.mode === 'string' ? dateOverride.mode : '';
+    const customReason =
+      typeof dateOverride.reason === 'string' && dateOverride.reason.trim()
+        ? dateOverride.reason.trim()
+        : '';
+    if (mode === 'closed') {
+      return { open: false, reason: customReason || 'Ngày này studio đã khóa lịch.' };
+    }
+    if (mode === 'open_all') {
+      return { open: true };
+    }
+    if (mode === 'custom') {
+      const enabledSlots = Array.isArray(dateOverride.enabledSlots)
+        ? dateOverride.enabledSlots.filter((s): s is string => typeof s === 'string')
+        : [];
+      if (!enabledSlots.includes(slotId)) {
+        return { open: false, reason: customReason || 'Ca chụp này đã đóng trong ngày.' };
+      }
+      return { open: true };
+    }
+  }
+
+  const [year, month, day] = dateStr.split('-').map(Number);
+  const dayOfWeek = new Date(Date.UTC(year, month - 1, day)).getUTCDay();
+
+  let openSlots: readonly string[] = DEFAULT_WEEKLY_SLOTS[dayOfWeek] ?? [];
+  if (
+    studioSettings &&
+    Array.isArray(studioSettings.scheduleProfiles) &&
+    studioSettings.scheduleProfiles.length > 0
+  ) {
+    const profiles = studioSettings.scheduleProfiles.filter(
+      (p): p is Record<string, unknown> => Boolean(p && typeof p === 'object'),
+    );
+    const activeId =
+      typeof studioSettings.activeProfileId === 'string' ? studioSettings.activeProfileId : '';
+    const activeProfile =
+      profiles.find((p) => p.id === activeId) ?? profiles[0] ?? null;
+    const weekly =
+      activeProfile &&
+      activeProfile.weeklySlots &&
+      typeof activeProfile.weeklySlots === 'object'
+        ? (activeProfile.weeklySlots as Record<string, unknown>)
+        : null;
+    if (weekly) {
+      const candidate = weekly[String(dayOfWeek)];
+      if (Array.isArray(candidate)) {
+        openSlots = candidate.filter((s): s is string => typeof s === 'string');
+      }
+    }
+  }
+
+  if (!openSlots.includes(slotId)) {
+    return { open: false, reason: 'Ca chụp này không mở trong lịch làm việc hiện tại của studio.' };
+  }
+  return { open: true };
+}
+
+export interface DefaultPromoSpec {
+  code: string;
+  discountType: 'percent' | 'fixed' | 'free_addon';
+  discountValue: number;
+  freeAddonId?: string;
+  minOrder: number;
+  enabled: boolean;
+}
+
+export interface DefaultSeasonalSpec {
+  id: string;
+  enabled: boolean;
+  startMonthDay: string;
+  endMonthDay: string;
+  promoCode: string;
+  discountType: 'percent' | 'fixed' | 'free_addon';
+  discountValue: number;
+  freeAddonId?: string;
+  minOrder: number;
+}
+
+export const DEFAULT_CUSTOM_PROMOS_LIST: readonly DefaultPromoSpec[] = [
+  {
+    code: 'HSSV10',
+    discountType: 'fixed',
+    discountValue: 10_000,
+    minOrder: 69_000,
+    enabled: true,
+  },
+];
+
+export const DEFAULT_SEASONAL_CAMPAIGNS_LIST: readonly DefaultSeasonalSpec[] = [
+  {
+    id: 'default',
+    enabled: true,
+    startMonthDay: '01-01',
+    endMonthDay: '12-31',
+    promoCode: '',
+    discountType: 'fixed',
+    discountValue: 0,
+    minOrder: 0,
+  },
+  {
+    id: 'tet',
+    enabled: true,
+    startMonthDay: '01-01',
+    endMonthDay: '02-15',
+    promoCode: 'TET2026',
+    discountType: 'percent',
+    discountValue: 10,
+    minOrder: 99_000,
+  },
+  {
+    id: 'valentine',
+    enabled: true,
+    startMonthDay: '02-08',
+    endMonthDay: '02-16',
+    promoCode: 'LOVE1402',
+    discountType: 'fixed',
+    discountValue: 15_000,
+    minOrder: 79_000,
+  },
+  {
+    id: 'womens_day',
+    enabled: true,
+    startMonthDay: '03-01',
+    endMonthDay: '03-10',
+    promoCode: 'HER0803',
+    discountType: 'percent',
+    discountValue: 10,
+    minOrder: 69_000,
+  },
+  {
+    id: 'yearbook',
+    enabled: true,
+    startMonthDay: '04-15',
+    endMonthDay: '06-10',
+    promoCode: 'KYYEU',
+    discountType: 'free_addon',
+    discountValue: 30_000,
+    freeAddonId: 'action-cam-bts',
+    minOrder: 150_000,
+  },
+  {
+    id: 'teachers_day',
+    enabled: true,
+    startMonthDay: '11-10',
+    endMonthDay: '11-22',
+    promoCode: 'TRIAN2011',
+    discountType: 'percent',
+    discountValue: 15,
+    minOrder: 120_000,
+  },
+  {
+    id: 'christmas',
+    enabled: true,
+    startMonthDay: '12-05',
+    endMonthDay: '12-26',
+    promoCode: 'NOEL2026',
+    discountType: 'free_addon',
+    discountValue: 25_000,
+    freeAddonId: 'fast-delivery',
+    minOrder: 79_000,
+  },
+];
+
+function isMonthDayInRangeWorker(mmdd: string, start: string, end: string): boolean {
+  if (start <= end) return mmdd >= start && mmdd <= end;
+  return mmdd >= start || mmdd <= end;
+}
+
+function estimateMonthDaySpanWorker(start: string, end: string): number {
+  const toDayOfYear = (md: string) => {
+    const [m, d] = md.split('-').map(Number);
+    return (m - 1) * 31 + d;
+  };
+  const s = toDayOfYear(start);
+  const e = toDayOfYear(end);
+  return s <= e ? e - s : 372 - s + e;
+}
+
+function parseSeasonalSpec(doc: Record<string, unknown>): DefaultSeasonalSpec | null {
+  const id = typeof doc.id === 'string' ? doc.id.trim() : '';
+  if (!id) return null;
+  const discountType =
+    doc.discountType === 'percent' || doc.discountType === 'free_addon'
+      ? doc.discountType
+      : 'fixed';
+  return {
+    id,
+    enabled: doc.enabled !== false,
+    startMonthDay:
+      typeof doc.startMonthDay === 'string' && /^\d{2}-\d{2}$/.test(doc.startMonthDay)
+        ? doc.startMonthDay
+        : '01-01',
+    endMonthDay:
+      typeof doc.endMonthDay === 'string' && /^\d{2}-\d{2}$/.test(doc.endMonthDay)
+        ? doc.endMonthDay
+        : '12-31',
+    promoCode: typeof doc.promoCode === 'string' ? doc.promoCode.trim().toUpperCase() : '',
+    discountType,
+    discountValue: parseNonNegativeInt(
+      doc.discountValue,
+      0,
+      discountType === 'percent' ? 100 : MAX_BOOKING_AMOUNT,
+    ),
+    freeAddonId: typeof doc.freeAddonId === 'string' ? doc.freeAddonId.trim() : undefined,
+    minOrder: parseNonNegativeInt(doc.minOrder, 0, MAX_BOOKING_AMOUNT),
+  };
+}
+
+function resolveActiveSeasonalForWorker(
+  campaignDocs: readonly Record<string, unknown>[],
+  studioSettings: Record<string, unknown> | null,
+  nowMs: number,
+): DefaultSeasonalSpec | null {
+  const parsed = campaignDocs
+    .map(parseSeasonalSpec)
+    .filter((c): c is DefaultSeasonalSpec => Boolean(c));
+  const list = parsed.length > 0 ? parsed : DEFAULT_SEASONAL_CAMPAIGNS_LIST;
+  const defaultCamp = list.find((c) => c.id === 'default') ?? list[0] ?? null;
+
+  const seasonMode = studioSettings?.seasonMode === 'manual' ? 'manual' : 'auto';
+  const manualSeasonId =
+    typeof studioSettings?.manualSeasonId === 'string' ? studioSettings.manualSeasonId.trim() : '';
+  if (seasonMode === 'manual') {
+    return list.find((c) => c.id === manualSeasonId) ?? defaultCamp;
+  }
+
+  const mmdd = getTodayVnIso(nowMs).slice(5);
+  const matches = list.filter(
+    (c) =>
+      c.id !== 'default' &&
+      c.enabled &&
+      isMonthDayInRangeWorker(mmdd, c.startMonthDay, c.endMonthDay),
+  );
+  if (matches.length > 0) {
+    matches.sort(
+      (a, b) =>
+        estimateMonthDaySpanWorker(a.startMonthDay, a.endMonthDay) -
+        estimateMonthDaySpanWorker(b.startMonthDay, b.endMonthDay),
+    );
+    return matches[0];
+  }
+  return defaultCamp;
+}
+
+export interface PublicBookingPricingValidationInput {
+  packageId: string;
+  pkgDoc: Record<string, unknown> | null;
+  peopleCount: number;
+  totalAmount: number;
+  depositAmount: number;
+  discountAmount: number;
+  promoCode: string;
+  retouchQuota: number | null;
+  promoDocs?: readonly Record<string, unknown>[];
+  campaignDocs?: readonly Record<string, unknown>[];
+  addonDocs?: readonly Record<string, unknown>[];
+  studioSettings?: Record<string, unknown> | null;
+  nowMs?: number;
+}
+
+export type PublicBookingPricingValidationResult =
+  | {
+      ok: true;
+      basePrice: number;
+      minAllowedTotal: number;
+      expectedMinDeposit: number;
+      packageRetouchCount: number;
+      normalizedRetouchQuota: number;
+    }
+  | { ok: false; error: string };
+
+/**
+ * Validates booking pricing, discount ceiling, retouchQuota bounds, and minimum deposit
+ * against authoritative Firestore `packages/{packageId}` (falling back to `DEFAULT_PACKAGES_MAP`)
+ * and, when promo catalogs are provided, verifies promo codes against `promo_codes` and the
+ * currently active seasonal campaign.
+ */
+export function validatePublicBookingPricing(
+  input: PublicBookingPricingValidationInput,
+): PublicBookingPricingValidationResult {
+  const {
+    packageId,
+    pkgDoc,
+    peopleCount,
+    totalAmount,
+    depositAmount,
+    discountAmount,
+    promoCode,
+    retouchQuota,
+    promoDocs,
+    campaignDocs,
+    addonDocs,
+    studioSettings = null,
+    nowMs = Date.now(),
+  } = input;
+
+  if (
+    !Number.isFinite(totalAmount) ||
+    !Number.isFinite(depositAmount) ||
+    !Number.isFinite(discountAmount) ||
+    !Number.isFinite(peopleCount)
+  ) {
+    return { ok: false, error: 'Giá trị số tiền hoặc số lượng không hợp lệ.' };
+  }
+
+  if (
+    totalAmount < MIN_BOOKING_TOTAL ||
+    totalAmount > MAX_BOOKING_AMOUNT ||
+    depositAmount < 20_000 ||
+    depositAmount > MAX_BOOKING_AMOUNT ||
+    depositAmount > totalAmount ||
+    discountAmount < 0 ||
+    discountAmount > MAX_BOOKING_DISCOUNT ||
+    discountAmount > MAX_BOOKING_AMOUNT
+  ) {
+    return { ok: false, error: 'Số tiền đơn đặt lịch hoặc tiền cọc nằm ngoài phạm vi hợp lệ.' };
+  }
+
+  const fallback = DEFAULT_PACKAGES_MAP[packageId];
+  let spec: DefaultPackageSpec;
+  if (pkgDoc) {
+    if (pkgDoc.enabled === false) {
+      return { ok: false, error: 'Gói chụp này hiện đã tạm ngưng mở bán.' };
+    }
+    const price = parseNonNegativeInt(pkgDoc.price, fallback?.price ?? -1, MAX_BOOKING_AMOUNT);
+    if (price < 0) {
+      return { ok: false, error: 'Cấu hình giá gói chụp không hợp lệ.' };
+    }
+    spec = {
+      id: packageId,
+      price,
+      retouchCount: parseNonNegativeInt(pkgDoc.retouchCount, fallback?.retouchCount ?? 5, 200),
+      isPerStudent:
+        typeof pkgDoc.isPerStudent === 'boolean'
+          ? pkgDoc.isPerStudent
+          : Boolean(fallback?.isPerStudent),
+      minTotal: parseNonNegativeInt(pkgDoc.minTotal, fallback?.minTotal ?? 0, MAX_BOOKING_AMOUNT),
+      minStudents: parseNonNegativeInt(pkgDoc.minStudents, fallback?.minStudents ?? 20, 200),
+      maxStudents: parseNonNegativeInt(pkgDoc.maxStudents, fallback?.maxStudents ?? 45, 200),
+    };
+  } else if (fallback) {
+    spec = fallback;
+  } else {
+    return { ok: false, error: 'Gói chụp không tồn tại trên hệ thống.' };
+  }
+
+  let basePrice = spec.price;
+  if (spec.isPerStudent) {
+    const minStudents = Math.max(1, spec.minStudents ?? 20);
+    const maxStudents = Math.max(minStudents, spec.maxStudents ?? 45);
+    const clampedStudents = Math.min(maxStudents, Math.max(minStudents, Math.round(peopleCount)));
+    basePrice = Math.max(spec.minTotal ?? 250_000, clampedStudents * spec.price);
+  }
+
+  const normalizedRetouchQuota =
+    retouchQuota === null
+      ? spec.retouchCount
+      : parseNonNegativeInt(retouchQuota, spec.retouchCount, 200);
+  const extraQuota = Math.max(0, normalizedRetouchQuota - spec.retouchCount);
+  if (extraQuota > MAX_EXTRA_RETOUCH_ADDONS) {
+    return {
+      ok: false,
+      error: 'Số lượng ảnh Retouch vượt quá định mức tối đa của gói và dịch vụ cộng thêm.',
+    };
+  }
+
+  const minRequiredSubtotal = basePrice + extraQuota * MIN_EXTRA_RETOUCH_UNIT_PRICE;
+  const subtotal = totalAmount + discountAmount;
+  if (subtotal < minRequiredSubtotal) {
+    return {
+      ok: false,
+      error: 'Tổng giá trị đơn hàng thấp hơn mức tối thiểu của gói chụp và số ảnh Retouch.',
+    };
+  }
+
+  const cleanPromo = promoCode.trim().toUpperCase();
+  let minAllowedTotal: number;
+  if (!cleanPromo) {
+    if (discountAmount > 0) {
+      return { ok: false, error: 'Không thể áp dụng giảm giá khi không có mã ưu đãi.' };
+    }
+    minAllowedTotal = Math.max(MIN_BOOKING_TOTAL, minRequiredSubtotal);
+    if (totalAmount < minAllowedTotal) {
+      return { ok: false, error: 'Tổng tiền đơn đặt lịch không khớp bảng giá gói chụp.' };
+    }
+  } else if (promoDocs !== undefined || campaignDocs !== undefined) {
+    const parsedCustom: DefaultPromoSpec[] = (promoDocs ?? [])
+      .map((d): DefaultPromoSpec | null => {
+        const code = typeof d.code === 'string' ? d.code.trim().toUpperCase() : '';
+        if (!code) return null;
+        const discountType =
+          d.discountType === 'percent' || d.discountType === 'free_addon'
+            ? d.discountType
+            : 'fixed';
+        return {
+          code,
+          discountType,
+          discountValue: parseNonNegativeInt(
+            d.discountValue,
+            0,
+            discountType === 'percent' ? 100 : MAX_BOOKING_AMOUNT,
+          ),
+          freeAddonId: typeof d.freeAddonId === 'string' ? d.freeAddonId.trim() : undefined,
+          minOrder: parseNonNegativeInt(d.minOrder, 0, MAX_BOOKING_AMOUNT),
+          enabled: d.enabled !== false,
+        };
+      })
+      .filter((p): p is DefaultPromoSpec => Boolean(p));
+
+    const effectiveCustom =
+      parsedCustom.length > 0 ? parsedCustom : DEFAULT_CUSTOM_PROMOS_LIST;
+    const matchedCustom = effectiveCustom.find((p) => p.enabled && p.code === cleanPromo);
+
+    const activeSeasonal = resolveActiveSeasonalForWorker(
+      campaignDocs ?? [],
+      studioSettings,
+      nowMs,
+    );
+    const matchedSeasonal =
+      !matchedCustom &&
+      activeSeasonal &&
+      activeSeasonal.enabled &&
+      activeSeasonal.promoCode === cleanPromo
+        ? activeSeasonal
+        : null;
+
+    const promoSource = matchedCustom ?? matchedSeasonal;
+    if (!promoSource) {
+      return {
+        ok: false,
+        error: 'Mã ưu đãi không tồn tại hoặc hiện không nằm trong thời gian áp dụng.',
+      };
+    }
+
+    let maxValidDiscount = 0;
+    if (promoSource.discountType === 'free_addon') {
+      const addonId = promoSource.freeAddonId || '';
+      const firestoreAddon = (addonDocs ?? []).find(
+        (a) => typeof a.id === 'string' && a.id.trim() === addonId,
+      );
+      if (firestoreAddon && firestoreAddon.enabled === false) {
+        return { ok: false, error: 'Dịch vụ tặng kèm của mã ưu đãi hiện đã tạm ngưng.' };
+      }
+      const fallbackAddon = DEFAULT_ADDONS_MAP[addonId];
+      const addonPrice = firestoreAddon
+        ? parseNonNegativeInt(firestoreAddon.price, fallbackAddon?.price ?? 0, MAX_BOOKING_AMOUNT)
+        : (fallbackAddon?.price ?? 0);
+      if (!addonId || addonPrice <= 0) {
+        return { ok: false, error: 'Dịch vụ tặng kèm của mã ưu đãi không hợp lệ.' };
+      }
+      const subtotalWithoutFreeAddon = Math.max(0, subtotal - discountAmount);
+      if (subtotalWithoutFreeAddon < promoSource.minOrder) {
+        return {
+          ok: false,
+          error: `Mã ${cleanPromo} chỉ áp dụng cho đơn từ ${promoSource.minOrder.toLocaleString('vi-VN')}đ.`,
+        };
+      }
+      maxValidDiscount = Math.min(subtotal, addonPrice);
+    } else {
+      if (subtotal < promoSource.minOrder) {
+        return {
+          ok: false,
+          error: `Mã ${cleanPromo} chỉ áp dụng cho đơn từ ${promoSource.minOrder.toLocaleString('vi-VN')}đ.`,
+        };
+      }
+      if (promoSource.discountType === 'percent') {
+        maxValidDiscount =
+          Math.round(((subtotal * Math.min(100, promoSource.discountValue)) / 100) / 1000) * 1000;
+      } else {
+        maxValidDiscount = Math.min(subtotal, promoSource.discountValue);
+      }
+    }
+
+    if (discountAmount > maxValidDiscount) {
+      return { ok: false, error: 'Mức giảm giá vượt quá quy định của mã ưu đãi hiện hành.' };
+    }
+    minAllowedTotal = Math.max(MIN_BOOKING_TOTAL, subtotal - maxValidDiscount);
+    if (totalAmount < minAllowedTotal) {
+      return { ok: false, error: 'Tổng tiền sau ưu đãi thấp hơn mức sàn hợp lệ của gói chụp.' };
+    }
+  } else {
+    const maxValidDiscount = Math.ceil((subtotal * MAX_PROMO_DISCOUNT_RATIO) / 1000) * 1000;
+    if (discountAmount > maxValidDiscount) {
+      return { ok: false, error: 'Mức giảm giá vượt quá giới hạn ưu đãi hợp lệ của studio.' };
+    }
+    minAllowedTotal = Math.max(
+      MIN_BOOKING_TOTAL,
+      Math.floor(minRequiredSubtotal * (1 - MAX_PROMO_DISCOUNT_RATIO)),
+    );
+    if (totalAmount < minAllowedTotal) {
+      return { ok: false, error: 'Tổng tiền sau ưu đãi thấp hơn mức sàn hợp lệ của gói chụp.' };
+    }
+  }
+
+  const expectedMinDeposit = computeAuthoritativeDeposit(totalAmount);
+  if (depositAmount < expectedMinDeposit) {
+    return {
+      ok: false,
+      error: `Tiền cọc giữ lịch tối thiểu cho đơn này là ${expectedMinDeposit.toLocaleString('vi-VN')}đ.`,
+    };
+  }
+
+  return {
+    ok: true,
+    basePrice,
+    minAllowedTotal,
+    expectedMinDeposit,
+    packageRetouchCount: spec.retouchCount,
+    normalizedRetouchQuota,
+  };
 }

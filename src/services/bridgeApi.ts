@@ -444,6 +444,19 @@ export async function trackBookingViaWorker(
   return json.booking;
 }
 
+export class GalleryUnlockError extends Error {
+  readonly kind: 'auth' | 'invalid_pin' | 'owner_mismatch' | 'rate_limit' | 'network' | 'server';
+
+  constructor(
+    kind: 'auth' | 'invalid_pin' | 'owner_mismatch' | 'rate_limit' | 'network' | 'server',
+    message: string,
+  ) {
+    super(message);
+    this.name = 'GalleryUnlockError';
+    this.kind = kind;
+  }
+}
+
 export async function unlockGalleryViaWorker(
   bookingCode: string,
   pin: string,
@@ -453,17 +466,28 @@ export async function unlockGalleryViaWorker(
 
   const idToken = await auth.currentUser?.getIdToken().catch(() => '');
   if (!idToken) {
-    throw new Error('Vui lòng đăng nhập tài khoản Google trước khi mở khóa Gallery.');
+    throw new GalleryUnlockError(
+      'auth',
+      'Vui lòng đăng nhập tài khoản Google trước khi mở khóa Gallery.',
+    );
   }
 
-  const res = await fetch(`${workerUrl}/api/gallery/unlock`, {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      Authorization: `Bearer ${idToken}`,
-    },
-    body: JSON.stringify({ bookingCode: bookingCode.trim().toUpperCase(), pin: pin.trim() }),
-  });
+  let res: Response;
+  try {
+    res = await fetch(`${workerUrl}/api/gallery/unlock`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${idToken}`,
+      },
+      body: JSON.stringify({ bookingCode: bookingCode.trim().toUpperCase(), pin: pin.trim() }),
+    });
+  } catch {
+    throw new GalleryUnlockError(
+      'network',
+      'Không thể kết nối máy chủ Gallery. Vui lòng kiểm tra mạng và thử lại.',
+    );
+  }
 
   if (res.status === 404) {
     return null;
@@ -475,16 +499,34 @@ export async function unlockGalleryViaWorker(
     gallery?: Partial<GalleryRecord>;
   };
   if (res.status === 401) {
-    throw new Error(json.error || 'Vui lòng đăng nhập tài khoản Google đã xác minh email.');
+    throw new GalleryUnlockError(
+      'auth',
+      json.error || 'Vui lòng đăng nhập tài khoản Google đã xác minh email.',
+    );
   }
   if (res.status === 403) {
-    throw new Error(json.error || 'Sai mã PIN 4 số hoặc tài khoản Google không khớp chủ đơn.');
+    if (json.code === 'OWNER_MISMATCH') {
+      throw new GalleryUnlockError(
+        'owner_mismatch',
+        json.error || 'Tài khoản Google này không khớp chủ sở hữu bộ ảnh.',
+      );
+    }
+    throw new GalleryUnlockError(
+      'invalid_pin',
+      json.error || 'Sai mã PIN 4 số hoặc mã đơn không khớp.',
+    );
   }
   if (res.status === 429) {
-    throw new Error(json.error || 'Thao tác quá nhanh hoặc tạm khóa chống dò PIN.');
+    throw new GalleryUnlockError(
+      'rate_limit',
+      json.error || 'Thao tác quá nhanh hoặc tạm khóa chống dò PIN.',
+    );
   }
   if (!res.ok || !json.ok || !json.gallery) {
-    throw new Error(json.error || 'Không thể tải thư viện ảnh từ máy chủ.');
+    throw new GalleryUnlockError(
+      'server',
+      json.error || 'Không thể tải thư viện ảnh từ máy chủ. Vui lòng thử lại sau.',
+    );
   }
 
   const g = json.gallery;
@@ -518,7 +560,9 @@ export async function saveGallerySelectionViaWorker(
   if (!workerUrl) return false;
 
   const idToken = await auth.currentUser?.getIdToken().catch(() => '');
-  if (!idToken) return false;
+  if (!idToken) {
+    throw new Error('Phiên đăng nhập Google đã hết hạn. Vui lòng đăng nhập lại để lưu lựa chọn.');
+  }
 
   const res = await fetch(`${workerUrl}/api/gallery/selection`, {
     method: 'POST',
@@ -539,7 +583,11 @@ export async function saveGallerySelectionViaWorker(
       })),
     }),
   });
-  return res.ok;
+  if (!res.ok) {
+    const json = (await res.json().catch(() => ({}))) as { error?: string };
+    throw new Error(json.error || `Không thể lưu danh sách ảnh lên máy chủ (HTTP ${res.status}).`);
+  }
+  return true;
 }
 
 export async function fetchAdminGalleriesViaWorker(): Promise<GalleryRecord[]> {
@@ -584,16 +632,21 @@ export async function fetchAdminGalleriesViaWorker(): Promise<GalleryRecord[]> {
 
 export async function createBookingViaWorker(
   booking: BookingRecord,
-  addonIds: string[] = [],
+  addonIds: string[] = (booking.addonSummary ?? []).slice(0, 20),
 ): Promise<{ ok: boolean; error?: string }> {
   const { workerUrl } = getBridgeConfig();
   if (!workerUrl) {
     return { ok: false, error: 'Chưa cấu hình Cloudflare Worker URL.' };
   }
   try {
+    const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+    const idToken = await auth.currentUser?.getIdToken().catch(() => '');
+    if (idToken) {
+      headers.Authorization = `Bearer ${idToken}`;
+    }
     const res = await fetch(`${workerUrl}/api/booking/create`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers,
       body: JSON.stringify({
         bookingCode: booking.bookingCode,
         ownerUid: booking.ownerUid,

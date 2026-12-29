@@ -48,7 +48,10 @@ export function CanonDppCard({
       setStatus(res);
       if (res.detectedExePath) {
         setDppExePath((prev) => {
-          const next = prev.trim() ? prev : res.detectedExePath;
+          const trimmed = prev.trim();
+          const isDefaultOrEmpty =
+            !trimmed || trimmed.toLowerCase() === DEFAULT_DPP_EXE_PATH.toLowerCase();
+          const next = isDefaultOrEmpty ? res.detectedExePath : prev;
           saveAdminPrefs({ dppExePath: next });
           return next;
         });
@@ -80,7 +83,7 @@ export function CanonDppCard({
     document.body.appendChild(link);
     link.click();
     document.body.removeChild(link);
-    URL.revokeObjectURL(url);
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
     setFeedback(
       rawRootFolder.trim()
         ? `Đã tải Mo_DPP4_${bookingCode}.bat — nháy đúp file để lọc RAW từ thư mục đã lưu và mở ngay Canon DPP 4.`
@@ -167,7 +170,9 @@ export function CanonDppCard({
             className="flex items-center justify-between text-xs font-medium text-ink-secondary"
           >
             <span>Thư mục chứa ảnh RAW (.CR2/.CR3) trên máy</span>
-            <span className="font-mono-num text-[10px] text-emerald-700">Tự lưu trên máy</span>
+            <span className="font-mono-num text-[10px] text-emerald-700 dark:text-emerald-400">
+              Tự lưu trên máy
+            </span>
           </label>
           <div className="relative mt-1">
             <FolderOpen className="pointer-events-none absolute top-1/2 left-3 h-3.5 w-3.5 -translate-y-1/2 text-ink-muted" />
@@ -190,7 +195,7 @@ export function CanonDppCard({
             >
               <span>Đường dẫn Canon DPP4.exe</span>
               {status?.detectedExePath && (
-                <span className="font-mono-num text-[10px] text-emerald-700">
+                <span className="font-mono-num text-[10px] text-emerald-700 dark:text-emerald-400">
                   Đã nhận tự động
                 </span>
               )}
@@ -248,10 +253,10 @@ export function CanonDppCard({
       {feedback && (
         <div
           role="status"
-          className="mt-3 flex items-start justify-between gap-2 rounded-xl border border-emerald-300 bg-emerald-50 px-3.5 py-2.5 text-xs text-emerald-950"
+          className="mt-3 flex items-start justify-between gap-2 rounded-xl border border-emerald-300 bg-emerald-50 px-3.5 py-2.5 text-xs text-emerald-950 dark:border-emerald-700/60 dark:bg-emerald-950/40 dark:text-emerald-200"
         >
           <span className="flex items-center gap-2">
-            <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-700" />
+            <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-700 dark:text-emerald-400" />
             {feedback}
           </span>
           <button
@@ -267,7 +272,7 @@ export function CanonDppCard({
       {errorMsg && (
         <div
           role="alert"
-          className="mt-3 flex items-start justify-between gap-2 rounded-xl border border-red-300 bg-red-50 px-3.5 py-2.5 text-xs text-red-900"
+          className="mt-3 flex items-start justify-between gap-2 rounded-xl border border-red-300 bg-red-50 px-3.5 py-2.5 text-xs text-red-900 dark:border-red-800/60 dark:bg-red-950/40 dark:text-red-200"
         >
           <span>{errorMsg}</span>
           <button

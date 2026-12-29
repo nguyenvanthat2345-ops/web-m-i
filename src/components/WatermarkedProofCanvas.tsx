@@ -36,6 +36,8 @@ export function WatermarkedProofCanvas({
   onError,
 }: WatermarkedProofCanvasProps) {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const onErrorRef = useRef(onError);
+  onErrorRef.current = onError;
   const [fallbackMode, setFallbackMode] = useState(false);
   const [loaded, setLoaded] = useState(false);
 
@@ -43,11 +45,12 @@ export function WatermarkedProofCanvas({
 
   useEffect(() => {
     if (!safeSrc) {
-      onError?.();
+      onErrorRef.current?.();
       return;
     }
 
     let cancelled = false;
+    const controller = new AbortController();
     setFallbackMode(false);
     setLoaded(false);
 
@@ -112,7 +115,11 @@ export function WatermarkedProofCanvas({
 
     const loadViaFetch = async () => {
       try {
-        const res = await fetch(safeSrc, { mode: 'cors', credentials: 'omit' });
+        const res = await fetch(safeSrc, {
+          mode: 'cors',
+          credentials: 'omit',
+          signal: controller.signal,
+        });
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
         const rawBytes = new Uint8Array(await res.arrayBuffer());
         if (cancelled) return;
@@ -169,21 +176,22 @@ export function WatermarkedProofCanvas({
           img.onerror = () => {
             URL.revokeObjectURL(objectUrl);
             if (shouldWipe) imageBytes.fill(0);
-            if (!cancelled) onError?.();
+            if (!cancelled) onErrorRef.current?.();
           };
           img.src = objectUrl;
         } catch (decodeErr) {
           if (shouldWipe) imageBytes.fill(0);
           throw decodeErr;
         }
-      } catch {
+      } catch (err) {
+        if (cancelled || (err instanceof DOMException && err.name === 'AbortError')) {
+          return;
+        }
         // Fallback ONLY for legacy unencrypted external URLs; encrypted Worker streams never fall back to raw <img>
-        if (!cancelled) {
-          if (previewCryptoKey && safeSrc.includes('/api/drive/file/')) {
-            onError?.();
-          } else {
-            setFallbackMode(true);
-          }
+        if (previewCryptoKey && safeSrc.includes('/api/drive/file/')) {
+          onErrorRef.current?.();
+        } else {
+          setFallbackMode(true);
         }
       }
     };
@@ -192,8 +200,9 @@ export function WatermarkedProofCanvas({
 
     return () => {
       cancelled = true;
+      controller.abort();
     };
-  }, [safeSrc, bookingCode, driveFileId, previewCryptoKey, maxDimension, onError]);
+  }, [safeSrc, bookingCode, driveFileId, previewCryptoKey, maxDimension]);
 
   if (fallbackMode) {
     return (
@@ -203,7 +212,7 @@ export function WatermarkedProofCanvas({
         referrerPolicy="no-referrer"
         loading="lazy"
         draggable={false}
-        onError={onError}
+        onError={() => onErrorRef.current?.()}
         className={`${className} ${blurred ? 'scale-105 blur-xl' : ''}`}
       />
     );

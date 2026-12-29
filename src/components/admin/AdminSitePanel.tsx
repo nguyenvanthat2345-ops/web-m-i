@@ -11,7 +11,7 @@ import {
   Type,
   Upload,
 } from 'lucide-react';
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import {
   BRAND_LOGO_URL,
   DEFAULT_NOSTA_QUICK_PROMPTS,
@@ -90,7 +90,12 @@ export function AdminSitePanel({
     });
   };
 
-  const [promptsDraft, setPromptsDraft] = useState(() => uiUx.aiQuickPrompts.join('\n'));
+  const promptsSerialized = uiUx.aiQuickPrompts.join('\n');
+  const [promptsDraft, setPromptsDraft] = useState(promptsSerialized);
+
+  useEffect(() => {
+    setPromptsDraft(promptsSerialized);
+  }, [promptsSerialized]);
 
   return (
     <div className="space-y-8">
@@ -112,7 +117,10 @@ export function AdminSitePanel({
           </div>
           <button
             type="button"
-            onClick={() => updateField('uiUx', { ...DEFAULT_UI_UX_CONFIG })}
+            onClick={() => {
+              setPromptsDraft(DEFAULT_UI_UX_CONFIG.aiQuickPrompts.join('\n'));
+              updateField('uiUx', { ...DEFAULT_UI_UX_CONFIG });
+            }}
             className="inline-flex items-center gap-1.5 rounded-xl border border-hairline bg-canvas px-3.5 py-2 text-xs font-semibold text-ink hover:bg-subtle"
           >
             <RotateCcw className="h-3.5 w-3.5" />
@@ -847,7 +855,12 @@ export function AdminSitePanel({
           </div>
           <button
             type="button"
-            onClick={() => onUpdateSiteContent(DEFAULT_SITE_CONTENT)}
+            onClick={() => {
+              const defaultPrompts =
+                DEFAULT_SITE_CONTENT.uiUx?.aiQuickPrompts ?? DEFAULT_UI_UX_CONFIG.aiQuickPrompts;
+              setPromptsDraft(defaultPrompts.join('\n'));
+              onUpdateSiteContent(DEFAULT_SITE_CONTENT);
+            }}
             className="inline-flex items-center gap-1.5 rounded-xl border border-hairline bg-canvas px-3.5 py-2 text-xs font-semibold text-ink hover:bg-subtle"
           >
             <RotateCcw className="h-3.5 w-3.5" />

@@ -21,6 +21,26 @@ export interface WorkerEnv {
   DRIVE_ROOT_FOLDER_NAME?: string;
   ADMIN_EMAIL?: string;
   KEEPALIVE_HEALTH_URL?: string;
+
+  // Durable Object binding for globally shared rate limits & lockouts (defined in wrangler.toml)
+  SECURITY_LIMITER?: {
+    idFromName(name: string): unknown;
+    get(id: unknown): {
+      checkRate(
+        key: string,
+        maxHits: number,
+        windowMs: number,
+        nowMs?: number,
+      ): Promise<{ allowed: boolean; retryAfterSec: number }>;
+      getLockoutRemainingSec(key: string, nowMs?: number): Promise<number>;
+      recordFailure(
+        key: string,
+        thresholds: Array<{ attempts: number; lockMs: number }>,
+        nowMs?: number,
+      ): Promise<{ failures: number; lockedForSec: number }>;
+      clearFailures(key: string): Promise<void>;
+    };
+  };
 }
 
 export type DriveFolderKind = 'raw' | 'retouch';

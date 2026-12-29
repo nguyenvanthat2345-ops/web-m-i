@@ -11,24 +11,38 @@ interface ShareQrModalProps {
 export function ShareQrModal({ activeCampaign, onClose }: ShareQrModalProps) {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const [copied, setCopied] = useState(false);
+  const [ready, setReady] = useState(false);
 
   const shareUrl =
     typeof window !== 'undefined' ? window.location.origin : 'https://nostaldern.pages.dev';
 
   useEffect(() => {
     if (!canvasRef.current) return;
-    renderBrandedQrCanvas(canvasRef.current, {
+    let cancelled = false;
+    setReady(false);
+    const offscreen = document.createElement('canvas');
+    void renderBrandedQrCanvas(offscreen, {
       url: shareUrl,
       title: `Bảng giá · ${activeCampaign.shortName}`,
       subtitle: 'QUÉT ĐỂ XEM BẢNG GIÁ & ĐẶT LỊCH',
       bgColor: activeCampaign.theme.bgCanvas,
       accentColor: activeCampaign.theme.accentSeason,
       size: 1000,
+    }).then(() => {
+      if (cancelled || !canvasRef.current) return;
+      canvasRef.current.width = offscreen.width;
+      canvasRef.current.height = offscreen.height;
+      const ctx = canvasRef.current.getContext('2d');
+      ctx?.drawImage(offscreen, 0, 0);
+      setReady(true);
     });
+    return () => {
+      cancelled = true;
+    };
   }, [shareUrl, activeCampaign]);
 
   const handleDownload = () => {
-    if (!canvasRef.current) return;
+    if (!ready || !canvasRef.current) return;
     const link = document.createElement('a');
     link.download = `Nostaldern_QR_${activeCampaign.id}.png`;
     link.href = canvasRef.current.toDataURL('image/png');
@@ -85,18 +99,19 @@ export function ShareQrModal({ activeCampaign, onClose }: ShareQrModalProps) {
         <div className="mt-4 flex gap-2.5">
           <button
             type="button"
+            disabled={!ready}
             onClick={handleDownload}
-            className="inline-flex flex-1 items-center justify-center gap-2 rounded-xl bg-season px-4 py-2.5 text-xs font-semibold transition-opacity hover:opacity-90"
+            className="inline-flex flex-1 items-center justify-center gap-2 rounded-xl bg-season px-4 py-2.5 text-xs font-semibold transition-opacity hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-50"
           >
             <Download className="h-4 w-4" />
-            Tải ảnh QR (.PNG 1000px)
+            {ready ? 'Tải ảnh QR (.PNG 1000px)' : 'Đang tạo ảnh QR...'}
           </button>
           <button
             type="button"
             onClick={handleCopy}
             className="inline-flex items-center justify-center gap-1.5 rounded-xl border border-hairline px-4 py-2.5 text-xs font-semibold text-ink hover:bg-subtle"
           >
-            {copied ? <Check className="h-4 w-4 text-emerald-700" /> : <Copy className="h-4 w-4" />}
+            {copied ? <Check className="h-4 w-4 text-emerald-700 dark:text-emerald-400" /> : <Copy className="h-4 w-4" />}
             {copied ? 'Đã chép' : 'Sao chép link'}
           </button>
         </div>

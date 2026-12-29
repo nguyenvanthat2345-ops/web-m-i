@@ -1,30 +1,44 @@
 import { Check, Copy, Download } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
 import { PACKAGES } from '../data/catalog';
-import { BookingRecord, SeasonalCampaign } from '../types/studio';
+import { BookingRecord, PhotoPackage, SeasonalCampaign } from '../types/studio';
+import { getPublicWebOrigin } from '../utils/appMode';
 import { renderBrandedQrCanvas } from '../utils/qrCanvas';
 
 interface QrStudioPanelProps {
   bookings: BookingRecord[];
   activeCampaign: SeasonalCampaign;
+  packages?: PhotoPackage[];
 }
 
 type QrMode = 'home' | 'package' | 'gallery';
 
-export function QrStudioPanel({ bookings, activeCampaign }: QrStudioPanelProps) {
+export function QrStudioPanel({
+  bookings,
+  activeCampaign,
+  packages = PACKAGES,
+}: QrStudioPanelProps) {
+  const pkgList = packages.length > 0 ? packages : PACKAGES;
   const [mode, setMode] = useState<QrMode>('home');
-  const [selectedPkgId, setSelectedPkgId] = useState(PACKAGES[0].id);
+  const [selectedPkgId, setSelectedPkgId] = useState(pkgList[0].id);
   const [selectedBookingCode, setSelectedBookingCode] = useState(
     bookings[0]?.bookingCode || '',
   );
   const [copied, setCopied] = useState(false);
+  const [ready, setReady] = useState(false);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
 
-  const origin =
-    typeof window !== 'undefined' ? window.location.origin : 'https://nostaldern.pages.dev';
+  const origin = getPublicWebOrigin();
+
+  useEffect(() => {
+    if (bookings.length === 0) return;
+    if (!selectedBookingCode || !bookings.some((b) => b.bookingCode === selectedBookingCode)) {
+      setSelectedBookingCode(bookings[0].bookingCode);
+    }
+  }, [bookings, selectedBookingCode]);
 
   const selectedBooking = bookings.find((b) => b.bookingCode === selectedBookingCode);
-  const selectedPkg = PACKAGES.find((p) => p.id === selectedPkgId) ?? PACKAGES[0];
+  const selectedPkg = pkgList.find((p) => p.id === selectedPkgId) ?? pkgList[0];
 
   const qrConfig = (() => {
     if (mode === 'package') {
@@ -53,18 +67,31 @@ export function QrStudioPanel({ bookings, activeCampaign }: QrStudioPanelProps) 
 
   useEffect(() => {
     if (!canvasRef.current) return;
-    renderBrandedQrCanvas(canvasRef.current, {
+    let cancelled = false;
+    setReady(false);
+    const offscreen = document.createElement('canvas');
+    void renderBrandedQrCanvas(offscreen, {
       url: qrConfig.url,
       title: qrConfig.title,
       subtitle: qrConfig.subtitle,
       bgColor: activeCampaign.theme.bgCanvas,
       accentColor: activeCampaign.theme.accentSeason,
       size: 1000,
+    }).then(() => {
+      if (cancelled || !canvasRef.current) return;
+      canvasRef.current.width = offscreen.width;
+      canvasRef.current.height = offscreen.height;
+      const ctx = canvasRef.current.getContext('2d');
+      ctx?.drawImage(offscreen, 0, 0);
+      setReady(true);
     });
+    return () => {
+      cancelled = true;
+    };
   }, [qrConfig.url, qrConfig.title, qrConfig.subtitle, activeCampaign]);
 
   const handleDownload = () => {
-    if (!canvasRef.current) return;
+    if (!ready || !canvasRef.current) return;
     const link = document.createElement('a');
     link.download = qrConfig.filename;
     link.href = canvasRef.current.toDataURL('image/png');
@@ -126,7 +153,7 @@ export function QrStudioPanel({ bookings, activeCampaign }: QrStudioPanelProps) 
               onChange={(e) => setSelectedPkgId(e.target.value)}
               className="mt-1.5 w-full rounded-xl border border-hairline bg-canvas px-3.5 py-2.5 text-sm text-ink"
             >
-              {PACKAGES.map((p) => (
+              {pkgList.map((p) => (
                 <option key={p.id} value={p.id}>
                   {p.name} ({p.categoryLabel})
                 </option>
@@ -166,18 +193,19 @@ export function QrStudioPanel({ bookings, activeCampaign }: QrStudioPanelProps) 
         <div className="flex flex-wrap gap-3">
           <button
             type="button"
+            disabled={!ready}
             onClick={handleDownload}
-            className="inline-flex flex-1 items-center justify-center gap-2 rounded-xl bg-season px-4 py-3 text-xs font-semibold transition-opacity hover:opacity-90"
+            className="inline-flex flex-1 items-center justify-center gap-2 rounded-xl bg-season px-4 py-3 text-xs font-semibold transition-opacity hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-50"
           >
             <Download className="h-4 w-4" />
-            Tải PNG in ấn (1000×1000px)
+            {ready ? 'Tải PNG in ấn (1000×1000px)' : 'Đang tạo ảnh QR...'}
           </button>
           <button
             type="button"
             onClick={handleCopy}
             className="inline-flex items-center justify-center gap-1.5 rounded-xl border border-hairline bg-canvas px-4 py-3 text-xs font-semibold text-ink hover:bg-subtle"
           >
-            {copied ? <Check className="h-4 w-4 text-emerald-700" /> : <Copy className="h-4 w-4" />}
+            {copied ? <Check className="h-4 w-4 text-emerald-700 dark:text-emerald-400" /> : <Copy className="h-4 w-4" />}
             {copied ? 'Đã chép link' : 'Chép link'}
           </button>
         </div>

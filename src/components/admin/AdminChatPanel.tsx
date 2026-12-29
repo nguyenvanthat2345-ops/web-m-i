@@ -32,6 +32,8 @@ export function AdminChatPanel({
   const [sending, setSending] = useState(false);
   const [aiDrafting, setAiDrafting] = useState(false);
   const [aiDraftError, setAiDraftError] = useState<string | null>(null);
+  const [confirmDeleteThreadId, setConfirmDeleteThreadId] = useState<string | null>(null);
+  const [localReplyWarning, setLocalReplyWarning] = useState<string | null>(null);
 
   const messagesContainerRef = useRef<HTMLDivElement | null>(null);
 
@@ -58,20 +60,34 @@ export function AdminChatPanel({
     [threads, filteredThreads, selectedThreadId],
   );
 
+  // Subscribe to messages strictly on selected threadId (never re-subscribing on unreadByAdmin flips)
   useEffect(() => {
-    if (!selectedThread) {
+    const tid = selectedThread?.threadId;
+    if (!tid) {
       setMessages([]);
       return;
     }
-    if (selectedThread.threadId !== selectedThreadId) {
-      setSelectedThreadId(selectedThread.threadId);
+    if (tid !== selectedThreadId) {
+      setSelectedThreadId(tid);
     }
-    if (selectedThread.unreadByAdmin > 0) {
+    setConfirmDeleteThreadId(null);
+    setLocalReplyWarning(null);
+    const unsub = subscribeChatMessages(tid, setMessages);
+    return () => unsub();
+  }, [selectedThread?.threadId]);
+
+  // Separate effect for marking unread count as read
+  useEffect(() => {
+    if (selectedThread && selectedThread.unreadByAdmin > 0) {
       void markChatThreadRead(selectedThread, 'admin');
     }
-    const unsub = subscribeChatMessages(selectedThread.threadId, setMessages);
-    return () => unsub();
   }, [selectedThread?.threadId, selectedThread?.unreadByAdmin]);
+
+  useEffect(() => {
+    if (isCloudSynced) {
+      setLocalReplyWarning(null);
+    }
+  }, [isCloudSynced]);
 
   useEffect(() => {
     const el = messagesContainerRef.current;
@@ -101,6 +117,13 @@ export function AdminChatPanel({
         text: replyDraft,
       });
       setReplyDraft('');
+      if (!isCloudSynced) {
+        setLocalReplyWarning(
+          'Cảnh báo: Bạn chưa đăng nhập Google Cloud nên tin trả lời mới lưu cục bộ trên máy này, chưa gửi realtime ra thiết bị khách. Hãy bấm "Đồng bộ Google Cloud" ở góc trên.',
+        );
+      } else {
+        setLocalReplyWarning(null);
+      }
     } finally {
       setSending(false);
     }
@@ -108,6 +131,7 @@ export function AdminChatPanel({
 
   const handleDelete = async (threadId: string) => {
     await deleteChatThread(threadId);
+    setConfirmDeleteThreadId(null);
     if (selectedThreadId === threadId) {
       setSelectedThreadId('');
     }
@@ -138,7 +162,7 @@ export function AdminChatPanel({
   return (
     <div className="space-y-4">
       {!isCloudSynced && (
-        <div className="rounded-2xl border border-amber-300 bg-amber-50 px-5 py-3.5 text-xs leading-relaxed text-amber-950">
+        <div className="rounded-2xl border border-amber-300 bg-amber-50 px-5 py-3.5 text-xs leading-relaxed text-amber-950 dark:border-amber-700/60 dark:bg-amber-950/40 dark:text-amber-200">
           Để nhận tin nhắn realtime từ khách ngoài Internet (dự án Firebase{' '}
           <strong className="font-mono-num">nostaldern-drive</strong>), hãy bấm{' '}
           <strong>Đồng bộ Google Cloud</strong> ở góc trên và đăng nhập tài khoản Admin. Hiện đang
@@ -227,7 +251,7 @@ export function AdminChatPanel({
                       {t.status === 'resolved' && (
                         <>
                           <span aria-hidden="true">·</span>
-                          <span className="text-emerald-700">Đã xong</span>
+                          <span className="text-emerald-700 dark:text-emerald-400">Đã xong</span>
                         </>
                       )}
                     </div>
@@ -236,7 +260,7 @@ export function AdminChatPanel({
                         {t.lastMessage}
                       </p>
                       {t.unreadByAdmin > 0 && (
-                        <span className="font-mono-num shrink-0 rounded-md bg-season px-1.5 py-0.5 text-[10px] font-bold">
+                        <span className="font-mono-num shrink-0 rounded-md bg-season px-1.5 py-0.5 text-[10px] font-bold text-[var(--accent-on)]">
                           +{t.unreadByAdmin}
                         </span>
                       )}
@@ -290,19 +314,38 @@ export function AdminChatPanel({
                       </>
                     ) : (
                       <>
-                        <CheckCircle2 className="h-3.5 w-3.5 text-emerald-700" />
+                        <CheckCircle2 className="h-3.5 w-3.5 text-emerald-700 dark:text-emerald-400" />
                         Đánh dấu đã xong
                       </>
                     )}
                   </button>
-                  <button
-                    type="button"
-                    onClick={() => void handleDelete(selectedThread.threadId)}
-                    aria-label="Xóa hội thoại"
-                    className="inline-flex h-8 w-8 items-center justify-center rounded-lg border border-hairline bg-canvas text-ink-muted transition-colors hover:border-red-300 hover:text-red-700"
-                  >
-                    <Trash2 className="h-3.5 w-3.5" />
-                  </button>
+                  {confirmDeleteThreadId === selectedThread.threadId ? (
+                    <div className="flex items-center gap-1">
+                      <button
+                        type="button"
+                        onClick={() => void handleDelete(selectedThread.threadId)}
+                        className="rounded-lg bg-red-600 px-2.5 py-1.5 text-xs font-semibold text-white hover:bg-red-700"
+                      >
+                        Xóa hẳn
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setConfirmDeleteThreadId(null)}
+                        className="rounded-lg border border-hairline bg-canvas px-2.5 py-1.5 text-xs font-medium text-ink hover:bg-subtle"
+                      >
+                        Hủy
+                      </button>
+                    </div>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={() => setConfirmDeleteThreadId(selectedThread.threadId)}
+                      aria-label="Xóa hội thoại"
+                      className="inline-flex h-8 w-8 items-center justify-center rounded-lg border border-hairline bg-canvas text-ink-muted transition-colors hover:border-red-300 hover:text-red-700 dark:hover:border-red-700 dark:hover:text-red-300"
+                    >
+                      <Trash2 className="h-3.5 w-3.5" />
+                    </button>
+                  )}
                 </div>
               </div>
 
@@ -333,7 +376,7 @@ export function AdminChatPanel({
                         <div
                           className={`max-w-[82%] whitespace-pre-wrap rounded-2xl px-4 py-2.5 text-sm leading-relaxed ${
                             isAdmin
-                              ? 'rounded-br-sm bg-season'
+                              ? 'rounded-br-sm bg-season text-[var(--accent-on)]'
                               : 'rounded-bl-sm border border-hairline bg-surface text-ink'
                           }`}
                         >
@@ -360,7 +403,9 @@ export function AdminChatPanel({
                   </button>
                 </div>
                 {aiDraftError && (
-                  <p className="mt-1 text-[11px] text-amber-800">{aiDraftError}</p>
+                  <p className="mt-1 text-[11px] text-amber-800 dark:text-amber-300">
+                    {aiDraftError}
+                  </p>
                 )}
                 <div className="mt-1.5 flex flex-wrap gap-1.5">
                   {[
@@ -383,6 +428,16 @@ export function AdminChatPanel({
                     ))}
                 </div>
               </div>
+
+              {/* Offline / Local Cloud Sync Warning before/after replying */}
+              {localReplyWarning && (
+                <p
+                  role="alert"
+                  className="border-t border-amber-300 bg-amber-50 px-4 py-2 text-xs font-medium text-amber-950 dark:border-amber-700/60 dark:bg-amber-950/40 dark:text-amber-200"
+                >
+                  {localReplyWarning}
+                </p>
+              )}
 
               {/* Admin Reply Composer */}
               <form
@@ -409,7 +464,7 @@ export function AdminChatPanel({
                 <button
                   type="submit"
                   disabled={sending || !replyDraft.trim()}
-                  className="inline-flex h-10 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-xl bg-season px-4 text-xs font-semibold transition-opacity hover:opacity-90 disabled:opacity-45"
+                  className="inline-flex h-10 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-xl bg-season px-4 text-xs font-semibold text-[var(--accent-on)] transition-opacity hover:opacity-90 disabled:opacity-45"
                 >
                   <Send className="h-3.5 w-3.5" />
                   Gửi trả lời

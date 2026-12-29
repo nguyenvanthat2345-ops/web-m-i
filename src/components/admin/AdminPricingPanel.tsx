@@ -57,7 +57,7 @@ export function AdminPricingPanel({
     if (coords) {
       const km = estimateRoadDistanceKm(coords);
       return (
-        <p className="mt-1 flex flex-wrap items-center gap-2 text-[11px] text-[#4A6B5D]">
+        <p className="mt-1 flex flex-wrap items-center gap-2 text-[11px] text-emerald-700 dark:text-emerald-400">
           <span>
             ✓ Đã nhận tọa độ <span className="font-mono-num">{formatCoordsLabel(coords)}</span> (~{km} km từ studio)
           </span>
@@ -106,8 +106,8 @@ export function AdminPricingPanel({
       categoryLabel: cat.label,
       name: newName.trim(),
       duration: newDuration.trim() || '45 phút',
-      retouchCount: Math.max(0, Number(newRetouch) || 0),
-      price: Math.max(0, Number(newPrice) || 0),
+      retouchCount: Math.min(200, Math.max(0, Math.round(Number(newRetouch) || 0))),
+      price: Math.min(50_000_000, Math.max(0, Math.round(Number(newPrice) || 0))),
       description: newDesc.trim() || 'Full ảnh gốc lọc lỗi · Chụp tại Châu Thành / Long Xuyên',
       enabled: true,
       ...(trimmedLoc ? { defaultLocation: trimmedLoc } : {}),
@@ -204,7 +204,7 @@ export function AdminPricingPanel({
                       type="button"
                       onClick={() => onDeletePackage(editingPkg.id)}
                       aria-label={`Xóa gói ${editingPkg.name}`}
-                      className="rounded-lg border border-hairline bg-surface p-1.5 text-red-700"
+                      className="rounded-lg border border-hairline bg-surface p-1.5 text-red-700 dark:text-red-300"
                     >
                       <Trash2 className="h-4 w-4" />
                     </button>
@@ -234,11 +234,12 @@ export function AdminPricingPanel({
                     type="number"
                     step={1000}
                     min={0}
+                    max={50000000}
                     value={editingPkg.price}
                     onChange={(e) =>
                       onUpsertPackage({
                         ...editingPkg,
-                        price: Math.max(0, Number(e.target.value) || 0),
+                        price: Math.min(50_000_000, Math.max(0, Math.round(Number(e.target.value) || 0))),
                       })
                     }
                     className="font-mono-num mt-1 w-full rounded-xl border border-hairline bg-surface px-3 py-2 text-sm font-bold text-ink"
@@ -269,7 +270,7 @@ export function AdminPricingPanel({
                     onChange={(e) =>
                       onUpsertPackage({
                         ...editingPkg,
-                        retouchCount: Math.max(0, Number(e.target.value) || 0),
+                        retouchCount: Math.min(200, Math.max(0, Math.round(Number(e.target.value) || 0))),
                       })
                     }
                     className="font-mono-num mt-1 w-full rounded-xl border border-hairline bg-surface px-3 py-2 text-sm text-ink"
@@ -434,8 +435,11 @@ export function AdminPricingPanel({
               type="number"
               step={1000}
               min={0}
+              max={50000000}
               value={newPrice}
-              onChange={(e) => setNewPrice(Math.max(0, Number(e.target.value) || 0))}
+              onChange={(e) =>
+                setNewPrice(Math.min(50_000_000, Math.max(0, Math.round(Number(e.target.value) || 0))))
+              }
               className="font-mono-num mt-1 w-full rounded-xl border border-hairline bg-canvas px-3 py-2 text-sm text-ink"
             />
           </div>
@@ -459,8 +463,11 @@ export function AdminPricingPanel({
               id="new-pkg-ret"
               type="number"
               min={0}
+              max={200}
               value={newRetouch}
-              onChange={(e) => setNewRetouch(Math.max(0, Number(e.target.value) || 0))}
+              onChange={(e) =>
+                setNewRetouch(Math.min(200, Math.max(0, Math.round(Number(e.target.value) || 0))))
+              }
               className="font-mono-num mt-1 w-full rounded-xl border border-hairline bg-canvas px-3 py-2 text-sm text-ink"
             />
           </div>
@@ -561,7 +568,7 @@ export function AdminPricingPanel({
           </button>
         </div>
 
-        <div className="mt-4 divide-y divide-black/10">
+        <div className="mt-4 divide-y divide-[var(--border-hairline)]">
           {addons.map((addon) => (
             <div
               key={addon.id}
@@ -582,10 +589,14 @@ export function AdminPricingPanel({
                       type="number"
                       step={1000}
                       min={0}
+                      max={50000000}
                       aria-label={`Giá ${addon.name}`}
                       value={addon.price}
                       onChange={(e) => {
-                        const val = Math.max(0, Number(e.target.value) || 0);
+                        const val = Math.min(
+                          50_000_000,
+                          Math.max(0, Math.round(Number(e.target.value) || 0)),
+                        );
                         onUpdateAddons(
                           addons.map((a) => (a.id === addon.id ? { ...a, price: val } : a)),
                         );

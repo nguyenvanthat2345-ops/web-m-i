@@ -121,7 +121,7 @@ export function Navbar({
                 setMobileOpen(false);
                 onOpenTracker();
               }}
-              className="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-full border border-hairline bg-white px-3 py-2 text-xs font-medium text-ink transition-colors hover:border-ink/40 hover:bg-canvas"
+              className="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-full border border-hairline bg-surface px-3 py-2 text-xs font-medium text-ink transition-colors hover:border-ink/40 hover:bg-subtle"
             >
               <Search className="h-3.5 w-3.5 text-season" />
               <span className="hidden sm:inline">Tra cứu đơn</span>

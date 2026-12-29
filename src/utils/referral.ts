@@ -1,3 +1,5 @@
+import { DEFAULT_PUBLIC_WEB_ORIGIN } from './appMode';
+
 export function buildReferralCodeFromBooking(bookingCode: string): string {
   const clean = (bookingCode || '')
     .trim()
@@ -9,7 +11,7 @@ export function buildReferralCodeFromBooking(bookingCode: string): string {
 
 export function buildReferralShareUrl(bookingCode: string, origin = ''): string {
   const code = buildReferralCodeFromBooking(bookingCode);
-  const base = (origin || 'https://nostaldern-studio.onrender.com').replace(/\/+$/, '');
+  const base = (origin || DEFAULT_PUBLIC_WEB_ORIGIN).replace(/\/+$/, '');
   if (!code) return `${base}/#booking`;
   return `${base}/?ref=${encodeURIComponent(code)}#booking`;
 }

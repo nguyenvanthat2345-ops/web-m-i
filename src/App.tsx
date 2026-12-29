@@ -15,13 +15,25 @@ import { CustomerAiWidget } from './components/CustomerAiWidget';
 import { AppRoute, Navbar } from './components/Navbar';
 import { PortfolioSection } from './components/PortfolioSection';
 import { ProcessFaqSection } from './components/ProcessFaqSection';
-import { BRAND_LOGO_URL, PACKAGES } from './data/catalog';
+import {
+  ADDONS,
+  BRAND_LOGO_URL,
+  DEFAULT_SEASONAL_CAMPAIGNS,
+  DEFAULT_SITE_CONTENT,
+  DEFAULT_STUDIO_SETTINGS,
+  PACKAGES,
+} from './data/catalog';
 import { BookingPrefillPayload } from './types/ai';
 import { useOnlineStatus } from './hooks/usePWAInstall';
 import { saveAiPersona } from './services/aiApi';
-import { createBookingViaWorker, isBridgeConfigured } from './services/bridgeApi';
+import {
+  createBookingViaWorker,
+  fetchAdminGalleriesViaWorker,
+  hydrateAdminBridgeConfig,
+  isBridgeConfigured,
+} from './services/bridgeApi';
 import { getSavedCustomerThreadId, subscribeSingleChatThread } from './services/chatStore';
-import { auth, testConnection } from './services/firebase';
+import { auth, isVerifiedAdminUser, testConnection } from './services/firebase';
 import { notifyAdminEventFireAndForget } from './services/pushNotifications';
 import {
   deleteBookingFromCloud,
@@ -33,6 +45,7 @@ import {
   fetchAuthorizedGalleries,
   fetchPublicStudioData,
   loadLocalState,
+  patchGalleryFieldsToCloud,
   persistLocalState,
   syncAddonsToCloud,
   syncBookingToCloud,
@@ -60,6 +73,7 @@ import {
   SeasonId,
   SiteContent,
   StudioSettings,
+  UiUxConfig,
 } from './types/studio';
 import {
   resolveAppModeConfig,
@@ -71,7 +85,7 @@ import {
   recomputeAuthoritativeBooking,
 } from './utils/antiTamper';
 import { sanitizeExternalHref, sanitizeImageSrc } from './utils/mediaHelper';
-import { resolveActiveSeason } from './utils/studioLogic';
+import { resolveActiveSeason, shouldPreserveConfirmedCloudSlot } from './utils/studioLogic';
 import {
   getUiUxFontScalePercent,
   getUiUxRadiusTokens,
@@ -100,6 +114,31 @@ const LazyTermsModal = lazy(() =>
 const LazyOrderTrackerModal = lazy(() =>
   import('./components/OrderTrackerModal').then((mod) => ({ default: mod.OrderTrackerModal })),
 );
+
+const DANGEROUS_BACKUP_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+}
+
+function stripDangerousKeys(value: unknown, depth = 0): unknown {
+  if (depth > 16 || value === null || typeof value !== 'object') return value;
+  if (Array.isArray(value)) {
+    return value.map((item) => stripDangerousKeys(item, depth + 1));
+  }
+  const clean: Record<string, unknown> = {};
+  for (const [key, val] of Object.entries(value as Record<string, unknown>)) {
+    if (DANGEROUS_BACKUP_KEYS.has(key)) continue;
+    clean[key] = stripDangerousKeys(val, depth + 1);
+  }
+  return clean;
+}
+
+function hasFalseSyncResult(res: unknown): boolean {
+  if (res === false) return true;
+  if (Array.isArray(res)) return res.some(hasFalseSyncResult);
+  return false;
+}
 
 export default function App() {
   const initialLocal = useMemo(() => loadLocalState(), []);
@@ -150,6 +189,13 @@ export default function App() {
   const [cloudSyncError, setCloudSyncError] = useState<string | null>(null);
 
   const [activeBookingModal, setActiveBookingModal] = useState<BookingRecord | null>(null);
+  const bookingsRef = useRef<BookingRecord[]>(bookings);
+  bookingsRef.current = bookings;
+  const galleriesRef = useRef<GalleryRecord[]>(galleries);
+  galleriesRef.current = galleries;
+  const activeBookingModalRef = useRef<BookingRecord | null>(activeBookingModal);
+  activeBookingModalRef.current = activeBookingModal;
+  const wasSignedInRef = useRef<boolean>(false);
   const [aiBookingPrefill, setAiBookingPrefill] = useState<BookingPrefillPayload | null>(null);
   const [bookingCategoryFocus, setBookingCategoryFocus] = useState<{
     category: PackageCategory;
@@ -179,10 +225,15 @@ export default function App() {
   const allBookedSlots: BookedSlot[] = useMemo(() => {
     const map = new Map<string, BookedSlot>();
     for (const s of cloudBookedSlots) {
-      map.set(s.bookingCode, s);
+      map.set(`${s.date}_${s.slotId}`, s);
     }
     for (const b of bookings) {
-      map.set(b.bookingCode, {
+      const slotKey = `${b.date}_${b.slotId}`;
+      const existing = map.get(slotKey);
+      if (existing && shouldPreserveConfirmedCloudSlot(existing.status, b.status)) {
+        continue;
+      }
+      map.set(slotKey, {
         bookingCode: b.bookingCode,
         date: b.date,
         slotId: b.slotId,
@@ -216,6 +267,11 @@ export default function App() {
     root.style.setProperty('--ui-radius-btn', radius.button);
     root.style.fontSize = getUiUxFontScalePercent(uiUx.fontScale);
     root.dataset.reducedMotion = uiUx.reducedMotion ? 'true' : 'false';
+
+    const metaTheme = document.querySelector('meta[name="theme-color"]');
+    if (metaTheme) {
+      metaTheme.setAttribute('content', resolved.bgCanvas);
+    }
   }, [activeCampaign, uiUx]);
 
   // Boot Firebase connection check, public config load, Auth listener & Anti-Tamper guard
@@ -273,6 +329,8 @@ export default function App() {
     });
 
     const unsub = onAuthStateChanged(auth, (user) => {
+      const wasSignedIn = wasSignedInRef.current;
+      wasSignedInRef.current = Boolean(user);
       setAuthUser(user);
       if (user && user.emailVerified) {
         void fetchAuthorizedBookings()
@@ -282,13 +340,40 @@ export default function App() {
           })
           .catch(() => {});
 
-        void fetchAuthorizedGalleries()
-          .then((remoteGalleries) => {
-            setGalleries(remoteGalleries);
-            persistLocalState({ galleries: remoteGalleries });
-          })
-          .catch(() => {});
-      } else {
+        const isAdmin = isVerifiedAdminUser(user);
+        if (isAdmin) {
+          hydrateAdminBridgeConfig();
+        }
+        const canFetchSignedAdmin = isAdmin && isBridgeConfigured();
+
+        void Promise.all([
+          fetchAuthorizedGalleries().catch(() => null as GalleryRecord[] | null),
+          canFetchSignedAdmin
+            ? fetchAdminGalleriesViaWorker().catch(() => [] as GalleryRecord[])
+            : Promise.resolve([] as GalleryRecord[]),
+        ]).then(([remoteGalleries, signedAdminGalleries]) => {
+          if (remoteGalleries === null && signedAdminGalleries.length === 0) return;
+          const map = new Map<string, GalleryRecord>();
+          (remoteGalleries ?? []).forEach((g) => map.set(g.bookingCode.toUpperCase(), g));
+          signedAdminGalleries.forEach((sg) => {
+            const key = sg.bookingCode.toUpperCase();
+            const existing = map.get(key);
+            map.set(
+              key,
+              existing
+                ? {
+                    ...existing,
+                    ...sg,
+                    photos: sg.photos.length > 0 ? sg.photos : existing.photos,
+                  }
+                : sg,
+            );
+          });
+          const merged = Array.from(map.values());
+          setGalleries(merged);
+          persistLocalState({ galleries: merged });
+        });
+      } else if ((wasSignedIn && !user) || !modeConfig.adminAllowed) {
         setBookings([]);
         setGalleries([]);
         persistLocalState({ bookings: [], galleries: [] });
@@ -304,7 +389,10 @@ export default function App() {
   useEffect(() => {
     if (modeConfig.isDesktopAdminShell) return;
     const savedThreadId = getSavedCustomerThreadId();
-    if (!savedThreadId) return;
+    if (!savedThreadId) {
+      setCustomerUnreadChat(0);
+      return;
+    }
     return subscribeSingleChatThread(savedThreadId, (thread) => {
       setCustomerUnreadChat(thread?.unreadByCustomer ?? 0);
     });
@@ -338,7 +426,7 @@ export default function App() {
   const runCloudSync = (label: string, op: Promise<unknown>) => {
     void op
       .then((res) => {
-        if (res === false) {
+        if (hasFalseSyncResult(res)) {
           setCloudSyncError(
             `Chưa đồng bộ được "${label}" lên web khách vì bạn chưa đăng nhập tài khoản Google Admin trên cửa sổ này. Thay đổi hiện mới lưu trên máy cục bộ.`,
           );
@@ -514,9 +602,11 @@ export default function App() {
   };
 
   const registerBookingRecord = (booking: BookingRecord, openModal: boolean) => {
-    const newBookings = [booking, ...bookings];
-    setBookings(newBookings);
-    persistLocalState({ bookings: newBookings });
+    setBookings((prev) => {
+      const newBookings = [booking, ...prev];
+      persistLocalState({ bookings: newBookings });
+      return newBookings;
+    });
 
     const balanceAmount = Math.max(0, booking.totalAmount - booking.depositAmount);
 
@@ -539,9 +629,11 @@ export default function App() {
       photos: [],
     };
 
-    const nextGalleries = [newGallery, ...galleries];
-    setGalleries(nextGalleries);
-    persistLocalState({ galleries: nextGalleries });
+    setGalleries((prev) => {
+      const nextGalleries = [newGallery, ...prev];
+      persistLocalState({ galleries: nextGalleries });
+      return nextGalleries;
+    });
 
     if (openModal) {
       setActiveBookingModal(booking);
@@ -585,11 +677,11 @@ export default function App() {
     if (authUser?.emailVerified) {
       const synced = await syncBookingToCloud(finalBooking, 'create').catch(() => false);
       if (!synced && isBridgeConfigured()) {
-        const res = await createBookingViaWorker(finalBooking);
+        const res = await createBookingViaWorker(finalBooking, finalBooking.addonSummary);
         if (!res.ok) return res;
       }
     } else if (isBridgeConfigured()) {
-      const res = await createBookingViaWorker(finalBooking);
+      const res = await createBookingViaWorker(finalBooking, finalBooking.addonSummary);
       if (!res.ok) return res;
     }
 
@@ -604,11 +696,50 @@ export default function App() {
     return { ok: true };
   };
 
-  const handleCreateBookingFromAdmin = (booking: BookingRecord) => {
+  const handleCreateBookingFromAdmin = async (
+    booking: BookingRecord,
+  ): Promise<{ ok: boolean; error?: string; localOnly?: boolean }> => {
+    if (authUser?.emailVerified) {
+      try {
+        const synced = await syncBookingToCloud(booking, 'create');
+        if (!synced) {
+          registerBookingRecord(booking, false);
+          return {
+            ok: true,
+            localOnly: true,
+            error: 'Chưa đồng bộ được Cloud — đơn mới lưu cục bộ trên máy này.',
+          };
+        }
+        registerBookingRecord(booking, false);
+        setCloudSyncError((prev) =>
+          prev && prev.includes(booking.bookingCode) ? null : prev,
+        );
+        return { ok: true };
+      } catch (err) {
+        const raw = err instanceof Error ? err.message : String(err || '');
+        const reason = /permission-denied|already-exists/i.test(raw)
+          ? 'Ca chụp này có thể đã kín hoặc bị từ chối bởi Firestore.'
+          : 'Không thể ghi đơn lên Cloud. Vui lòng kiểm tra kết nối mạng.';
+        setCloudSyncError(`Tạo đơn thủ công ${booking.bookingCode} thất bại: ${reason}`);
+        return { ok: false, error: reason };
+      }
+    }
+
     registerBookingRecord(booking, false);
+    setCloudSyncError(
+      `Đơn thủ công ${booking.bookingCode} mới lưu cục bộ (chưa đăng nhập Google Admin nên chưa khóa ca trên lịch khách).`,
+    );
+    return {
+      ok: true,
+      localOnly: true,
+      error: 'Đơn mới lưu cục bộ (chưa đăng nhập Google Admin để khóa ca trên Cloud).',
+    };
   };
 
-  const handleUpdateBooking = (updated: BookingRecord) => {
+  const handleUpdateBooking = (
+    updated: BookingRecord,
+    options?: { skipCloudSync?: boolean },
+  ) => {
     setBookings((prev) => {
       const next = prev.map((b) => (b.bookingCode === updated.bookingCode ? updated : b));
       persistLocalState({ bookings: next });
@@ -617,7 +748,9 @@ export default function App() {
     if (activeBookingModal?.bookingCode === updated.bookingCode) {
       setActiveBookingModal(updated);
     }
-    runCloudSync(`Cập nhật đơn ${updated.bookingCode}`, syncBookingToCloud(updated, 'update'));
+    if (!options?.skipCloudSync) {
+      runCloudSync(`Cập nhật đơn ${updated.bookingCode}`, syncBookingToCloud(updated, 'update'));
+    }
   };
 
   const handleDeleteBooking = (bookingCode: string) => {
@@ -634,7 +767,11 @@ export default function App() {
       return next;
     });
     setCloudBookedSlots((prev) =>
-      prev.filter((s) => s.bookingCode.toUpperCase() !== cleanCode),
+      prev.filter((s) =>
+        s.bookingCode
+          ? s.bookingCode.toUpperCase() !== cleanCode
+          : !(targetBooking && s.date === targetBooking.date && s.slotId === targetBooking.slotId),
+      ),
     );
     if (activeBookingModal?.bookingCode.toUpperCase() === cleanCode) {
       setActiveBookingModal(null);
@@ -648,8 +785,10 @@ export default function App() {
     );
   };
 
-  const handleImportFullBackup = (backup: Record<string, unknown>): boolean => {
-    if (!backup || typeof backup !== 'object') return false;
+  const handleImportFullBackup = (rawBackup: Record<string, unknown>): boolean => {
+    const sanitized = stripDangerousKeys(rawBackup);
+    if (!isPlainRecord(sanitized)) return false;
+    const backup = sanitized;
     const hasKnownKey =
       'settings' in backup ||
       'siteContent' in backup ||
@@ -657,68 +796,469 @@ export default function App() {
       'bookings' in backup;
     if (!hasKnownKey) return false;
 
+    // Cancel any pending debounced cloud writes so stale edits do not overwrite restored data
+    if (siteSyncTimerRef.current !== null) {
+      window.clearTimeout(siteSyncTimerRef.current);
+      siteSyncTimerRef.current = null;
+    }
+    campaignSyncTimersRef.current.forEach((timerId) => {
+      window.clearTimeout(timerId);
+    });
+    campaignSyncTimersRef.current.clear();
+
     const patch: Parameters<typeof persistLocalState>[0] = {};
     const cloudTasks: Promise<unknown>[] = [];
-    if (backup.settings && typeof backup.settings === 'object') {
-      const next = backup.settings as StudioSettings;
+    const isAdminCloudSignedIn = isVerifiedAdminUser(authUser);
+
+    if (isPlainRecord(backup.settings)) {
+      const raw = backup.settings;
+      const rawBank = isPlainRecord(raw.bank) ? raw.bank : {};
+      const validProfiles = Array.isArray(raw.scheduleProfiles)
+        ? raw.scheduleProfiles.filter(
+            (p): p is StudioSettings['scheduleProfiles'][number] =>
+              isPlainRecord(p) &&
+              typeof p.id === 'string' &&
+              p.id.trim().length > 0 &&
+              typeof p.name === 'string' &&
+              isPlainRecord(p.weeklySlots),
+          )
+        : [];
+      const scheduleProfiles =
+        validProfiles.length > 0 ? validProfiles : DEFAULT_STUDIO_SETTINGS.scheduleProfiles;
+      const activeProfileId =
+        typeof raw.activeProfileId === 'string' &&
+        scheduleProfiles.some((p) => p.id === raw.activeProfileId)
+          ? raw.activeProfileId
+          : scheduleProfiles[0].id;
+      const next: StudioSettings = {
+        ...DEFAULT_STUDIO_SETTINGS,
+        bank: {
+          bankId:
+            typeof rawBank.bankId === 'string' && rawBank.bankId.trim()
+              ? rawBank.bankId
+              : DEFAULT_STUDIO_SETTINGS.bank.bankId,
+          bankName:
+            typeof rawBank.bankName === 'string' && rawBank.bankName.trim()
+              ? rawBank.bankName
+              : DEFAULT_STUDIO_SETTINGS.bank.bankName,
+          bankAccount:
+            typeof rawBank.bankAccount === 'string' && rawBank.bankAccount.trim()
+              ? rawBank.bankAccount
+              : DEFAULT_STUDIO_SETTINGS.bank.bankAccount,
+          bankAccountName:
+            typeof rawBank.bankAccountName === 'string' && rawBank.bankAccountName.trim()
+              ? rawBank.bankAccountName
+              : DEFAULT_STUDIO_SETTINGS.bank.bankAccountName,
+          qrImageUrl:
+            typeof rawBank.qrImageUrl === 'string'
+              ? rawBank.qrImageUrl
+              : DEFAULT_STUDIO_SETTINGS.bank.qrImageUrl,
+        },
+        seasonMode: raw.seasonMode === 'manual' ? 'manual' : 'auto',
+        manualSeasonId:
+          typeof raw.manualSeasonId === 'string' &&
+          DEFAULT_SEASONAL_CAMPAIGNS.some((c) => c.id === raw.manualSeasonId)
+            ? (raw.manualSeasonId as SeasonId)
+            : DEFAULT_STUDIO_SETTINGS.manualSeasonId,
+        activeProfileId,
+        scheduleProfiles,
+        ...(isPlainRecord(raw.aiPersona)
+          ? {
+              aiPersona: {
+                assistantName:
+                  typeof raw.aiPersona.assistantName === 'string' &&
+                  raw.aiPersona.assistantName.trim()
+                    ? raw.aiPersona.assistantName.slice(0, 60)
+                    : DEFAULT_STUDIO_SETTINGS.aiPersona?.assistantName || 'Nosta',
+                customInstructions:
+                  typeof raw.aiPersona.customInstructions === 'string'
+                    ? raw.aiPersona.customInstructions.slice(0, 2000)
+                    : DEFAULT_STUDIO_SETTINGS.aiPersona?.customInstructions || '',
+                autoReplyInLiveChat:
+                  typeof raw.aiPersona.autoReplyInLiveChat === 'boolean'
+                    ? raw.aiPersona.autoReplyInLiveChat
+                    : true,
+              },
+            }
+          : {}),
+      };
       setSettings(next);
       patch.settings = next;
       cloudTasks.push(syncStudioSettingsToCloud(next));
     }
-    if (backup.siteContent && typeof backup.siteContent === 'object') {
-      const next = backup.siteContent as SiteContent;
+
+    if (isPlainRecord(backup.siteContent)) {
+      const raw = backup.siteContent;
+      const validHighlights = Array.isArray(raw.highlights)
+        ? raw.highlights.filter(
+            (h): h is SiteContent['highlights'][number] =>
+              isPlainRecord(h) &&
+              typeof h.kicker === 'string' &&
+              typeof h.title === 'string' &&
+              typeof h.subtitle === 'string',
+          )
+        : [];
+      const pickStr = (key: keyof SiteContent, fallback: string): string =>
+        typeof raw[key] === 'string' ? (raw[key] as string) : fallback;
+      const pickBool = (key: keyof SiteContent, fallback: boolean): boolean =>
+        typeof raw[key] === 'boolean' ? (raw[key] as boolean) : fallback;
+      const next: SiteContent = {
+        ...DEFAULT_SITE_CONTENT,
+        brandName: pickStr('brandName', DEFAULT_SITE_CONTENT.brandName),
+        brandSubtitle: pickStr('brandSubtitle', DEFAULT_SITE_CONTENT.brandSubtitle),
+        logoUrl: pickStr('logoUrl', DEFAULT_SITE_CONTENT.logoUrl),
+        zaloPhone: pickStr('zaloPhone', DEFAULT_SITE_CONTENT.zaloPhone),
+        zaloUrl: pickStr('zaloUrl', DEFAULT_SITE_CONTENT.zaloUrl),
+        tiktokHandle: pickStr('tiktokHandle', DEFAULT_SITE_CONTENT.tiktokHandle),
+        tiktokUrl: pickStr('tiktokUrl', DEFAULT_SITE_CONTENT.tiktokUrl),
+        region: pickStr('region', DEFAULT_SITE_CONTENT.region),
+        cameraGear: pickStr('cameraGear', DEFAULT_SITE_CONTENT.cameraGear),
+        heroCoverUrl: pickStr('heroCoverUrl', DEFAULT_SITE_CONTENT.heroCoverUrl),
+        heroCaption: pickStr('heroCaption', DEFAULT_SITE_CONTENT.heroCaption),
+        portfolioHeading: pickStr('portfolioHeading', DEFAULT_SITE_CONTENT.portfolioHeading),
+        portfolioSubheading: pickStr('portfolioSubheading', DEFAULT_SITE_CONTENT.portfolioSubheading),
+        beforeAfterTitle: pickStr('beforeAfterTitle', DEFAULT_SITE_CONTENT.beforeAfterTitle),
+        beforeAfterSubtitle: pickStr('beforeAfterSubtitle', DEFAULT_SITE_CONTENT.beforeAfterSubtitle),
+        beforeAfterExif: pickStr('beforeAfterExif', DEFAULT_SITE_CONTENT.beforeAfterExif),
+        beforeAfterRawUrl: pickStr('beforeAfterRawUrl', DEFAULT_SITE_CONTENT.beforeAfterRawUrl),
+        beforeAfterRetouchUrl: pickStr(
+          'beforeAfterRetouchUrl',
+          DEFAULT_SITE_CONTENT.beforeAfterRetouchUrl,
+        ),
+        aboutKicker: pickStr('aboutKicker', DEFAULT_SITE_CONTENT.aboutKicker),
+        aboutTitle: pickStr('aboutTitle', DEFAULT_SITE_CONTENT.aboutTitle),
+        aboutBody: pickStr('aboutBody', DEFAULT_SITE_CONTENT.aboutBody),
+        bookingTermsNote: pickStr('bookingTermsNote', DEFAULT_SITE_CONTENT.bookingTermsNote),
+        showSeasonalBanner: pickBool(
+          'showSeasonalBanner',
+          DEFAULT_SITE_CONTENT.showSeasonalBanner !== false,
+        ),
+        showPortfolio: pickBool('showPortfolio', DEFAULT_SITE_CONTENT.showPortfolio !== false),
+        bookingPaused: pickBool('bookingPaused', Boolean(DEFAULT_SITE_CONTENT.bookingPaused)),
+        bookingPausedMessage: pickStr(
+          'bookingPausedMessage',
+          DEFAULT_SITE_CONTENT.bookingPausedMessage || '',
+        ),
+        heroHeadingFont:
+          raw.heroHeadingFont === 'sans' || raw.heroHeadingFont === 'editorial'
+            ? raw.heroHeadingFont
+            : DEFAULT_SITE_CONTENT.heroHeadingFont,
+        heroHeadingSize:
+          raw.heroHeadingSize === 'compact' ||
+          raw.heroHeadingSize === 'large' ||
+          raw.heroHeadingSize === 'default'
+            ? raw.heroHeadingSize
+            : DEFAULT_SITE_CONTENT.heroHeadingSize,
+        heroPrimaryCta: pickStr('heroPrimaryCta', DEFAULT_SITE_CONTENT.heroPrimaryCta || ''),
+        heroSecondaryCta: pickStr('heroSecondaryCta', DEFAULT_SITE_CONTENT.heroSecondaryCta || ''),
+        heroPlateTopRight: pickStr(
+          'heroPlateTopRight',
+          DEFAULT_SITE_CONTENT.heroPlateTopRight || '',
+        ),
+        heroPlateBottomLeft: pickStr(
+          'heroPlateBottomLeft',
+          DEFAULT_SITE_CONTENT.heroPlateBottomLeft || '',
+        ),
+        pricingHeading: pickStr('pricingHeading', DEFAULT_SITE_CONTENT.pricingHeading || ''),
+        highlights:
+          validHighlights.length > 0 ? validHighlights : DEFAULT_SITE_CONTENT.highlights,
+        uiUx: sanitizeUiUxConfig(isPlainRecord(raw.uiUx) ? (raw.uiUx as Partial<UiUxConfig>) : undefined),
+      };
       setSiteContent(next);
       patch.siteContent = next;
       cloudTasks.push(syncSiteContentToCloud(next));
     }
+
     if (Array.isArray(backup.portfolio)) {
-      const next = (backup.portfolio as PortfolioItem[]).map((item, idx) => ({
-        ...item,
-        sortOrder: idx,
-      }));
+      const next: PortfolioItem[] = backup.portfolio
+        .filter(
+          (item): item is PortfolioItem =>
+            isPlainRecord(item) &&
+            typeof item.id === 'string' &&
+            typeof item.title === 'string' &&
+            typeof item.imageUrl === 'string',
+        )
+        .map((item, idx) => ({
+          ...item,
+          categoryLabel: typeof item.categoryLabel === 'string' ? item.categoryLabel : 'Portfolio',
+          exif: typeof item.exif === 'string' ? item.exif : '',
+          location: typeof item.location === 'string' ? item.location : '',
+          aspect: item.aspect === 'portrait' ? 'portrait' : 'landscape',
+          sortOrder: idx,
+        }));
       setPortfolio(next);
       patch.portfolio = next;
       cloudTasks.push(syncPortfolioOrderToCloud(next));
     }
+
     if (Array.isArray(backup.customPromos)) {
-      const next = backup.customPromos as CustomPromoCode[];
+      const next: CustomPromoCode[] = backup.customPromos
+        .filter(
+          (p): p is CustomPromoCode =>
+            isPlainRecord(p) &&
+            typeof p.id === 'string' &&
+            typeof p.code === 'string' &&
+            typeof p.discountValue === 'number' &&
+            Number.isFinite(p.discountValue),
+        )
+        .map((p) => ({
+          ...p,
+          code: p.code.trim().toUpperCase(),
+          label: typeof p.label === 'string' ? p.label : p.code,
+          discountType:
+            p.discountType === 'percent' || p.discountType === 'free_addon'
+              ? p.discountType
+              : 'fixed',
+          discountValue:
+            p.discountType === 'percent'
+              ? Math.min(100, Math.max(0, p.discountValue))
+              : Math.min(50_000_000, Math.max(0, p.discountValue)),
+          minOrder:
+            typeof p.minOrder === 'number' && Number.isFinite(p.minOrder)
+              ? Math.min(50_000_000, Math.max(0, p.minOrder))
+              : 0,
+          enabled: Boolean(p.enabled),
+        }));
       setCustomPromos(next);
       patch.customPromos = next;
       next.forEach((p) => cloudTasks.push(syncPromoCodeToCloud(p)));
     }
+
     if (Array.isArray(backup.packages)) {
-      const next = backup.packages as PhotoPackage[];
+      const validPackages: PhotoPackage[] = backup.packages
+        .filter(
+          (p): p is PhotoPackage =>
+            isPlainRecord(p) &&
+            typeof p.id === 'string' &&
+            p.id.trim().length > 0 &&
+            typeof p.name === 'string' &&
+            p.name.trim().length > 0 &&
+            typeof p.price === 'number' &&
+            Number.isFinite(p.price) &&
+            p.price >= 0,
+        )
+        .map((p) => {
+          const base = PACKAGES.find((def) => def.id === p.id);
+          return {
+            ...(base ?? {
+              category: 'solo' as PackageCategory,
+              categoryLabel: '01. Solo & Portrait',
+              duration: '45 phút',
+              retouchCount: 5,
+              description: '',
+            }),
+            ...p,
+            price: Math.min(50_000_000, Math.max(0, Math.round(p.price))),
+            retouchCount:
+              typeof p.retouchCount === 'number' && Number.isFinite(p.retouchCount)
+                ? Math.min(200, Math.max(0, Math.round(p.retouchCount)))
+                : (base?.retouchCount ?? 5),
+            enabled: p.enabled !== false,
+          };
+        });
+      const next = validPackages.length > 0 ? validPackages : PACKAGES;
       setPackages(next);
       patch.packages = next;
       next.forEach((p) => cloudTasks.push(syncPackageToCloud(p)));
     }
+
     if (Array.isArray(backup.addons)) {
-      const next = backup.addons as AddonItem[];
+      const validAddons: AddonItem[] = backup.addons
+        .filter(
+          (a): a is AddonItem =>
+            isPlainRecord(a) &&
+            typeof a.id === 'string' &&
+            a.id.trim().length > 0 &&
+            typeof a.name === 'string' &&
+            typeof a.price === 'number' &&
+            Number.isFinite(a.price) &&
+            a.price >= 0,
+        )
+        .map((a) => {
+          const base = ADDONS.find((def) => def.id === a.id);
+          return {
+            ...(base ?? {
+              unitLabel: '',
+              type: 'toggle' as const,
+              description: '',
+            }),
+            ...a,
+            price: Math.min(50_000_000, Math.max(0, Math.round(a.price))),
+            enabled: a.enabled !== false,
+          };
+        });
+      const next = validAddons.length > 0 ? validAddons : ADDONS;
       setAddons(next);
       patch.addons = next;
       cloudTasks.push(syncAddonsToCloud(next));
     }
+
     if (Array.isArray(backup.campaigns)) {
-      const next = backup.campaigns as SeasonalCampaign[];
+      const byId = new Map<string, Record<string, unknown>>();
+      backup.campaigns.forEach((c) => {
+        if (isPlainRecord(c) && typeof c.id === 'string') {
+          byId.set(c.id, c);
+        }
+      });
+      const next: SeasonalCampaign[] = DEFAULT_SEASONAL_CAMPAIGNS.map((base) => {
+        const raw = byId.get(base.id);
+        if (!raw) return base;
+        const rawTheme = isPlainRecord(raw.theme) ? raw.theme : {};
+        const discountType =
+          raw.discountType === 'percent' ||
+          raw.discountType === 'fixed' ||
+          raw.discountType === 'free_addon'
+            ? raw.discountType
+            : base.discountType;
+        const rawVal =
+          typeof raw.discountValue === 'number' && Number.isFinite(raw.discountValue)
+            ? Math.max(0, raw.discountValue)
+            : base.discountValue;
+        const pickCampStr = (key: keyof SeasonalCampaign, fallback: string): string =>
+          typeof raw[key] === 'string' ? (raw[key] as string) : fallback;
+        const pickThemeStr = (
+          key: keyof SeasonalCampaign['theme'],
+          fallback: string,
+        ): string => (typeof rawTheme[key] === 'string' ? (rawTheme[key] as string) : fallback);
+        return {
+          ...base,
+          id: base.id,
+          name: pickCampStr('name', base.name),
+          shortName: pickCampStr('shortName', base.shortName),
+          enabled: typeof raw.enabled === 'boolean' ? raw.enabled : base.enabled,
+          startMonthDay: pickCampStr('startMonthDay', base.startMonthDay),
+          endMonthDay: pickCampStr('endMonthDay', base.endMonthDay),
+          kicker: pickCampStr('kicker', base.kicker),
+          headline: pickCampStr('headline', base.headline),
+          subheadline: pickCampStr('subheadline', base.subheadline),
+          bannerText: pickCampStr('bannerText', base.bannerText),
+          promoCode: pickCampStr('promoCode', base.promoCode),
+          promoLabel: pickCampStr('promoLabel', base.promoLabel),
+          discountType,
+          discountValue:
+            discountType === 'percent' ? Math.min(100, rawVal) : Math.min(50_000_000, rawVal),
+          freeAddonId:
+            typeof raw.freeAddonId === 'string' ? raw.freeAddonId : base.freeAddonId,
+          minOrder:
+            typeof raw.minOrder === 'number' && Number.isFinite(raw.minOrder)
+              ? Math.min(50_000_000, Math.max(0, raw.minOrder))
+              : base.minOrder,
+          featuredPackageIds: Array.isArray(raw.featuredPackageIds)
+            ? raw.featuredPackageIds.filter((id): id is string => typeof id === 'string')
+            : base.featuredPackageIds,
+          seasonalBonusNote: pickCampStr('seasonalBonusNote', base.seasonalBonusNote),
+          heroImage: pickCampStr('heroImage', base.heroImage),
+          theme: {
+            bgCanvas: pickThemeStr('bgCanvas', base.theme.bgCanvas),
+            bgSurface: pickThemeStr('bgSurface', base.theme.bgSurface),
+            bgSubtle: pickThemeStr('bgSubtle', base.theme.bgSubtle),
+            inkPrimary: pickThemeStr('inkPrimary', base.theme.inkPrimary),
+            inkSecondary: pickThemeStr('inkSecondary', base.theme.inkSecondary),
+            inkMuted: pickThemeStr('inkMuted', base.theme.inkMuted),
+            accentSeason: pickThemeStr('accentSeason', base.theme.accentSeason),
+            accentSoft: pickThemeStr('accentSoft', base.theme.accentSoft),
+            accentOn: pickThemeStr('accentOn', base.theme.accentOn),
+            motifLabel: pickThemeStr('motifLabel', base.theme.motifLabel),
+          },
+        };
+      });
       setCampaigns(next);
       patch.campaigns = next;
       next.forEach((c) => cloudTasks.push(syncCampaignToCloud(c)));
     }
+
     if (Array.isArray(backup.overrides)) {
-      const next = backup.overrides as DateOverride[];
+      const next: DateOverride[] = backup.overrides
+        .filter(
+          (o): o is DateOverride =>
+            isPlainRecord(o) &&
+            typeof o.date === 'string' &&
+            /^\d{4}-\d{2}-\d{2}$/.test(o.date) &&
+            (o.mode === 'closed' || o.mode === 'custom' || o.mode === 'open_all'),
+        )
+        .map((o) => ({
+          date: o.date,
+          mode: o.mode,
+          reason: typeof o.reason === 'string' ? o.reason : '',
+          enabledSlots: Array.isArray(o.enabledSlots)
+            ? o.enabledSlots.filter(
+                (s): s is 'morning' | 'afternoon' | 'evening' =>
+                  s === 'morning' || s === 'afternoon' || s === 'evening',
+              )
+            : [],
+        }));
       setDateOverrides(next);
       patch.overrides = next;
       next.forEach((o) => cloudTasks.push(syncDateOverrideToCloud(o)));
     }
+
     if (Array.isArray(backup.bookings)) {
-      const next = backup.bookings as BookingRecord[];
+      const next: BookingRecord[] = backup.bookings
+        .filter(
+          (b): b is BookingRecord =>
+            isPlainRecord(b) &&
+            typeof b.bookingCode === 'string' &&
+            b.bookingCode.trim().length > 0 &&
+            typeof b.customerName === 'string' &&
+            typeof b.date === 'string' &&
+            typeof b.slotId === 'string' &&
+            typeof b.totalAmount === 'number' &&
+            Number.isFinite(b.totalAmount),
+        )
+        .map((b) => ({
+          ...b,
+          addonSummary: Array.isArray(b.addonSummary)
+            ? b.addonSummary.filter((s): s is string => typeof s === 'string')
+            : [],
+          depositAmount:
+            typeof b.depositAmount === 'number' && Number.isFinite(b.depositAmount)
+              ? Math.max(0, b.depositAmount)
+              : 0,
+          paidAmount:
+            typeof b.paidAmount === 'number' && Number.isFinite(b.paidAmount)
+              ? Math.max(0, b.paidAmount)
+              : 0,
+        }));
       setBookings(next);
       patch.bookings = next;
+      if (isAdminCloudSignedIn) {
+        next.forEach((b) => cloudTasks.push(syncBookingToCloud(b, 'update')));
+      }
     }
+
     if (Array.isArray(backup.galleries)) {
-      const next = backup.galleries as GalleryRecord[];
+      const next: GalleryRecord[] = backup.galleries
+        .filter(
+          (g): g is GalleryRecord =>
+            isPlainRecord(g) &&
+            typeof g.bookingCode === 'string' &&
+            g.bookingCode.trim().length > 0 &&
+            typeof g.pin === 'string' &&
+            Array.isArray(g.photos),
+        )
+        .map((g) => ({
+          ...g,
+          customerName: typeof g.customerName === 'string' ? g.customerName : 'Khách hàng',
+          packageName: typeof g.packageName === 'string' ? g.packageName : 'Gói chụp Nostaldern',
+          driveFolderUrl: typeof g.driveFolderUrl === 'string' ? g.driveFolderUrl : '',
+          retouchQuota:
+            typeof g.retouchQuota === 'number' && Number.isFinite(g.retouchQuota)
+              ? Math.max(0, Math.round(g.retouchQuota))
+              : 5,
+          selectionLocked: Boolean(g.selectionLocked),
+          balancePaid: Boolean(g.balancePaid),
+          balanceAmount:
+            typeof g.balanceAmount === 'number' && Number.isFinite(g.balanceAmount)
+              ? Math.max(0, g.balanceAmount)
+              : 0,
+          updatedAtIso:
+            typeof g.updatedAtIso === 'string' ? g.updatedAtIso : new Date().toISOString(),
+        }));
       setGalleries(next);
       patch.galleries = next;
+      if (isAdminCloudSignedIn) {
+        next.forEach((g) => cloudTasks.push(syncGalleryToCloud(g)));
+      }
     }
 
     persistLocalState(patch);
@@ -729,39 +1269,134 @@ export default function App() {
   };
 
   const handleConfirmPayment = (bookingCode: string, paidAmount: number, bankRef: string) => {
-    const target = bookings.find((b) => b.bookingCode === bookingCode);
-    if (!target) return;
-    const isDeposited = paidAmount >= target.depositAmount;
-    const updated: BookingRecord = {
-      ...target,
-      paidAmount,
-      bankRef,
-      status: isDeposited ? 'deposited' : 'pending',
-      confirmedAtIso: isDeposited ? new Date().toISOString() : target.confirmedAtIso,
+    const cleanCode = bookingCode.trim().toUpperCase();
+    const nowIso = new Date().toISOString();
+
+    const applyPayment = (target: BookingRecord): BookingRecord => {
+      const nextPaid = Math.max(target.paidAmount, paidAmount);
+      const isDeposited = nextPaid >= target.depositAmount && target.depositAmount > 0;
+      return {
+        ...target,
+        paidAmount: nextPaid,
+        bankRef: bankRef || target.bankRef,
+        status: isDeposited
+          ? target.status === 'pending'
+            ? 'deposited'
+            : target.status
+          : target.status,
+        confirmedAtIso: isDeposited ? target.confirmedAtIso || nowIso : target.confirmedAtIso,
+      };
     };
-    const nextBookings = bookings.map((b) => (b.bookingCode === bookingCode ? updated : b));
-    setBookings(nextBookings);
-    persistLocalState({ bookings: nextBookings });
+
+    const modalFallback =
+      activeBookingModalRef.current &&
+      activeBookingModalRef.current.bookingCode.toUpperCase() === cleanCode
+        ? activeBookingModalRef.current
+        : null;
+    const knownBooking =
+      bookingsRef.current.find((b) => b.bookingCode.toUpperCase() === cleanCode) ?? modalFallback;
+
+    setActiveBookingModal((prev) =>
+      prev && prev.bookingCode.toUpperCase() === cleanCode ? applyPayment(prev) : prev,
+    );
+
+    setBookings((prev) => {
+      const existing = prev.find((b) => b.bookingCode.toUpperCase() === cleanCode);
+      const source = existing ?? modalFallback;
+      if (!source) return prev;
+      const updated = applyPayment(source);
+      const nextBookings = existing
+        ? prev.map((b) => (b.bookingCode.toUpperCase() === cleanCode ? updated : b))
+        : [updated, ...prev];
+      persistLocalState({ bookings: nextBookings });
+      return nextBookings;
+    });
+
+    setGalleries((prev) => {
+      const idx = prev.findIndex((g) => g.bookingCode.toUpperCase() === cleanCode);
+      if (idx === -1) return prev;
+      const current = prev[idx];
+      const effectivePaid = knownBooking
+        ? Math.max(knownBooking.paidAmount, paidAmount)
+        : paidAmount;
+      const nextBalanceAmount = knownBooking
+        ? Math.max(0, knownBooking.totalAmount - effectivePaid)
+        : current.balanceAmount;
+      const nextBalancePaid =
+        current.balancePaid ||
+        (knownBooking
+          ? effectivePaid >= knownBooking.totalAmount && knownBooking.totalAmount > 0
+          : false);
+      const nextGalleries = prev.map((g, i) =>
+        i === idx
+          ? {
+              ...g,
+              balanceAmount: nextBalanceAmount,
+              balancePaid: nextBalancePaid,
+              updatedAtIso: nowIso,
+            }
+          : g,
+      );
+      persistLocalState({ galleries: nextGalleries });
+      return nextGalleries;
+    });
   };
 
   const handleUpdateGallery = (
     updated: GalleryRecord,
-    options?: { skipCloudSync?: boolean },
+    options?: { skipCloudSync?: boolean; mergePhoto?: GalleryRecord['photos'][number] },
   ) => {
+    const cleanCode = updated.bookingCode.toUpperCase();
+    const prevGallery = galleriesRef.current.find(
+      (g) => g.bookingCode.toUpperCase() === cleanCode,
+    );
+    const isMetadataOnlyEdit =
+      Boolean(prevGallery) &&
+      !options?.mergePhoto &&
+      prevGallery!.photos === updated.photos;
+
     setGalleries((prev) => {
-      const exists = prev.some(
-        (g) => g.bookingCode.toUpperCase() === updated.bookingCode.toUpperCase(),
-      );
-      const next = exists
-        ? prev.map((g) =>
-            g.bookingCode.toUpperCase() === updated.bookingCode.toUpperCase() ? updated : g,
-          )
-        : [updated, ...prev];
+      const existing = prev.find((g) => g.bookingCode.toUpperCase() === cleanCode);
+      let resolved: GalleryRecord = updated;
+      if (options?.mergePhoto && existing) {
+        const incomingPhoto = options.mergePhoto;
+        const mergedPhotos = existing.photos.some((p) => p.id === incomingPhoto.id)
+          ? existing.photos.map((p) => (p.id === incomingPhoto.id ? incomingPhoto : p))
+          : [...existing.photos, incomingPhoto];
+        resolved = {
+          ...existing,
+          rootFolderId: updated.rootFolderId ?? existing.rootFolderId,
+          rawFolderId: updated.rawFolderId ?? existing.rawFolderId,
+          retouchFolderId: updated.retouchFolderId ?? existing.retouchFolderId,
+          driveFolderUrl: updated.driveFolderUrl || existing.driveFolderUrl,
+          updatedAtIso: updated.updatedAtIso,
+          photos: mergedPhotos,
+        };
+      }
+      const next = existing
+        ? prev.map((g) => (g.bookingCode.toUpperCase() === cleanCode ? resolved : g))
+        : [resolved, ...prev];
       persistLocalState({ galleries: next });
       return next;
     });
     if (!options?.skipCloudSync) {
-      runCloudSync(`Thư viện ${updated.bookingCode}`, syncGalleryToCloud(updated));
+      const cloudPromise = isMetadataOnlyEdit
+        ? patchGalleryFieldsToCloud(updated.bookingCode, {
+            balancePaid: updated.balancePaid,
+            selectionLocked: updated.selectionLocked,
+            driveFolderUrl: updated.driveFolderUrl,
+            rootFolderId: updated.rootFolderId,
+            rawFolderId: updated.rawFolderId,
+            retouchFolderId: updated.retouchFolderId,
+            pin: updated.pin,
+            retouchQuota: updated.retouchQuota,
+            balanceAmount: updated.balanceAmount,
+            customerName: updated.customerName,
+            packageName: updated.packageName,
+            updatedAtIso: updated.updatedAtIso,
+          }).catch(() => syncGalleryToCloud(updated))
+        : syncGalleryToCloud(updated);
+      runCloudSync(`Thư viện ${updated.bookingCode}`, cloudPromise);
     }
   };
 
@@ -852,7 +1487,7 @@ export default function App() {
             </div>
             <div className="flex shrink-0 items-center gap-3 text-xs text-ink-muted">
               {!isOnline && (
-                <span className="inline-flex items-center gap-1 font-semibold text-amber-700">
+                <span className="inline-flex items-center gap-1 font-semibold text-amber-700 dark:text-amber-300">
                   <WifiOff className="h-3.5 w-3.5" />
                   Đang ngoại tuyến
                 </span>
@@ -873,7 +1508,7 @@ export default function App() {
       {showingDesktopAdmin && cloudSyncError && (
         <div
           role="alert"
-          className="border-b border-amber-300 bg-amber-50 px-4 py-2.5 text-xs text-amber-950"
+          className="border-b border-amber-300 bg-amber-50 px-4 py-2.5 text-xs text-amber-950 dark:border-amber-700/60 dark:bg-amber-950/40 dark:text-amber-200"
         >
           <div className="mx-auto flex max-w-[1440px] items-center justify-between gap-3">
             <span>{cloudSyncError}</span>
@@ -1100,6 +1735,7 @@ export default function App() {
               bookedSlots={allBookedSlots}
               initialPackageId={urlParams.get('pkg') || undefined}
               aiPrefill={aiBookingPrefill}
+              onConsumeAiPrefill={() => setAiBookingPrefill(null)}
               categoryFocus={bookingCategoryFocus}
               onOpenTermsModal={() => setTermsOpen(true)}
               onCreateBooking={handleCreateBooking}
@@ -1296,6 +1932,8 @@ export default function App() {
           <LazyVietQrModal
             booking={activeBookingModal}
             bank={settings.bank}
+            zaloUrl={safeZaloUrl}
+            zaloPhone={siteContent.zaloPhone}
             onClose={() => setActiveBookingModal(null)}
             onConfirmPayment={handleConfirmPayment}
             onOpenGallery={(code, pin) => {

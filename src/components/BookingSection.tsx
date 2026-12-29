@@ -1,5 +1,5 @@
-import { CalendarDays, Check, Copy, ExternalLink, Info, LocateFixed, MapPin, Minus, Plus, Sparkles, Tag } from 'lucide-react';
-import { useEffect, useMemo, useState } from 'react';
+import { CalendarDays, Check, ExternalLink, Info, LocateFixed, MapPin, Minus, Palette, Plus, Sparkles, Tag } from 'lucide-react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { TIME_SLOTS } from '../data/catalog';
 import {
   AN_GIANG_SHOOTING_SPOTS,
@@ -23,6 +23,13 @@ import {
   TimeSlotId,
 } from '../types/studio';
 import {
+  composeBookingNotes,
+  formatBookingNotesOverflowError,
+  MAX_BOOKING_NOTES_CODEPOINTS,
+  PHOTO_TONE_PRESETS,
+  PhotoToneId,
+} from '../utils/bookingNotes';
+import {
   extractReferralCodeFromSearch,
   sanitizeReferralCode,
 } from '../utils/referral';
@@ -42,11 +49,13 @@ import {
   formatVnd,
   generateBookingCode,
   generatePin,
+  getCurrentWeekendEndIso,
   getTodayVnIso,
   getUpcomingDates,
   isValidVietnamesePhone,
   resolveDaySlots,
 } from '../utils/studioLogic';
+import { ShootPlanCard } from './ShootPlanCard';
 
 interface BookingSectionProps {
   packages: PhotoPackage[];
@@ -60,6 +69,7 @@ interface BookingSectionProps {
   bookedSlots: BookedSlot[];
   initialPackageId?: string;
   aiPrefill?: BookingPrefillPayload | null;
+  onConsumeAiPrefill?: () => void;
   categoryFocus?: { category: PackageCategory; nonce: number } | null;
   onCreateBooking: (booking: BookingRecord) => Promise<{ ok: boolean; error?: string }> | void;
   onOpenTermsModal: () => void;
@@ -105,6 +115,7 @@ export function BookingSection({
   bookedSlots,
   initialPackageId,
   aiPrefill,
+  onConsumeAiPrefill,
   categoryFocus,
   onCreateBooking,
   onOpenTermsModal,
@@ -120,7 +131,6 @@ export function BookingSection({
   );
 
   const [categoryFilter, setCategoryFilter] = useState<'all' | PackageCategory>('all');
-  const [quoteCopied, setQuoteCopied] = useState(false);
   const [quizOpen, setQuizOpen] = useState(false);
   const [quizGroup, setQuizGroup] = useState<QuizGroupSize>('solo');
   const [quizVibe, setQuizVibe] = useState<QuizVibe>('casual');
@@ -164,7 +174,28 @@ export function BookingSection({
   const [detectedDistanceKm, setDetectedDistanceKm] = useState<number | null>(null);
   const [resolvingMap, setResolvingMap] = useState(false);
   const [mapNotice, setMapNotice] = useState<string | null>(null);
-  const [spotTip, setSpotTip] = useState<{ bestTime: string; outfitTip: string } | null>(null);
+  const mapRequestSeqRef = useRef(0);
+  const mapAbortRef = useRef<AbortController | null>(null);
+
+  const cancelPendingMapResolve = (): number => {
+    mapAbortRef.current?.abort();
+    mapAbortRef.current = null;
+    mapRequestSeqRef.current += 1;
+    setResolvingMap(false);
+    return mapRequestSeqRef.current;
+  };
+
+  useEffect(() => {
+    return () => {
+      mapAbortRef.current?.abort();
+    };
+  }, []);
+  const [spotTip, setSpotTip] = useState<{
+    area?: string;
+    bestTime: string;
+    outfitTip: string;
+  } | null>(null);
+  const [selectedToneId, setSelectedToneId] = useState<PhotoToneId | null>(null);
   const [notes, setNotes] = useState('');
   const [referralCode, setReferralCode] = useState(() =>
     typeof window !== 'undefined' ? extractReferralCodeFromSearch(window.location.search) : '',
@@ -173,29 +204,113 @@ export function BookingSection({
   const [acceptedTerms, setAcceptedTerms] = useState(false);
   const paymentMethod = 'vietqr' as const;
   const [formError, setFormError] = useState<string | null>(null);
+  const [submitting, setSubmitting] = useState(false);
+  const submitLockRef = useRef(false);
+  const lastAppliedPrefillIdRef = useRef<string | null>(null);
   const [aiPrefillNotice, setAiPrefillNotice] = useState<string | null>(null);
+  const sectionRef = useRef<HTMLElement | null>(null);
+  const planAnchorRef = useRef<HTMLDivElement | null>(null);
+  const [sectionInView, setSectionInView] = useState(false);
+  const [planInView, setPlanInView] = useState(false);
+
+  useEffect(() => {
+    if (typeof IntersectionObserver === 'undefined') return;
+    const sectionEl = sectionRef.current;
+    const planEl = planAnchorRef.current;
+
+    const sectionObserver = sectionEl
+      ? new IntersectionObserver(
+          (entries) => {
+            setSectionInView(Boolean(entries[0]?.isIntersecting));
+          },
+          { threshold: 0.02 },
+        )
+      : null;
+
+    const planObserver = planEl
+      ? new IntersectionObserver(
+          (entries) => {
+            setPlanInView(Boolean(entries[0]?.isIntersecting));
+          },
+          { threshold: 0.15 },
+        )
+      : null;
+
+    if (sectionEl && sectionObserver) sectionObserver.observe(sectionEl);
+    if (planEl && planObserver) planObserver.observe(planEl);
+
+    return () => {
+      sectionObserver?.disconnect();
+      planObserver?.disconnect();
+    };
+  }, []);
 
   useEffect(() => {
     if (!aiPrefill) return;
+    const prefillId = aiPrefill.requestId || JSON.stringify(aiPrefill);
+    if (lastAppliedPrefillIdRef.current === prefillId) return;
+    lastAppliedPrefillIdRef.current = prefillId;
+
+    const targetPkg =
+      (aiPrefill.packageId && visiblePackages.find((p) => p.id === aiPrefill.packageId)) ||
+      visiblePackages.find((p) => p.id === selectedPkgId) ||
+      visiblePackages[0] ||
+      packages[0];
+
     if (aiPrefill.packageId && visiblePackages.some((p) => p.id === aiPrefill.packageId)) {
       setSelectedPkgId(aiPrefill.packageId);
     }
     if (typeof aiPrefill.studentCount === 'number' && aiPrefill.studentCount > 0) {
-      setStudentCount(aiPrefill.studentCount);
+      const minS = targetPkg?.minStudents ?? 20;
+      const maxS = targetPkg?.maxStudents ?? 45;
+      setStudentCount(Math.min(maxS, Math.max(minS, Math.round(aiPrefill.studentCount))));
     }
+
+    const targetDate =
+      aiPrefill.date && upcomingDates.includes(aiPrefill.date)
+        ? aiPrefill.date
+        : selectedDate;
     if (aiPrefill.date && upcomingDates.includes(aiPrefill.date)) {
       setSelectedDate(aiPrefill.date);
     }
+
     if (aiPrefill.slotId) {
-      setSelectedSlotId(aiPrefill.slotId);
+      const resolvedSlots = resolveDaySlots(targetDate, activeProfile, dateOverrides, bookedSlots);
+      const isAvailable = resolvedSlots.some(
+        (s) => s.slotId === aiPrefill.slotId && s.state === 'available',
+      );
+      setSelectedSlotId(isAvailable ? aiPrefill.slotId : '');
     }
-    if (aiPrefill.location) setLocation(aiPrefill.location);
+
+    if (aiPrefill.location && aiPrefill.location.trim()) {
+      cancelPendingMapResolve();
+      setLocation(aiPrefill.location.trim());
+      setSpotTip(null);
+      setPinnedCoords(null);
+      setDetectedDistanceKm(null);
+      setMapInput('');
+      setMapNotice(null);
+    }
     if (aiPrefill.customerName) setCustomerName(aiPrefill.customerName);
     if (aiPrefill.customerPhone) setCustomerPhone(aiPrefill.customerPhone);
     if (aiPrefill.promoCode) setPromoCodeInput(aiPrefill.promoCode);
     if (aiPrefill.notes) setNotes(aiPrefill.notes);
-    setAiPrefillNotice('Trợ lý AI đã điền sẵn thông tin đặt lịch giúp bạn — kiểm tra lại và bấm xác nhận bên dưới.');
-  }, [aiPrefill, upcomingDates, visiblePackages]);
+    setAiPrefillNotice(
+      'Trợ lý AI đã điền sẵn thông tin đặt lịch giúp bạn — kiểm tra lại và bấm xác nhận bên dưới.',
+    );
+    onConsumeAiPrefill?.();
+  }, [
+    aiPrefill,
+    upcomingDates,
+    visiblePackages,
+    packages,
+    selectedPkgId,
+    selectedDate,
+    activeProfile,
+    dateOverrides,
+    bookedSlots,
+    onConsumeAiPrefill,
+  ]);
 
   useEffect(() => {
     if (!categoryFocus) return;
@@ -208,6 +323,15 @@ export function BookingSection({
 
   const selectedPkg: PhotoPackage =
     visiblePackages.find((p) => p.id === selectedPkgId) ?? visiblePackages[0] ?? packages[0];
+
+  const selectedMinStudents = selectedPkg.minStudents ?? 20;
+  const selectedMaxStudents = selectedPkg.maxStudents ?? 45;
+  const selectedMinTotal = selectedPkg.minTotal ?? 250000;
+
+  useEffect(() => {
+    if (!selectedPkg.isPerStudent) return;
+    setStudentCount((c) => Math.min(selectedMaxStudents, Math.max(selectedMinStudents, c)));
+  }, [selectedPkg.id, selectedPkg.isPerStudent, selectedMinStudents, selectedMaxStudents]);
 
   const quote = useMemo(
     () =>
@@ -242,6 +366,66 @@ export function BookingSection({
     [selectedDate, activeProfile, dateOverrides, bookedSlots],
   );
 
+  // Automatically clear selectedSlotId if the chosen slot is no longer available
+  useEffect(() => {
+    if (!selectedSlotId) return;
+    const match = daySlots.find((s) => s.slotId === selectedSlotId);
+    if (!match || match.state !== 'available') {
+      setSelectedSlotId('');
+    }
+  }, [daySlots, selectedSlotId]);
+
+  const selectedTone = useMemo(
+    () => PHOTO_TONE_PRESETS.find((t) => t.id === selectedToneId) ?? null,
+    [selectedToneId],
+  );
+
+  const composedNotes = useMemo(
+    () =>
+      composeBookingNotes({
+        userNotes: notes,
+        toneLabel: selectedTone?.label,
+        referralCode,
+      }),
+    [notes, selectedTone, referralCode],
+  );
+
+  const defaultPeopleCount = useMemo(() => {
+    if (selectedPkg.isPerStudent) return studentCount;
+    const extraPeople = addonQuantities['extra-person'] ?? 0;
+    let basePeople = 1;
+    if (selectedPkg.id === 'duo-pack') basePeople = 2;
+    else if (selectedPkg.id === 'squad-trio') basePeople = 3;
+    else if (selectedPkg.id === 'squad-max') basePeople = 4;
+    else if (selectedPkg.id === 'group-mini') basePeople = 6;
+    return basePeople + extraPeople;
+  }, [selectedPkg, studentCount, addonQuantities]);
+
+  const selectedSlotDef = selectedSlotId
+    ? TIME_SLOTS.find((s) => s.id === selectedSlotId) ?? null
+    : null;
+  const selectedSlotDisplayLabel = selectedSlotDef
+    ? `${selectedSlotDef.label} (${selectedSlotDef.timeRange})`
+    : 'Chưa chọn ca';
+
+  const hasMobileQuickBar = siteContent.uiUx?.showMobileQuickBar !== false;
+  const hasAiWidget = siteContent.uiUx?.showAiWidget !== false;
+  const mobileQuoteBarBottomClass = hasMobileQuickBar
+    ? 'bottom-[2.7rem]'
+    : hasAiWidget
+      ? 'bottom-[4.5rem]'
+      : 'bottom-3';
+  const showMobileLiveQuoteBar = sectionInView && !planInView;
+
+  const handleMobileQuoteCta = () => {
+    const targetId = !selectedSlotId
+      ? 'booking'
+      : customerName.trim().length >= 2 && customerPhone.trim().length >= 9
+        ? 'shoot-plan-card'
+        : 'booking-customer-info';
+    document.getElementById(targetId)?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+  };
+
   const toggleAddon = (id: string) => {
     setSelectedToggles((prev) =>
       prev.includes(id) ? prev.filter((item) => item !== id) : [...prev, id],
@@ -258,13 +442,6 @@ export function BookingSection({
   const handleApplySeasonalPromo = () => {
     if (activeCampaign.promoCode) {
       setPromoCodeInput(activeCampaign.promoCode);
-      if (
-        activeCampaign.discountType === 'free_addon' &&
-        activeCampaign.freeAddonId &&
-        !selectedToggles.includes(activeCampaign.freeAddonId)
-      ) {
-        setSelectedToggles((prev) => [...prev, activeCampaign.freeAddonId!]);
-      }
     }
   };
 
@@ -293,6 +470,7 @@ export function BookingSection({
     const mapRaw = pkg.defaultMapUrl?.trim() || '';
     if (!loc && !mapRaw) return;
 
+    setSpotTip(null);
     const coords = parseCoordsFromInput(mapRaw) || parseCoordsFromInput(loc);
     if (loc) {
       setLocation(loc);
@@ -301,14 +479,17 @@ export function BookingSection({
     }
 
     if (coords) {
+      cancelPendingMapResolve();
       setMapInput(formatCoordsLabel(coords));
       applyResolvedCoordinates(coords, `Địa điểm của gói ${pkg.name}`);
     } else if (mapRaw) {
+      cancelPendingMapResolve();
       setMapInput(mapRaw);
     }
   };
 
   const handleMapInputChange = async (rawValue: string) => {
+    const requestId = cancelPendingMapResolve();
     setMapInput(rawValue);
     setMapNotice(null);
     const trimmed = rawValue.trim();
@@ -325,12 +506,15 @@ export function BookingSection({
     }
 
     if (isShortGoogleMapsUrl(trimmed)) {
+      const controller = new AbortController();
+      mapAbortRef.current = controller;
       setResolvingMap(true);
       try {
         const res = await fetch('/api/maps/resolve-link', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ url: trimmed }),
+          signal: controller.signal,
         });
         const data = (await res.json().catch(() => ({}))) as {
           ok?: boolean;
@@ -338,6 +522,7 @@ export function BookingSection({
           lng?: number;
           error?: string;
         };
+        if (requestId !== mapRequestSeqRef.current) return;
         if (res.ok && data.ok && typeof data.lat === 'number' && typeof data.lng === 'number') {
           applyResolvedCoordinates(
             { lat: data.lat, lng: data.lng },
@@ -351,10 +536,15 @@ export function BookingSection({
               'Chưa đọc được link rút gọn. Hãy nhấn giữ điểm trên Google Maps rồi copy dãy số tọa độ dán vào đây nhé.',
           );
         }
-      } catch {
+      } catch (err) {
+        if (requestId !== mapRequestSeqRef.current) return;
+        if (err instanceof DOMException && err.name === 'AbortError') return;
         setMapNotice('Không kết nối được máy chủ để giải mã link rút gọn. Bạn có thể dán thẳng dãy số tọa độ.');
       } finally {
-        setResolvingMap(false);
+        if (requestId === mapRequestSeqRef.current) {
+          mapAbortRef.current = null;
+          setResolvingMap(false);
+        }
       }
     } else if (/^https?:\/\//i.test(trimmed)) {
       setPinnedCoords(null);
@@ -370,10 +560,12 @@ export function BookingSection({
       setMapNotice('Trình duyệt không hỗ trợ lấy vị trí GPS. Hãy mở Google Maps để chép tọa độ.');
       return;
     }
+    const requestId = cancelPendingMapResolve();
     setResolvingMap(true);
     setMapNotice(null);
     navigator.geolocation.getCurrentPosition(
       (pos) => {
+        if (requestId !== mapRequestSeqRef.current) return;
         setResolvingMap(false);
         const coords: LatLng = {
           lat: Number(pos.coords.latitude.toFixed(6)),
@@ -384,6 +576,7 @@ export function BookingSection({
         applyResolvedCoordinates(coords, 'Đã lấy vị trí GPS hiện tại');
       },
       () => {
+        if (requestId !== mapRequestSeqRef.current) return;
         setResolvingMap(false);
         setMapNotice(
           'Chưa được cấp quyền vị trí GPS. Bạn có thể bấm “Mở Google Maps” bên cạnh để lấy tọa độ dán vào.',
@@ -395,6 +588,7 @@ export function BookingSection({
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (submitLockRef.current) return;
     setFormError(null);
     if (siteContent.bookingPaused) {
       setFormError(
@@ -443,6 +637,11 @@ export function BookingSection({
       return;
     }
 
+    if (!composedNotes.isValid) {
+      setFormError(formatBookingNotesOverflowError(composedNotes.overflow));
+      return;
+    }
+
     const addonSummary: string[] = [];
     for (const addon of visibleAddons) {
       if (addon.type === 'toggle' && selectedToggles.includes(addon.id)) {
@@ -459,18 +658,13 @@ export function BookingSection({
       }
     }
 
+    if (quote.freeAddonName && quote.discountAmount === 0) {
+      const promoTag = quote.appliedPromoCode ? ` (${quote.appliedPromoCode})` : '';
+      addonSummary.push(`Quà tặng${promoTag}: ${quote.freeAddonName} (0đ)`);
+    }
+
     const slotDef = TIME_SLOTS.find((s) => s.id === selectedSlotId);
-    const peopleCount = selectedPkg.isPerStudent
-      ? studentCount
-      : selectedPkg.id === 'duo-pack'
-        ? 2
-        : selectedPkg.id === 'squad-trio'
-          ? 3
-          : selectedPkg.id === 'squad-max'
-            ? 4
-            : selectedPkg.id === 'group-mini'
-              ? 6
-              : 1 + (addonQuantities['extra-person'] ?? 0);
+    const peopleCount = defaultPeopleCount;
 
     const cleanedLocation = location.trim();
     const locationHasCoords = Boolean(parseCoordsFromInput(cleanedLocation));
@@ -479,18 +673,9 @@ export function BookingSection({
         ? `${cleanedLocation} (GPS: ${formatCoordsLabel(pinnedCoords)})`
         : cleanedLocation;
 
-    const cleanedRef = sanitizeReferralCode(referralCode);
-    const mergedNotes = [
-      notes.trim(),
-      cleanedRef ? `[Mã giới thiệu bạn bè: ${cleanedRef}]` : '',
-    ]
-      .filter(Boolean)
-      .join(' · ')
-      .slice(0, 500);
-
     const newBooking: BookingRecord = {
       bookingCode: generateBookingCode(),
-      ownerUid: 'guest-local',
+      ownerUid: 'guest-web',
       customerName: customerName.trim(),
       customerPhone: cleanedPhone,
       location: finalLocation,
@@ -506,7 +691,7 @@ export function BookingSection({
       discountAmount: quote.discountAmount,
       seasonId: activeCampaign.id,
       peopleCount,
-      notes: mergedNotes,
+      notes: composedNotes.text,
       paymentMethod,
       bankRef: '',
       totalAmount: quote.totalAmount,
@@ -519,14 +704,23 @@ export function BookingSection({
       createdAtIso: new Date().toISOString(),
     };
 
-    const result = await onCreateBooking(newBooking);
-    if (result && !result.ok) {
-      setFormError(result.error || 'Không thể tạo đơn đặt lịch. Vui lòng thử lại.');
+    submitLockRef.current = true;
+    setSubmitting(true);
+    try {
+      const result = await onCreateBooking(newBooking);
+      if (result && !result.ok) {
+        setFormError(result.error || 'Không thể tạo đơn đặt lịch. Vui lòng thử lại.');
+      }
+    } catch {
+      setFormError('Không thể kết nối máy chủ đặt lịch. Vui lòng kiểm tra mạng và thử lại.');
+    } finally {
+      submitLockRef.current = false;
+      setSubmitting(false);
     }
   };
 
   return (
-    <section id="pricing" className="border-t border-hairline py-16 sm:py-20">
+    <section ref={sectionRef} id="pricing" className="border-t border-hairline py-16 sm:py-20">
       <div className="mx-auto max-w-6xl px-4 sm:px-6">
         {/* Header & Seasonal Offer Notice */}
         <div className="flex flex-col justify-between gap-6 lg:flex-row lg:items-end">
@@ -716,6 +910,10 @@ export function BookingSection({
                       setQuizResultNote(
                         `Gợi ý cho bạn: ${matched.name} (${formatVnd(matched.price)}) — ${rec.reason}`,
                       );
+                    } else {
+                      setQuizResultNote(
+                        'Gói phù hợp hiện đang tạm ẩn. Vui lòng chọn trực tiếp một gói đang mở ở danh sách bên dưới hoặc nhắn Zalo để được tư vấn.',
+                      );
                     }
                   }}
                   className="rounded-xl bg-season px-4 py-2.5 text-xs font-semibold text-[var(--accent-on)] transition-opacity hover:opacity-90"
@@ -762,7 +960,7 @@ export function BookingSection({
                         aria-pressed={isSelected}
                         className={`flex flex-col justify-between rounded-2xl border p-5 text-left transition-all ${
                           isSelected
-                            ? 'border-season bg-surface ring-1 ring-inset'
+                            ? 'border-season bg-surface ring-1 ring-inset ring-[var(--accent-season)]'
                             : 'border-hairline bg-surface hover:border-strong/40'
                         }`}
                         style={
@@ -822,7 +1020,9 @@ export function BookingSection({
                               : formatVnd(pkg.price)}
                           </span>
                           <span className="text-xs text-ink-muted">
-                            {pkg.isPerStudent ? 'Tối thiểu 250.000đ' : 'Full ảnh gốc lọc lỗi'}
+                            {pkg.isPerStudent
+                              ? `Tối thiểu ${formatVnd(pkg.minTotal ?? 250000)}`
+                              : 'Full ảnh gốc lọc lỗi'}
                           </span>
                         </div>
                       </button>
@@ -907,13 +1107,16 @@ export function BookingSection({
                   <div>
                     <p className="text-sm font-semibold text-ink">Sĩ số lớp chụp kỷ yếu</p>
                     <p className="text-xs text-ink-muted">
-                      Từ 20 đến 45 bạn · 15.000đ/bạn (tối thiểu 250.000đ)
+                      Từ {selectedMinStudents} đến {selectedMaxStudents} bạn ·{' '}
+                      {formatVnd(selectedPkg.price)}/bạn (tối thiểu {formatVnd(selectedMinTotal)})
                     </p>
                   </div>
                   <div className="flex items-center gap-3">
                     <button
                       type="button"
-                      onClick={() => setStudentCount((c) => Math.max(20, c - 1))}
+                      onClick={() =>
+                        setStudentCount((c) => Math.max(selectedMinStudents, c - 1))
+                      }
                       aria-label="Giảm số lượng học sinh"
                       className="flex h-9 w-9 items-center justify-center rounded-lg border border-hairline bg-surface text-ink"
                     >
@@ -924,7 +1127,9 @@ export function BookingSection({
                     </span>
                     <button
                       type="button"
-                      onClick={() => setStudentCount((c) => Math.min(45, c + 1))}
+                      onClick={() =>
+                        setStudentCount((c) => Math.min(selectedMaxStudents, c + 1))
+                      }
                       aria-label="Tăng số lượng học sinh"
                       className="flex h-9 w-9 items-center justify-center rounded-lg border border-hairline bg-surface text-ink"
                     >
@@ -1055,8 +1260,64 @@ export function BookingSection({
                 </div>
               </div>
 
-              {/* 21-Day Compact Date Selector Grid */}
-              <div className="mt-5 grid grid-cols-3 gap-2 sm:grid-cols-7">
+              {/* Quick Jump Chips */}
+              <div className="mt-4 flex flex-wrap items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => {
+                    const today = upcomingDates[0];
+                    if (today) {
+                      setSelectedDate(today);
+                      setSelectedSlotId('');
+                    }
+                  }}
+                  className="rounded-full border border-hairline bg-canvas px-3 py-1 text-[11px] font-medium text-ink-secondary transition-colors hover:border-season hover:text-ink"
+                >
+                  Hôm nay
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    const weekendEndIso = getCurrentWeekendEndIso(upcomingDates[0]);
+                    const nextWeekend = upcomingDates.find((dtStr) => {
+                      if (dtStr > weekendEndIso) return false;
+                      const [yy, mm, dd] = dtStr.split('-').map(Number);
+                      const dow = new Date(yy, mm - 1, dd).getDay();
+                      if (dow !== 0 && dow !== 6) return false;
+                      return resolveDaySlots(dtStr, activeProfile, dateOverrides, bookedSlots).some(
+                        (s) => s.state === 'available',
+                      );
+                    });
+                    if (nextWeekend) {
+                      setSelectedDate(nextWeekend);
+                      setSelectedSlotId('');
+                    }
+                  }}
+                  className="rounded-full border border-hairline bg-canvas px-3 py-1 text-[11px] font-medium text-ink-secondary transition-colors hover:border-season hover:text-ink"
+                >
+                  Cuối tuần này
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    const nextAfternoon = upcomingDates.find((dtStr) =>
+                      resolveDaySlots(dtStr, activeProfile, dateOverrides, bookedSlots).some(
+                        (s) => s.slotId === 'afternoon' && s.state === 'available',
+                      ),
+                    );
+                    if (nextAfternoon) {
+                      setSelectedDate(nextAfternoon);
+                      setSelectedSlotId('afternoon');
+                    }
+                  }}
+                  className="rounded-full border border-hairline bg-canvas px-3 py-1 text-[11px] font-medium text-ink-secondary transition-colors hover:border-season hover:text-ink"
+                >
+                  Ca chiều sớm nhất
+                </button>
+              </div>
+
+              {/* 21-Day Compact Date Selector (1-row horizontal strip on mobile, 7-col grid on desktop) */}
+              <div className="mt-3 flex snap-x gap-2 overflow-x-auto pb-1.5 sm:grid sm:grid-cols-7 sm:overflow-visible sm:pb-0">
                 {upcomingDates.map((dateStr) => {
                   const slots = resolveDaySlots(dateStr, activeProfile, dateOverrides, bookedSlots);
                   const openCount = slots.filter((s) => s.state === 'available').length;
@@ -1074,9 +1335,9 @@ export function BookingSection({
                         setSelectedDate(dateStr);
                         setSelectedSlotId('');
                       }}
-                      className={`flex flex-col items-center rounded-xl border px-2 py-2.5 text-center transition-colors ${
+                      className={`flex min-w-[68px] shrink-0 snap-start flex-col items-center rounded-xl border px-2 py-2.5 text-center transition-colors sm:min-w-0 sm:shrink ${
                         isSelected
-                          ? 'border-season bg-season'
+                          ? 'border-season bg-season text-[var(--accent-on)]'
                           : openCount > 0
                             ? 'border-hairline bg-canvas text-ink hover:border-strong/50'
                             : 'border-hairline bg-subtle/60 text-ink-muted opacity-65'
@@ -1149,7 +1410,10 @@ export function BookingSection({
             </div>
 
             {/* Step 3: Customer Info, Privacy & Terms */}
-            <div className="rounded-2xl border border-hairline bg-surface p-6">
+            <div
+              id="booking-customer-info"
+              className="scroll-mt-24 rounded-2xl border border-hairline bg-surface p-6"
+            >
               <h3 className="text-lg font-semibold text-ink">
                 Bước 3. Thông tin liên hệ &amp; Thỏa thuận
               </h3>
@@ -1222,10 +1486,20 @@ export function BookingSection({
                   onChange={(e) => {
                     const val = e.target.value;
                     setLocation(val);
+                    setSpotTip(null);
                     const inlineCoords = parseCoordsFromInput(val);
                     if (inlineCoords) {
+                      cancelPendingMapResolve();
                       setMapInput(formatCoordsLabel(inlineCoords));
                       applyResolvedCoordinates(inlineCoords, 'Đã nhận tọa độ trong địa điểm');
+                    } else if (pinnedCoords) {
+                      cancelPendingMapResolve();
+                      setPinnedCoords(null);
+                      setDetectedDistanceKm(null);
+                      setMapInput('');
+                      setMapNotice(
+                        'Bạn vừa đổi địa điểm — đã xóa tọa độ cũ. Hãy chọn lại điểm gợi ý hoặc dán tọa độ mới nếu muốn tự đo khoảng cách.',
+                      );
                     }
                   }}
                   placeholder="VD: Cổng trường THPT Châu Thành, hoặc quán cafe ở Long Xuyên"
@@ -1240,10 +1514,15 @@ export function BookingSection({
                       key={spot.id}
                       type="button"
                       onClick={() => {
+                        cancelPendingMapResolve();
                         setLocation(spot.name);
                         setMapInput(formatCoordsLabel(spot.coords));
                         applyResolvedCoordinates(spot.coords, `Đã chọn ${spot.area}`);
-                        setSpotTip({ bestTime: spot.bestTime, outfitTip: spot.outfitTip });
+                        setSpotTip({
+                          area: spot.area,
+                          bestTime: spot.bestTime,
+                          outfitTip: spot.outfitTip,
+                        });
                       }}
                       className="rounded-lg border border-hairline bg-canvas px-2.5 py-1 text-[11px] font-medium text-ink-secondary transition-colors hover:border-season hover:text-ink"
                     >
@@ -1317,13 +1596,74 @@ export function BookingSection({
                       role="status"
                       className={`mt-1.5 text-[11px] font-medium ${
                         pinnedCoords && detectedDistanceKm !== null
-                          ? 'text-emerald-800'
-                          : 'text-amber-800'
+                          ? 'text-emerald-800 dark:text-emerald-300'
+                          : 'text-amber-800 dark:text-amber-300'
                       }`}
                     >
                       {mapNotice}
                     </p>
                   )}
+                </div>
+              </div>
+
+              {/* Visual Color Tone & Mood Picker */}
+              <div className="mt-5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="inline-flex items-center gap-1.5 text-xs font-medium text-ink-secondary">
+                    <Palette className="h-3.5 w-3.5 text-season" />
+                    Tone màu &amp; Mood ảnh mong muốn (tùy chọn)
+                  </span>
+                  {selectedTone && (
+                    <button
+                      type="button"
+                      onClick={() => setSelectedToneId(null)}
+                      className="text-[11px] font-semibold text-season hover:underline"
+                    >
+                      Bỏ chọn tone
+                    </button>
+                  )}
+                </div>
+
+                <div
+                  role="group"
+                  aria-label="Chọn tone màu và mood ảnh"
+                  className="mt-2 grid grid-cols-1 gap-2 sm:grid-cols-2"
+                >
+                  {PHOTO_TONE_PRESETS.map((tone) => {
+                    const active = selectedToneId === tone.id;
+                    return (
+                      <button
+                        key={tone.id}
+                        type="button"
+                        aria-pressed={active}
+                        onClick={() =>
+                          setSelectedToneId((prev) => (prev === tone.id ? null : tone.id))
+                        }
+                        className={`flex flex-col justify-between rounded-xl border p-3 text-left transition-all ${
+                          active
+                            ? 'border-season bg-season-soft ring-1 ring-inset ring-[var(--accent-season)]'
+                            : 'border-hairline bg-canvas hover:border-strong/40'
+                        }`}
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-xs font-semibold text-ink">{tone.label}</span>
+                          <span className="flex shrink-0 items-center gap-1" aria-hidden="true">
+                            {tone.swatches.map((hex, i) => (
+                              <span
+                                key={`${tone.id}_swatch_${i}`}
+                                className="h-3 w-3 rounded-full border border-black/15 dark:border-white/20"
+                                style={{ backgroundColor: hex }}
+                              />
+                            ))}
+                          </span>
+                        </div>
+                        <p className="mt-1 text-[11px] leading-snug text-ink-secondary">
+                          {tone.shortDesc}
+                        </p>
+                        <p className="mt-1 text-[10px] text-ink-muted">Hợp: {tone.bestFor}</p>
+                      </button>
+                    );
+                  })}
                 </div>
               </div>
 
@@ -1338,10 +1678,45 @@ export function BookingSection({
                   id="booking-notes"
                   rows={2}
                   value={notes}
+                  aria-invalid={!composedNotes.isValid}
+                  aria-describedby="booking-notes-counter"
                   onChange={(e) => setNotes(e.target.value)}
                   placeholder="VD: Chụp áo dài đỏ, thích tone film ấm nhẹ..."
-                  className="mt-1.5 w-full rounded-xl border border-hairline bg-canvas px-3.5 py-2.5 text-sm text-ink placeholder:text-ink-muted focus:border-season focus:outline-none"
+                  className={`mt-1.5 w-full rounded-xl border bg-canvas px-3.5 py-2.5 text-sm text-ink placeholder:text-ink-muted focus:outline-none ${
+                    composedNotes.isValid
+                      ? 'border-hairline focus:border-season'
+                      : 'border-red-500 focus:border-red-500 dark:border-red-400'
+                  }`}
                 />
+                <div
+                  id="booking-notes-counter"
+                  className="mt-1.5 flex flex-wrap items-center justify-between gap-2 text-[11px]"
+                >
+                  <span className="text-ink-muted">
+                    {selectedTone || sanitizeReferralCode(referralCode)
+                      ? 'Bộ đếm đã bao gồm tag Tone màu / Mã giới thiệu.'
+                      : 'Giới hạn tối đa 500 ký tự Unicode.'}
+                  </span>
+                  {composedNotes.isValid ? (
+                    <span
+                      className={`font-mono-num ${
+                        composedNotes.remainingCodePoints <= 40
+                          ? 'font-semibold text-amber-700 dark:text-amber-300'
+                          : 'text-ink-muted'
+                      }`}
+                    >
+                      Còn {composedNotes.remainingCodePoints}/{MAX_BOOKING_NOTES_CODEPOINTS} ký tự
+                    </span>
+                  ) : (
+                    <span
+                      role="alert"
+                      className="font-mono-num font-semibold text-red-700 dark:text-red-300"
+                    >
+                      Vượt quá {MAX_BOOKING_NOTES_CODEPOINTS} ký tự (dư {composedNotes.overflow} ký
+                      tự)
+                    </span>
+                  )}
+                </div>
               </div>
 
               <div className="mt-4">
@@ -1359,8 +1734,8 @@ export function BookingSection({
                   placeholder="VD: REF-NS261201"
                   className="font-mono-num mt-1.5 w-full rounded-xl border border-hairline bg-canvas px-3.5 py-2 text-sm uppercase text-ink placeholder:text-ink-muted focus:border-season focus:outline-none"
                 />
-                {referralCode.trim().length > 0 && (
-                  <p className="mt-1 text-[11px] font-medium text-emerald-700">
+                {sanitizeReferralCode(referralCode).length > 0 && (
+                  <p className="mt-1 text-[11px] font-medium text-emerald-700 dark:text-emerald-300">
                     ✓ Đã ghi nhận mã giới thiệu <strong className="font-mono-num">{sanitizeReferralCode(referralCode)}</strong> vào đơn của bạn!
                   </p>
                 )}
@@ -1415,7 +1790,7 @@ export function BookingSection({
               {formError && (
                 <div
                   role="alert"
-                  className="mt-4 rounded-xl border border-red-300 bg-red-50 px-4 py-3 text-xs font-medium text-red-800"
+                  className="mt-4 rounded-xl border border-red-300 bg-red-50 px-4 py-3 text-xs font-medium text-red-800 dark:border-red-500/40 dark:bg-red-950/50 dark:text-red-200"
                 >
                   {formError}
                 </div>
@@ -1424,7 +1799,7 @@ export function BookingSection({
               {siteContent.bookingPaused ? (
                 <div
                   role="status"
-                  className="mt-6 rounded-xl border border-amber-300 bg-amber-50 p-4 text-xs leading-relaxed text-amber-950"
+                  className="mt-6 rounded-xl border border-amber-300 bg-amber-50 p-4 text-xs leading-relaxed text-amber-950 dark:border-amber-500/40 dark:bg-amber-950/40 dark:text-amber-200"
                 >
                   <p className="font-semibold">Tạm ngưng nhận lịch online</p>
                   <p className="mt-1">
@@ -1435,9 +1810,12 @@ export function BookingSection({
               ) : (
                 <button
                   type="submit"
-                  className="mt-6 w-full rounded-xl bg-season px-6 py-3.5 text-sm font-semibold transition-opacity hover:opacity-90"
+                  disabled={submitting}
+                  className="mt-6 w-full rounded-xl bg-season px-6 py-3.5 text-sm font-semibold transition-opacity hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-60"
                 >
-                  Tạo đơn đặt lịch &amp; Mở mã VietQR ({formatVnd(quote.depositAmount)})
+                  {submitting
+                    ? 'Đang tạo đơn & giữ ca chụp...'
+                    : `Tạo đơn đặt lịch & Mở mã VietQR (${formatVnd(quote.depositAmount)})`}
                 </button>
               )}
             </div>
@@ -1492,13 +1870,6 @@ export function BookingSection({
                         type="button"
                         onClick={() => {
                           setPromoCodeInput(cp.code);
-                          if (
-                            cp.discountType === 'free_addon' &&
-                            cp.freeAddonId &&
-                            !selectedToggles.includes(cp.freeAddonId)
-                          ) {
-                            setSelectedToggles((prev) => [...prev, cp.freeAddonId!]);
-                          }
                         }}
                         className={`rounded-md border px-2 py-0.5 font-mono-num text-[11px] font-bold transition-colors ${
                           promoCodeInput.toUpperCase() === cp.code.toUpperCase()
@@ -1585,65 +1956,68 @@ export function BookingSection({
                 </div>
               )}
 
-              {/* Selected Schedule Recap + Copy Quote for Group Share */}
-              <div className="mt-4 border-t border-hairline pt-4 text-xs text-ink-secondary">
-                <div className="flex justify-between">
-                  <span>Ngày chụp chọn:</span>
-                  <span className="font-mono-num font-semibold text-ink">
-                    {formatDateVi(selectedDate)}
-                  </span>
-                </div>
-                <div className="mt-1 flex justify-between">
-                  <span>Ca chụp:</span>
-                  <span className="font-medium text-ink">
-                    {selectedSlotId
-                      ? TIME_SLOTS.find((s) => s.id === selectedSlotId)?.label
-                      : 'Chưa chọn ca'}
-                  </span>
-                </div>
-                <button
-                  type="button"
-                  onClick={() => {
-                    const slotText = selectedSlotId
-                      ? TIME_SLOTS.find((s) => s.id === selectedSlotId)?.label ?? selectedSlotId
-                      : 'Chưa chọn ca';
-                    const summaryText = [
-                      `Báo giá chụp ảnh ${siteContent.brandName}`,
-                      `- Gói: ${selectedPkg.isPerStudent ? `${selectedPkg.name} (${studentCount} bạn)` : selectedPkg.name}`,
-                      `- Tổng dự kiến: ${formatVnd(quote.totalAmount)} (Cọc giữ lịch: ${formatVnd(quote.depositAmount)})`,
-                      `- Định mức hậu kỳ: ${quote.totalRetouchQuota} tấm retouch + full ảnh gốc lọc lỗi`,
-                      `- Lịch dự kiến: ${formatDateVi(selectedDate)} · ${slotText}`,
-                      quote.appliedPromoCode ? `- Mã ưu đãi: ${quote.appliedPromoCode}` : '',
-                    ]
-                      .filter(Boolean)
-                      .join('\n');
-                    void navigator.clipboard
-                      ?.writeText(summaryText)
-                      .then(() => {
-                        setQuoteCopied(true);
-                        window.setTimeout(() => setQuoteCopied(false), 2000);
-                      })
-                      .catch(() => {});
-                  }}
-                  className="mt-3 inline-flex w-full items-center justify-center gap-1.5 rounded-xl border border-hairline bg-canvas px-3 py-2 text-xs font-semibold text-ink transition-colors hover:bg-subtle"
-                >
-                  {quoteCopied ? (
-                    <>
-                      <Check className="h-3.5 w-3.5 text-season" />
-                      Đã sao chép báo giá gửi nhóm bạn!
-                    </>
-                  ) : (
-                    <>
-                      <Copy className="h-3.5 w-3.5 text-season" />
-                      Sao chép báo giá gửi bạn bè / lớp
-                    </>
-                  )}
-                </button>
+              {/* Unified Presentational Shoot Plan Card (Split-Bill + Light/Outfit + Tone + Zalo Copy + Canvas 2D PNG) */}
+              <div ref={planAnchorRef}>
+                <ShootPlanCard
+                  brandName={siteContent.brandName}
+                  seasonName={activeCampaign.shortName}
+                  packageName={
+                    selectedPkg.isPerStudent
+                      ? `${selectedPkg.name} (${studentCount} bạn)`
+                      : selectedPkg.name
+                  }
+                  retouchQuota={quote.totalRetouchQuota}
+                  dateLabel={formatDateVi(selectedDate)}
+                  slotId={selectedSlotId}
+                  slotLabel={selectedSlotDisplayLabel}
+                  location={location}
+                  presetSpotTip={spotTip}
+                  selectedTone={selectedTone}
+                  totalAmount={quote.totalAmount}
+                  depositAmount={quote.depositAmount}
+                  remainingAmount={quote.remainingAmount}
+                  defaultPeopleCount={defaultPeopleCount}
+                  appliedPromoCode={quote.appliedPromoCode}
+                  discountAmount={quote.discountAmount}
+                  zaloPhone={siteContent.zaloPhone}
+                  tiktokHandle={siteContent.tiktokHandle}
+                  region={siteContent.region}
+                  seasonTheme={activeCampaign.theme}
+                />
               </div>
             </div>
           </aside>
         </div>
       </div>
+
+      {/* Mobile Live Quote Bar (only visible while scrolling pricing/booking before reaching ShootPlanCard) */}
+      {showMobileLiveQuoteBar && (
+        <div
+          role="region"
+          aria-label="Báo giá nhanh trên điện thoại"
+          className={`fixed inset-x-3 z-[45] md:hidden ${mobileQuoteBarBottomClass}`}
+        >
+          <div className="flex h-9 items-center justify-between gap-2 rounded-full border border-strong/25 bg-surface/95 pr-1 pl-3.5 shadow-lg backdrop-blur-sm">
+            <p className="min-w-0 flex-1 truncate text-[11px] font-medium text-ink">
+              <span className="font-semibold">{selectedPkg.name}</span>
+              <span className="mx-1 text-ink-muted">·</span>
+              <span className="font-mono-num font-bold text-season">
+                {formatVnd(quote.totalAmount)}
+              </span>
+              <span className="font-mono-num ml-1 text-[10px] text-ink-muted">
+                (cọc {formatVnd(quote.depositAmount)})
+              </span>
+            </p>
+            <button
+              type="button"
+              onClick={handleMobileQuoteCta}
+              className="inline-flex h-7 shrink-0 items-center whitespace-nowrap rounded-full bg-season px-3 text-[11px] font-semibold text-[var(--accent-on)] transition-opacity hover:opacity-90"
+            >
+              Xem &amp; Đặt
+            </button>
+          </div>
+        </div>
+      )}
     </section>
   );
 }

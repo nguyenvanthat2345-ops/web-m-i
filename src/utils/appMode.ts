@@ -1,5 +1,61 @@
+import { isLocalhostHostname } from './uiUxHelpers';
+
+export const DEFAULT_PUBLIC_WEB_ORIGIN = 'https://nostaldern-studio.onrender.com';
+
 export type AppBuildMode = 'public' | 'admin' | 'hybrid' | 'dev';
 export type AppViewRoute = 'home' | 'gallery' | 'chat' | 'admin';
+
+function normalizeOriginUrl(raw: string | undefined): string {
+  const trimmed = (raw || '').trim();
+  if (!trimmed) return '';
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return '';
+    return parsed.origin.replace(/\/+$/, '');
+  } catch {
+    return '';
+  }
+}
+
+/**
+ * Resolves the customer-facing public website origin for QR codes and share links.
+ * Priority: explicit `VITE_PUBLIC_WEB_URL` env -> current non-localhost/non-admin-platform origin -> `DEFAULT_PUBLIC_WEB_ORIGIN`.
+ */
+export function resolvePublicWebOrigin(
+  envPublicUrl?: string,
+  runtimeOrigin?: string,
+  runtimeHostname?: string,
+): string {
+  const configured = normalizeOriginUrl(envPublicUrl);
+  if (configured) return configured;
+
+  const currentOrigin = normalizeOriginUrl(runtimeOrigin);
+  if (currentOrigin) {
+    let host = (runtimeHostname || '').trim();
+    if (!host) {
+      try {
+        host = new URL(currentOrigin).hostname;
+      } catch {
+        host = '';
+      }
+    }
+    if (host && !isLocalhostHostname(host) && !isGoogleAdminPlatformHost(host)) {
+      return currentOrigin;
+    }
+  }
+
+  return DEFAULT_PUBLIC_WEB_ORIGIN;
+}
+
+export function getPublicWebOrigin(): string {
+  const envUrl =
+    typeof import.meta !== 'undefined' && import.meta.env
+      ? (import.meta.env.VITE_PUBLIC_WEB_URL as string | undefined)
+      : undefined;
+  const runtimeOrigin = typeof window !== 'undefined' ? window.location.origin : undefined;
+  const runtimeHostname = typeof window !== 'undefined' ? window.location.hostname : undefined;
+  return resolvePublicWebOrigin(envUrl, runtimeOrigin, runtimeHostname);
+}
 
 export interface AppModeConfig {
   buildMode: AppBuildMode;

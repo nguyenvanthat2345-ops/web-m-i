@@ -19,7 +19,7 @@ import {
   stripDangerousKeys,
   validateBase64ImageMagicBytes,
 } from './src/utils/serverSecurity.ts';
-import { calculateQuote } from './src/utils/studioLogic.ts';
+import { calculateQuote, getTodayVnIso } from './src/utils/studioLogic.ts';
 import {
   classifyDistanceTier,
   estimateRoadDistanceKm,
@@ -813,7 +813,7 @@ function buildSafeCustomerStudioContext(raw: unknown): Record<string, unknown> {
     input.bank && typeof input.bank === 'object' ? (input.bank as Record<string, unknown>) : {};
 
   return {
-    todayIso: new Date().toISOString().slice(0, 10),
+    todayIso: getTodayVnIso(),
     brandName: 'Nostaldern',
     region: 'Châu Thành & Long Xuyên, An Giang',
     activeSeason: {
@@ -887,6 +887,47 @@ function formatGeminiError(error: unknown): { status: number; message: string } 
     status: 500,
     message: 'Trợ lý AI đang gặp sự cố tạm thời. Vui lòng thử lại sau ít giây.',
   };
+}
+
+async function readResponseTextWithLimit(
+  resp: globalThis.Response,
+  maxBytes = 64 * 1024,
+): Promise<string> {
+  const body = resp.body;
+  if (!body) return '';
+  const reader = body.getReader();
+  const decoder = new TextDecoder('utf-8', { fatal: false });
+  let totalBytes = 0;
+  let result = '';
+  try {
+    while (totalBytes < maxBytes) {
+      const { done, value } = await reader.read();
+      if (done || !value) break;
+      const remaining = maxBytes - totalBytes;
+      const slice = value.byteLength > remaining ? value.subarray(0, remaining) : value;
+      totalBytes += slice.byteLength;
+      result += decoder.decode(slice, { stream: true });
+      if (totalBytes >= maxBytes) {
+        await reader.cancel().catch(() => {});
+        break;
+      }
+    }
+    result += decoder.decode();
+  } catch {
+    await reader.cancel().catch(() => {});
+  }
+  return result;
+}
+
+function isSubPath(parentDir: string, childPath: string): boolean {
+  const rel = path.relative(parentDir, childPath);
+  return (
+    Boolean(rel) &&
+    rel !== '..' &&
+    !rel.startsWith(`..${path.sep}`) &&
+    !rel.startsWith('../') &&
+    !path.isAbsolute(rel)
+  );
 }
 
 async function startServer() {
@@ -964,6 +1005,7 @@ async function startServer() {
         coords = parseCoordsFromInput(candidateUrl);
         if (coords) break;
         if (resp.status >= 300 && resp.status < 400 && loc) {
+          await resp.body?.cancel().catch(() => {});
           const parsedNext = new URL(candidateUrl);
           const nextHost = parsedNext.hostname.toLowerCase();
           const isGoogleHost =
@@ -975,8 +1017,8 @@ async function startServer() {
           currentUrl = candidateUrl;
           continue;
         }
-        const html = await resp.text().catch(() => '');
-        coords = parseCoordsFromInput(html.slice(0, 40_000));
+        const html = await readResponseTextWithLimit(resp, 64 * 1024);
+        coords = parseCoordsFromInput(html);
         break;
       }
 
@@ -1517,7 +1559,7 @@ async function startServer() {
 
     if (selectedList.length > 0 || (typeof body.retouchBrief === 'string' && body.retouchBrief.trim())) {
       const outDir = path.resolve(resolvedRawDir, `02_Can_Retouch_${bookingCode}`);
-      if (!outDir.startsWith(resolvedRawDir + path.sep)) {
+      if (!isSubPath(resolvedRawDir, outDir)) {
         res.status(400).json({ error: 'Đường dẫn thư mục đích không hợp lệ.' });
         return;
       }
@@ -1531,11 +1573,11 @@ async function startServer() {
           const ext = path.extname(cand).toLowerCase();
           if (!ALLOWED_RAW_EXTENSIONS.has(ext)) continue;
           const srcPath = path.resolve(resolvedRawDir, cand);
-          if (!srcPath.startsWith(resolvedRawDir + path.sep)) continue;
+          if (!isSubPath(resolvedRawDir, srcPath)) continue;
           try {
             if (fs.existsSync(srcPath) && fs.statSync(srcPath).isFile()) {
               const destPath = path.resolve(outDir, cand);
-              if (!destPath.startsWith(outDir + path.sep)) continue;
+              if (!isSubPath(outDir, destPath)) continue;
               fs.copyFileSync(srcPath, destPath);
               copiedCount += 1;
               matchedName = cand;
@@ -1552,7 +1594,7 @@ async function startServer() {
 
       if (typeof body.retouchBrief === 'string' && body.retouchBrief.trim()) {
         const briefPath = path.resolve(outDir, 'YEU_CAU_RETOUCH.txt');
-        if (briefPath.startsWith(outDir + path.sep)) {
+        if (isSubPath(outDir, briefPath)) {
           fs.writeFileSync(
             briefPath,
             `NOSTALDERN PHIEU RETOUCH — DON ${bookingCode}\r\n========================================\r\n${body.retouchBrief.slice(0, 20000)}\r\n`,
@@ -1599,7 +1641,17 @@ async function startServer() {
     return trimOutput ? stdout.trim() : stdout;
   }
 
-  const SENSITIVE_GIT_FILE_RE = /(?:^|\/)(?:\.env(?:\..+)?|\.dev\.vars)$/i;
+  const SENSITIVE_GIT_FILE_RE =
+    /^(?!.*(?:^|\/)\.env\.example$)(?:.*(?:^|\/)(?:\.env(?:\..+)?|\.dev\.vars|[^/]*firebase-adminsdk[^/]*\.json|credentials[^/]*\.json)|.*\.(?:pem|key))$/i;
+
+  async function resolveRemoteBranch(branch: string): Promise<string> {
+    const cleanBranch = branch && branch !== 'HEAD' ? branch : 'main';
+    const candidate = `origin/${cleanBranch}`;
+    const hasBranchRef = await runGitCommand(['rev-parse', '--verify', '--quiet', candidate])
+      .then(() => true)
+      .catch(() => false);
+    return hasBranchRef ? candidate : 'origin/main';
+  }
 
   function parseChangedFilesFromPorcelain(porcelain: string): string[] {
     if (!porcelain) return [];
@@ -1640,7 +1692,6 @@ async function startServer() {
     }
 
     const branch = (await runGitCommand(['rev-parse', '--abbrev-ref', 'HEAD']).catch(() => 'main')) || 'main';
-    const remoteBranch = branch === 'master' ? 'origin/master' : 'origin/main';
     const remoteUrl = await runGitCommand(['remote', 'get-url', 'origin']).catch(() => '');
 
     let fetchError = '';
@@ -1651,6 +1702,8 @@ async function startServer() {
         fetchError = err instanceof Error ? err.message : 'Không kết nối được GitHub';
       }
     }
+
+    const remoteBranch = await resolveRemoteBranch(branch);
 
     const [
       behindRaw,
@@ -1791,9 +1844,8 @@ async function startServer() {
       const serverBefore = fs.readFileSync(path.join(ROOT_DIR, 'server.ts'), 'utf8');
 
       const branch = (await runGitCommand(['rev-parse', '--abbrev-ref', 'HEAD'])) || 'main';
-      const remoteBranch = branch === 'master' ? 'origin/master' : 'origin/main';
 
-      // Step 1: Detect & commit local file changes (strictly excluding .env / .dev.vars secrets at any depth)
+      // Step 1: Detect & commit local file changes (strictly excluding .env / .dev.vars / keys / credentials at any depth)
       const porcelainBefore = await runGitCommand(['status', '--porcelain'], false);
       const changedFiles = parseChangedFilesFromPorcelain(porcelainBefore);
       let committedLocalCount = 0;
@@ -1845,13 +1897,15 @@ async function startServer() {
 
       // Step 2: Fetch & pull latest commits from GitHub
       await runGitCommand(['fetch', 'origin']);
+      const remoteBranch = await resolveRemoteBranch(branch);
       const behindRaw = await runGitCommand(['rev-list', '--count', `HEAD..${remoteBranch}`]).catch(() => '0');
       const behindCount = Math.max(0, Number.parseInt(behindRaw, 10) || 0);
       let pulledCount = 0;
 
       if (behindCount > 0) {
         try {
-          await runGitCommand(['pull', '--rebase', 'origin', branch]);
+          const pullTargetBranch = remoteBranch.replace(/^origin\//, '');
+          await runGitCommand(['pull', '--rebase', 'origin', pullTargetBranch]);
           pulledCount = behindCount;
           steps.push({
             label: 'Tải file code mới nhất từ GitHub',

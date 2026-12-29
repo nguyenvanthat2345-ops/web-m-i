@@ -1097,7 +1097,7 @@ internal static class Program
 
         if (EnsureLocalServerRunning(true))
         {
-            try { Process.Start(new ProcessStartInfo(LocalAdminUrl + "/?view=home") { UseShellExecute = true }); } catch { }
+            try { Process.Start(new ProcessStartInfo("http://localhost:3000/") { UseShellExecute = true }); } catch { }
         }
     }
 
@@ -1177,7 +1177,7 @@ internal static class Program
             LoadConfig();
             string targetUrl = !string.IsNullOrEmpty(_cloudUrl)
                 ? _cloudUrl
-                : (LocalAdminUrl + "/?view=home");
+                : "http://localhost:3000/";
             try
             {
                 Clipboard.SetText(targetUrl);

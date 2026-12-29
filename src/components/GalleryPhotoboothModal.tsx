@@ -40,7 +40,7 @@ const STRIP_THEMES: Record<
   },
 };
 
-async function loadCorsImage(url: string): Promise<HTMLImageElement> {
+async function loadCorsImage(url: string): Promise<{ img: HTMLImageElement; objectUrl: string }> {
   // Fetch via CORS mode with no-cache so non-CORS <img> cache entries never poison canvas tainting
   const res = await fetch(url, { mode: 'cors', cache: 'no-cache' });
   if (!res.ok) {
@@ -49,14 +49,16 @@ async function loadCorsImage(url: string): Promise<HTMLImageElement> {
   const blob = await res.blob();
   const objectUrl = URL.createObjectURL(blob);
   try {
-    return await new Promise<HTMLImageElement>((resolve, reject) => {
-      const img = new Image();
-      img.onload = () => resolve(img);
-      img.onerror = () => reject(new Error('Không giải mã được tệp ảnh photostrip'));
-      img.src = objectUrl;
+    const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+      const el = new Image();
+      el.onload = () => resolve(el);
+      el.onerror = () => reject(new Error('Không giải mã được tệp ảnh photostrip'));
+      el.src = objectUrl;
     });
-  } finally {
-    window.setTimeout(() => URL.revokeObjectURL(objectUrl), 1500);
+    return { img, objectUrl };
+  } catch (err) {
+    URL.revokeObjectURL(objectUrl);
+    throw err;
   }
 }
 
@@ -98,6 +100,10 @@ export const GalleryPhotoboothModal: React.FC<GalleryPhotoboothModalProps> = ({
   const [rendering, setRendering] = useState(false);
   const [renderError, setRenderError] = useState<string | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const imageCacheRef = useRef<Map<string, { img: HTMLImageElement; objectUrl: string }>>(
+    new Map(),
+  );
+  const wasOpenRef = useRef(false);
 
   const defaultIds = useMemo(() => {
     const chosen = photos.filter((p) => p.selected).slice(0, 4).map((p) => p.id);
@@ -111,10 +117,19 @@ export const GalleryPhotoboothModal: React.FC<GalleryPhotoboothModalProps> = ({
   }, [photos]);
 
   useEffect(() => {
-    if (open) {
+    const cache = imageCacheRef.current;
+    return () => {
+      cache.forEach((entry) => URL.revokeObjectURL(entry.objectUrl));
+      cache.clear();
+    };
+  }, [bookingCode]);
+
+  useEffect(() => {
+    if (open && !wasOpenRef.current) {
       setSelectedIds(defaultIds);
       setRenderError(null);
     }
+    wasOpenRef.current = open;
   }, [open, defaultIds]);
 
   useEffect(() => {
@@ -164,7 +179,22 @@ export const GalleryPhotoboothModal: React.FC<GalleryPhotoboothModalProps> = ({
           pickedPhotos.map(async (photo) => {
             const url = resolvePhotoPreviewUrl(photo) || resolvePhotoDownloadUrl(photo);
             if (!url) throw new Error(`Thiếu URL ảnh ${photo.filename}`);
-            return await loadCorsImage(url);
+            const cached = imageCacheRef.current.get(url);
+            if (cached && cached.img.complete && cached.img.naturalWidth > 0) {
+              return cached.img;
+            }
+            const loadedEntry = await loadCorsImage(url);
+            if (cancelled) {
+              URL.revokeObjectURL(loadedEntry.objectUrl);
+              return loadedEntry.img;
+            }
+            const existing = imageCacheRef.current.get(url);
+            if (existing) {
+              URL.revokeObjectURL(loadedEntry.objectUrl);
+              return existing.img;
+            }
+            imageCacheRef.current.set(url, loadedEntry);
+            return loadedEntry.img;
           }),
         );
         if (cancelled) return;
@@ -254,17 +284,17 @@ export const GalleryPhotoboothModal: React.FC<GalleryPhotoboothModalProps> = ({
       onClick={onClose}
     >
       <div
-        className="w-full max-w-4xl rounded-3xl bg-[#FAF8F5] border border-[#1E1C1A]/15 shadow-2xl overflow-hidden max-h-[92vh] flex flex-col"
+        className="w-full max-w-4xl rounded-3xl bg-canvas border border-hairline shadow-2xl overflow-hidden max-h-[92vh] flex flex-col"
         onClick={(e) => e.stopPropagation()}
       >
-        <div className="flex items-center justify-between px-6 py-4 bg-white border-b border-[#1E1C1A]/10">
+        <div className="flex items-center justify-between px-6 py-4 bg-surface border-b border-hairline">
           <div className="flex items-center gap-2.5">
-            <Sparkles className="w-5 h-5 text-[#B86E4B]" />
+            <Sparkles className="w-5 h-5 text-season" />
             <div>
-              <h3 id="photobooth-modal-title" className="font-serif text-xl font-semibold text-[#1E1C1A]">
+              <h3 id="photobooth-modal-title" className="font-editorial text-xl font-semibold text-ink">
                 Ghép Photobooth 4 ô kiểu Hàn
               </h3>
-              <p className="text-xs text-[#1E1C1A]/60">
+              <p className="text-xs text-ink-secondary">
                 Chọn 4 tấm ưng ý nhất để xuất dải ảnh dọc đăng Story Instagram / TikTok
               </p>
             </div>
@@ -273,7 +303,7 @@ export const GalleryPhotoboothModal: React.FC<GalleryPhotoboothModalProps> = ({
             type="button"
             onClick={onClose}
             aria-label="Đóng Photobooth"
-            className="w-9 h-9 rounded-full border border-[#1E1C1A]/15 flex items-center justify-center text-[#1E1C1A]/70 hover:bg-[#1E1C1A]/5"
+            className="w-9 h-9 rounded-full border border-hairline flex items-center justify-center text-ink-secondary hover:bg-subtle hover:text-ink"
           >
             <X className="w-4 h-4" />
           </button>
@@ -281,13 +311,13 @@ export const GalleryPhotoboothModal: React.FC<GalleryPhotoboothModalProps> = ({
 
         {!balancePaid ? (
           <div className="p-8 text-center space-y-3">
-            <div className="mx-auto w-12 h-12 rounded-full bg-[#B86E4B]/15 text-[#B86E4B] flex items-center justify-center">
+            <div className="mx-auto w-12 h-12 rounded-full bg-season-soft text-season flex items-center justify-center">
               <Lock className="w-5 h-5" />
             </div>
-            <h4 className="font-serif text-lg font-semibold text-[#1E1C1A]">
+            <h4 className="font-editorial text-lg font-semibold text-ink">
               Mở khóa sau khi tất toán gói chụp
             </h4>
-            <p className="text-sm text-[#1E1C1A]/70 max-w-md mx-auto">
+            <p className="text-sm text-ink-secondary max-w-md mx-auto">
               Tính năng ghép Photostrip 4 ô sử dụng ảnh sắc nét không watermark nên sẽ tự động mở ngay khi bạn hoàn tất thanh toán phần còn lại.
             </p>
           </div>
@@ -295,7 +325,7 @@ export const GalleryPhotoboothModal: React.FC<GalleryPhotoboothModalProps> = ({
           <div className="p-5 overflow-y-auto grid md:grid-cols-[1fr_290px] gap-6">
             <div className="space-y-4">
               <div>
-                <p className="text-xs font-semibold uppercase tracking-wider text-[#1E1C1A]/65 mb-2">
+                <p className="text-xs font-semibold uppercase tracking-wider text-ink-muted mb-2">
                   1. Chọn màu khung Photostrip
                 </p>
                 <div className="flex flex-wrap gap-2">
@@ -306,8 +336,8 @@ export const GalleryPhotoboothModal: React.FC<GalleryPhotoboothModalProps> = ({
                       onClick={() => setTheme(key)}
                       className={`rounded-full px-3.5 py-1.5 text-xs font-semibold border transition ${
                         theme === key
-                          ? 'bg-[#1E1C1A] text-white border-[#1E1C1A]'
-                          : 'bg-white text-[#1E1C1A] border-[#1E1C1A]/20 hover:border-[#B86E4B]'
+                          ? 'bg-season text-[var(--accent-on)] border-season'
+                          : 'bg-surface text-ink border-hairline hover:border-season'
                       }`}
                     >
                       {STRIP_THEMES[key].label}
@@ -317,7 +347,7 @@ export const GalleryPhotoboothModal: React.FC<GalleryPhotoboothModalProps> = ({
               </div>
 
               <div>
-                <p className="text-xs font-semibold uppercase tracking-wider text-[#1E1C1A]/65 mb-2">
+                <p className="text-xs font-semibold uppercase tracking-wider text-ink-muted mb-2">
                   2. Chọn 4 ảnh theo thứ tự ({selectedIds.length}/4)
                 </p>
                 <div className="grid grid-cols-3 sm:grid-cols-4 gap-2 max-h-[340px] overflow-y-auto pr-1">
@@ -331,7 +361,7 @@ export const GalleryPhotoboothModal: React.FC<GalleryPhotoboothModalProps> = ({
                         type="button"
                         onClick={() => togglePhoto(photo.id)}
                         className={`relative aspect-[4/3] rounded-xl overflow-hidden border-2 transition ${
-                          picked ? 'border-[#B86E4B]' : 'border-transparent opacity-80 hover:opacity-100'
+                          picked ? 'border-season' : 'border-transparent opacity-80 hover:opacity-100'
                         }`}
                       >
                         {src && (
@@ -343,7 +373,7 @@ export const GalleryPhotoboothModal: React.FC<GalleryPhotoboothModalProps> = ({
                           />
                         )}
                         {picked && (
-                          <span className="absolute top-1.5 right-1.5 w-6 h-6 rounded-full bg-[#B86E4B] text-white text-xs font-bold flex items-center justify-center shadow">
+                          <span className="absolute top-1.5 right-1.5 w-6 h-6 rounded-full bg-season text-[var(--accent-on)] text-xs font-bold flex items-center justify-center shadow">
                             {orderIdx + 1}
                           </span>
                         )}
@@ -354,7 +384,7 @@ export const GalleryPhotoboothModal: React.FC<GalleryPhotoboothModalProps> = ({
               </div>
 
               {renderError && (
-                <div className="rounded-xl bg-red-50 border border-red-200 px-3.5 py-2.5 text-xs text-red-700">
+                <div className="rounded-xl bg-red-50 border border-red-200 px-3.5 py-2.5 text-xs text-red-700 dark:bg-red-950/40 dark:border-red-900/60 dark:text-red-300">
                   {renderError}
                 </div>
               )}
@@ -363,20 +393,20 @@ export const GalleryPhotoboothModal: React.FC<GalleryPhotoboothModalProps> = ({
                 type="button"
                 disabled={rendering || selectedIds.length < 4 || Boolean(renderError)}
                 onClick={handleDownload}
-                className="w-full sm:w-auto inline-flex items-center justify-center gap-2 rounded-full bg-[#B86E4B] text-white px-6 py-3 text-sm font-semibold hover:bg-[#1E1C1A] transition disabled:opacity-50"
+                className="w-full sm:w-auto inline-flex items-center justify-center gap-2 rounded-full bg-season text-[var(--accent-on)] px-6 py-3 text-sm font-semibold hover:opacity-90 transition disabled:opacity-50"
               >
                 <Download className="w-4 h-4" />
                 {rendering ? 'Đang ghép ảnh...' : 'Tải ảnh Photostrip (.PNG)'}
               </button>
             </div>
 
-            <div className="flex flex-col items-center justify-start bg-white rounded-2xl border border-[#1E1C1A]/12 p-4">
-              <p className="text-[11px] uppercase tracking-wider text-[#1E1C1A]/55 mb-2">
+            <div className="flex flex-col items-center justify-start bg-surface rounded-2xl border border-hairline p-4">
+              <p className="text-[11px] uppercase tracking-wider text-ink-muted mb-2">
                 Xem trước bản in
               </p>
               <canvas
                 ref={canvasRef}
-                className="w-full max-w-[230px] rounded-lg shadow-md border border-[#1E1C1A]/10"
+                className="w-full max-w-[230px] rounded-lg shadow-md border border-hairline"
               />
             </div>
           </div>

@@ -54,7 +54,7 @@ async function buildSystemAuthHeaders(): Promise<Record<string, string>> {
   try {
     const token = await auth.currentUser?.getIdToken();
     if (token) {
-      headers.Authorization = `Bearer ${token}`;
+      headers['X-Firebase-Id-Token'] = token;
     }
   } catch {
     // Local Desktop Admin loopback works even without Firebase popup login

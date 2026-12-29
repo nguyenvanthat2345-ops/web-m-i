@@ -42,7 +42,10 @@ export function LiveChatView({
 
   const [draft, setDraft] = useState('');
   const [sending, setSending] = useState(false);
+  const [sendError, setSendError] = useState<string | null>(null);
   const messagesContainerRef = useRef<HTMLDivElement | null>(null);
+  const draftRef = useRef(draft);
+  draftRef.current = draft;
 
   useEffect(() => {
     const clean = initialDraftMessage?.trim();
@@ -62,8 +65,20 @@ export function LiveChatView({
       return;
     }
     const unsubThread = subscribeSingleChatThread(threadId, (next) => {
+      if (!next) {
+        setThread(null);
+        setMessages([]);
+        setThreadId(null);
+        saveCustomerThreadId(null);
+        const pendingDraft = draftRef.current.trim();
+        if (pendingDraft) {
+          setFirstMessage((prev) => prev || pendingDraft);
+          setDraft('');
+        }
+        return;
+      }
       setThread(next);
-      if (next && next.unreadByCustomer > 0) {
+      if (next.unreadByCustomer > 0) {
         void markChatThreadRead(next, 'customer');
       }
     });
@@ -84,22 +99,47 @@ export function LiveChatView({
   const handleStartChat = async (e: FormEvent) => {
     e.preventDefault();
     setFormError(null);
+    setSendError(null);
     const validated = validateChatStartForm({ customerName, customerPhone, bookingCode });
     if (!validated.ok) {
       setFormError(validated.error || 'Thông tin chưa hợp lệ.');
       return;
     }
+    const pendingFirstMessage = firstMessage.trim();
     setStarting(true);
     try {
       const created = await startCustomerChatThread({
         customerName: validated.customerName,
         customerPhone: validated.customerPhone,
         bookingCode: validated.bookingCode,
-        initialMessage: firstMessage,
+        strictSync: true,
       });
       setThreadId(created.threadId);
       setThread(created);
-      setFirstMessage('');
+      if (pendingFirstMessage) {
+        try {
+          await sendChatMessage({
+            thread: created,
+            sender: 'customer',
+            senderName: created.customerName,
+            text: pendingFirstMessage,
+            strictSync: true,
+          });
+          setFirstMessage('');
+        } catch {
+          setDraft(pendingFirstMessage);
+          setFirstMessage('');
+          setSendError(
+            'Đã mở phòng chat nhưng tin nhắn đầu tiên chưa gửi được. Vui lòng bấm Gửi lại hoặc nhắn qua Zalo.',
+          );
+        }
+      } else {
+        setFirstMessage('');
+      }
+    } catch {
+      setFormError(
+        'Chưa thể kết nối phòng chat trực tuyến. Vui lòng kiểm tra mạng, thử lại hoặc nhắn trực tiếp qua Zalo.',
+      );
     } finally {
       setStarting(false);
     }
@@ -111,6 +151,7 @@ export function LiveChatView({
     const textToSend = (overrideText ?? draft).trim();
     if (!textToSend || sending) return;
 
+    setSendError(null);
     setSending(true);
     try {
       await sendChatMessage({
@@ -118,10 +159,18 @@ export function LiveChatView({
         sender: 'customer',
         senderName: thread.customerName,
         text: textToSend,
+        strictSync: true,
       });
       if (overrideText === undefined) {
         setDraft('');
       }
+    } catch {
+      if (overrideText !== undefined) {
+        setDraft(overrideText);
+      }
+      setSendError(
+        'Chưa gửi được tin nhắn. Vui lòng kiểm tra kết nối mạng rồi bấm Gửi lại, hoặc nhắn qua Zalo.',
+      );
     } finally {
       setSending(false);
     }
@@ -133,6 +182,7 @@ export function LiveChatView({
     setThread(null);
     setMessages([]);
     setFormError(null);
+    setSendError(null);
   };
 
   const zaloHref =
@@ -340,7 +390,7 @@ export function LiveChatView({
               </div>
 
               {formError && (
-                <p className="mt-3 text-xs font-medium text-red-700" role="alert">
+                <p className="mt-3 text-xs font-medium text-red-700 dark:text-red-300" role="alert">
                   {formError}
                 </p>
               )}
@@ -422,6 +472,14 @@ export function LiveChatView({
               </div>
 
               {/* Message Composer */}
+              {sendError && (
+                <p
+                  role="alert"
+                  className="border-t border-red-200 bg-red-50 px-4 py-2 text-xs font-medium text-red-700 dark:border-red-900/60 dark:bg-red-950/40 dark:text-red-300"
+                >
+                  {sendError}
+                </p>
+              )}
               <form
                 onSubmit={handleSend}
                 className="flex items-end gap-2.5 border-t border-hairline bg-surface p-4"

@@ -10,7 +10,9 @@ const SLOT_UTC7_HOURS: Record<TimeSlotId, { startHour: number; endHour: number }
 function escapeIcsText(raw: string): string {
   return String(raw || '')
     .replace(/\\/g, '\\\\')
-    .replace(/\r?\n/g, '\\n')
+    // RFC 5545 text values must escape every line-break form so a bare CR
+    // cannot terminate a property and inject a new calendar field.
+    .replace(/\r\n|\n|\r/g, '\\n')
     .replace(/,/g, '\\,')
     .replace(/;/g, '\\;');
 }
@@ -82,6 +84,75 @@ export function downloadBookingIcs(booking: BookingRecord): void {
   const link = document.createElement('a');
   link.href = url;
   link.download = `Nostaldern_LichChup_${booking.bookingCode}.ics`;
+  link.click();
+  window.setTimeout(() => URL.revokeObjectURL(url), 1500);
+}
+
+export interface CustomerBookingIcsInput {
+  bookingCode: string;
+  packageName: string;
+  date: string;
+  slotId: TimeSlotId;
+  slotLabel?: string;
+  location?: string;
+  studioZaloPhone?: string;
+}
+
+/**
+ * Builds a share-safe minimal RFC 5545 .ics event for customers.
+ * Intentionally excludes customer phone numbers and private booking notes.
+ */
+export function buildCustomerBookingIcsContent(info: CustomerBookingIcsInput): string {
+  const parts = (info.date || '').split('-').map(Number);
+  const year = parts[0] || new Date().getFullYear();
+  const month = (parts[1] || 1) - 1;
+  const day = parts[2] || 1;
+  const hours = SLOT_UTC7_HOURS[info.slotId] ?? SLOT_UTC7_HOURS.afternoon;
+
+  const startUtc = new Date(Date.UTC(year, month, day, hours.startHour - 7, 0, 0));
+  const endUtc = new Date(Date.UTC(year, month, day, hours.endHour - 7, 0, 0));
+  const nowUtc = new Date();
+
+  const summary = `Lịch chụp Nostaldern · ${info.packageName} (${info.bookingCode})`;
+  const descriptionLines = [
+    `Mã đơn: ${info.bookingCode}`,
+    `Gói chụp: ${info.packageName}`,
+    `Ca: ${info.slotLabel || info.slotId}`,
+    info.studioZaloPhone ? `Liên hệ Zalo Studio: ${info.studioZaloPhone}` : '',
+  ].filter(Boolean);
+
+  return [
+    'BEGIN:VCALENDAR',
+    'VERSION:2.0',
+    'PRODID:-//Nostaldern Studio//Customer Calendar//VI',
+    'CALSCALE:GREGORIAN',
+    'METHOD:PUBLISH',
+    'BEGIN:VEVENT',
+    `UID:${info.bookingCode}-customer@nostaldern-studio`,
+    `DTSTAMP:${formatUtcIcsTimestamp(nowUtc)}`,
+    `DTSTART:${formatUtcIcsTimestamp(startUtc)}`,
+    `DTEND:${formatUtcIcsTimestamp(endUtc)}`,
+    `SUMMARY:${escapeIcsText(summary)}`,
+    `LOCATION:${escapeIcsText(info.location || 'Châu Thành / Long Xuyên, An Giang')}`,
+    `DESCRIPTION:${escapeIcsText(descriptionLines.join('\n'))}`,
+    'BEGIN:VALARM',
+    'TRIGGER:-PT90M',
+    'ACTION:DISPLAY',
+    `DESCRIPTION:${escapeIcsText(`Sắp đến giờ chụp ảnh Nostaldern (${info.bookingCode})`)}`,
+    'END:VALARM',
+    'END:VEVENT',
+    'END:VCALENDAR',
+  ].join('\r\n');
+}
+
+export function downloadCustomerBookingIcs(info: CustomerBookingIcsInput): void {
+  if (typeof document === 'undefined' || typeof URL === 'undefined') return;
+  const content = buildCustomerBookingIcsContent(info);
+  const blob = new Blob([content], { type: 'text/calendar;charset=utf-8' });
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement('a');
+  link.href = url;
+  link.download = `Nostaldern_LichChup_${info.bookingCode}.ics`;
   link.click();
   window.setTimeout(() => URL.revokeObjectURL(url), 1500);
 }

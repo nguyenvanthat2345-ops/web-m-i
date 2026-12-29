@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
-  DEFAULT_DATE_OVERRIDES,
+  ADDONS,
   DEFAULT_HERO_SHOWCASE_URL,
   DEFAULT_SCHEDULE_PROFILES,
   DEFAULT_SEASONAL_CAMPAIGNS,
@@ -12,7 +12,7 @@ import {
   SEED_GALLERIES,
 } from '../data/catalog';
 import { normalizeWorkerBaseUrl } from '../services/bridgeApi';
-import { CustomPromoCode, GalleryPhoto } from '../types/studio';
+import { CustomPromoCode, DateOverride, GalleryPhoto } from '../types/studio';
 import { normalizeImageUrl } from './mediaHelper';
 import {
   buildVietQrUrl,
@@ -20,15 +20,21 @@ import {
   calculateGallerySelection,
   calculateQuote,
   detectInAppBrowser,
+  hasCampaignPromoCodeCollision,
   generateBookingCode,
   generateDppLaunchBat,
   generatePin,
+  getCurrentWeekendEndIso,
   generateRawFilterScripts,
   getTodayVnIso,
+  getUpcomingDates,
   isValidVietnamesePhone,
   resolveActiveSeason,
   resolveDaySlots,
   resolvePaymentQrUrl,
+  requiresCompletedDepositBeforeStatus,
+  shouldPreserveConfirmedCloudSlot,
+  slotClaimBelongsToOtherActiveBooking,
 } from './studioLogic';
 
 test('calculateDeposit applies 20k rule under 120k and 30% rounded to nearest 1k at >= 120k', () => {
@@ -53,6 +59,17 @@ test('calculateQuote handles Class Yearbook per-student pricing, add-ons, and se
     promoCodeInput: 'tet2026', // 10% off -> -53000 -> 472000
     activeCampaign: tetCampaign,
     allCampaigns: DEFAULT_SEASONAL_CAMPAIGNS,
+    customPromos: [
+      {
+        id: 'legacy-collision',
+        code: 'TET2026',
+        label: 'Legacy custom override',
+        discountType: 'fixed',
+        discountValue: 400000,
+        minOrder: 0,
+        enabled: true,
+      },
+    ],
   });
 
   assert.equal(q.basePrice, 450000);
@@ -141,9 +158,95 @@ test('calculateQuote grants free Fast Delivery addon with NOEL2026 code', () => 
   assert.equal(q.depositAmount, 20000);
 });
 
+test('calculateQuote rejects out-of-season campaign promo codes and enforces free_addon rules', () => {
+  const schoolEvent = PACKAGES.find((p) => p.id === 'school-event')!; // 180,000
+  const soloPlus = PACKAGES.find((p) => p.id === 'solo-plus')!; // 69,000
+  const duoPkg = PACKAGES.find((p) => p.id === 'duo-pack')!; // 79,000
+  const defaultCampaign = DEFAULT_SEASONAL_CAMPAIGNS.find((c) => c.id === 'default')!;
+  const xmasCampaign = DEFAULT_SEASONAL_CAMPAIGNS.find((c) => c.id === 'christmas')!;
+
+  // Out-of-season TRIAN2011 & LOVE1402 must be rejected when activeCampaign is default
+  const outOfSeasonTeachers = calculateQuote({
+    pkg: schoolEvent,
+    studentCount: 1,
+    selectedAddonToggles: [],
+    addonQuantities: {},
+    distanceTier: 'none',
+    promoCodeInput: 'TRIAN2011',
+    activeCampaign: defaultCampaign,
+    allCampaigns: DEFAULT_SEASONAL_CAMPAIGNS,
+  });
+  assert.equal(outOfSeasonTeachers.appliedPromoCode, null);
+  assert.equal(outOfSeasonTeachers.discountAmount, 0);
+
+  const outOfSeasonLove = calculateQuote({
+    pkg: duoPkg,
+    studentCount: 2,
+    selectedAddonToggles: [],
+    addonQuantities: {},
+    distanceTier: 'none',
+    promoCodeInput: 'LOVE1402',
+    activeCampaign: defaultCampaign,
+    allCampaigns: DEFAULT_SEASONAL_CAMPAIGNS,
+  });
+  assert.equal(outOfSeasonLove.appliedPromoCode, null);
+  assert.equal(outOfSeasonLove.discountAmount, 0);
+
+  // free_addon must check subtotalWithoutFreeAddon >= minOrder (69k < 79k even with +25k fast-delivery)
+  const belowMinOrder = calculateQuote({
+    pkg: soloPlus,
+    studentCount: 1,
+    selectedAddonToggles: ['fast-delivery'],
+    addonQuantities: {},
+    distanceTier: 'none',
+    promoCodeInput: 'NOEL2026',
+    activeCampaign: xmasCampaign,
+    allCampaigns: DEFAULT_SEASONAL_CAMPAIGNS,
+  });
+  assert.equal(belowMinOrder.appliedPromoCode, null);
+  assert.equal(belowMinOrder.discountAmount, 0);
+  assert.equal(belowMinOrder.totalAmount, 94000);
+
+  // free_addon must reject disabled target addon (cannot discount base package price)
+  const disabledAddon = calculateQuote({
+    pkg: duoPkg,
+    studentCount: 2,
+    selectedAddonToggles: ['fast-delivery'],
+    addonQuantities: {},
+    distanceTier: 'none',
+    promoCodeInput: 'NOEL2026',
+    activeCampaign: xmasCampaign,
+    allCampaigns: DEFAULT_SEASONAL_CAMPAIGNS,
+    addons: ADDONS.map((a) => (a.id === 'fast-delivery' ? { ...a, enabled: false } : a)),
+  });
+  assert.equal(disabledAddon.appliedPromoCode, null);
+  assert.equal(disabledAddon.discountAmount, 0);
+  assert.equal(disabledAddon.totalAmount, 79000);
+
+  // free_addon uses actual targetAddon.price rather than stale promo discountValue
+  const updatedAddonPrice = calculateQuote({
+    pkg: duoPkg,
+    studentCount: 2,
+    selectedAddonToggles: ['fast-delivery'],
+    addonQuantities: {},
+    distanceTier: 'none',
+    promoCodeInput: 'NOEL2026',
+    activeCampaign: xmasCampaign,
+    allCampaigns: DEFAULT_SEASONAL_CAMPAIGNS,
+    addons: ADDONS.map((a) => (a.id === 'fast-delivery' ? { ...a, price: 15000 } : a)),
+  });
+  assert.equal(updatedAddonPrice.appliedPromoCode, 'NOEL2026');
+  assert.equal(updatedAddonPrice.discountAmount, 15000);
+  assert.equal(updatedAddonPrice.totalAmount, 79000);
+});
+
 test('resolveActiveSeason auto-detects seasonal campaigns by date and respects manual override', () => {
   const dec12 = new Date(2026, 11, 12); // Dec 12 -> Christmas
   assert.equal(resolveActiveSeason(DEFAULT_SEASONAL_CAMPAIGNS, 'auto', 'default', dec12).id, 'christmas');
+
+  // UTC+7 rollover: 2026-12-04T18:00:00Z is already 2026-12-05 01:00 in Vietnam -> Christmas starts
+  const vnDec05Start = new Date('2026-12-04T18:00:00Z');
+  assert.equal(resolveActiveSeason(DEFAULT_SEASONAL_CAMPAIGNS, 'auto', 'default', vnDec05Start).id, 'christmas');
 
   const jan20 = new Date(2026, 0, 20); // Jan 20 -> Tet
   assert.equal(resolveActiveSeason(DEFAULT_SEASONAL_CAMPAIGNS, 'auto', 'default', jan20).id, 'tet');
@@ -167,27 +270,52 @@ test('resolveActiveSeason auto-detects seasonal campaigns by date and respects m
   assert.equal(resolveActiveSeason(DEFAULT_SEASONAL_CAMPAIGNS, 'manual', 'tet', dec12).id, 'tet');
 });
 
-test('resolveDaySlots applies active school-year weekly profile, date overrides, and booked collisions', () => {
+test('getUpcomingDates respects Vietnam UTC+7 date rollover', () => {
+  const dates = getUpcomingDates(new Date('2026-12-18T18:30:00Z'), 3);
+  assert.deepEqual(dates, ['2026-12-19', '2026-12-20', '2026-12-21']);
+});
+
+test('resolveDaySlots applies active school-year weekly profile, date overrides, booked collisions, and blocks past dates', () => {
   const schoolProfile = DEFAULT_SCHEDULE_PROFILES[0]; // Sat/Sun all day, Mon-Thu afternoon only
-  const monday = '2026-12-14'; // Monday
-  const sunday = '2026-12-13'; // Sunday
-  const examFriday = '2026-12-18'; // Closed override
+  const upcoming = getUpcomingDates(new Date(), 15).slice(1); // Strictly future dates
+  const findWeekday = (dow: number) =>
+    upcoming.find((iso) => {
+      const [y, m, d] = iso.split('-').map(Number);
+      return new Date(Date.UTC(y, m - 1, d)).getUTCDay() === dow;
+    })!;
+
+  const monday = findWeekday(1);
+  const sunday = findWeekday(0);
+  const examFriday = findWeekday(5);
+  const pastDate = '2020-01-05'; // Sunday in the past
+
+  const overrides: DateOverride[] = [
+    {
+      date: examFriday,
+      mode: 'closed',
+      reason: 'Lịch thi học kỳ trên trường',
+      enabledSlots: [],
+    },
+  ];
 
   const booked = [
     { bookingCode: 'NS1', date: sunday, slotId: 'evening' as const, status: 'deposited' as const, ownerUid: 'u1' },
   ];
 
-  const mondaySlots = resolveDaySlots(monday, schoolProfile, DEFAULT_DATE_OVERRIDES, booked);
+  const mondaySlots = resolveDaySlots(monday, schoolProfile, overrides, booked);
   assert.equal(mondaySlots.find((s) => s.slotId === 'morning')?.state, 'closed');
   assert.equal(mondaySlots.find((s) => s.slotId === 'afternoon')?.state, 'available');
   assert.equal(mondaySlots.find((s) => s.slotId === 'evening')?.state, 'closed');
 
-  const sundaySlots = resolveDaySlots(sunday, schoolProfile, DEFAULT_DATE_OVERRIDES, booked);
+  const sundaySlots = resolveDaySlots(sunday, schoolProfile, overrides, booked);
   assert.equal(sundaySlots.find((s) => s.slotId === 'morning')?.state, 'available');
   assert.equal(sundaySlots.find((s) => s.slotId === 'evening')?.state, 'booked');
 
-  const examSlots = resolveDaySlots(examFriday, schoolProfile, DEFAULT_DATE_OVERRIDES, booked);
+  const examSlots = resolveDaySlots(examFriday, schoolProfile, overrides, booked);
   assert.equal(examSlots.every((s) => s.state === 'closed'), true);
+
+  const pastSlots = resolveDaySlots(pastDate, schoolProfile, overrides, booked);
+  assert.equal(pastSlots.every((s) => s.state === 'closed'), true);
 });
 
 test('calculateGallerySelection computes extra retouch surcharge and generates RAW .CR2 scripts', () => {
@@ -300,6 +428,36 @@ test('getTodayVnIso respects UTC+7 Vietnam timezone rollover', () => {
   assert.equal(getTodayVnIso(new Date('2026-12-18T18:30:00Z')), '2026-12-19');
   // 2026-12-18T16:59:59Z is 2026-12-18 23:59:59 in Vietnam (UTC+7)
   assert.equal(getTodayVnIso(new Date('2026-12-18T16:59:59Z')), '2026-12-18');
+});
+
+test('getCurrentWeekendEndIso stays within the current Sunday', () => {
+  assert.equal(getCurrentWeekendEndIso('2026-12-28'), '2027-01-03');
+  assert.equal(getCurrentWeekendEndIso('2027-01-02'), '2027-01-03');
+  assert.equal(getCurrentWeekendEndIso('2027-01-03'), '2027-01-03');
+});
+
+test('confirmed cloud availability wins over stale local pending or cancelled booking', () => {
+  assert.equal(shouldPreserveConfirmedCloudSlot('booked', 'pending'), true);
+  assert.equal(shouldPreserveConfirmedCloudSlot('deposited', 'cancelled'), true);
+  assert.equal(shouldPreserveConfirmedCloudSlot('pending', 'deposited'), false);
+});
+
+test('slot claim conflict guard preserves another active booking', () => {
+  assert.equal(slotClaimBelongsToOtherActiveBooking('NS261201', 'NS261202', 'deposited'), true);
+  assert.equal(slotClaimBelongsToOtherActiveBooking('NS261201', 'NS261201', 'deposited'), false);
+  assert.equal(slotClaimBelongsToOtherActiveBooking('NS261201', 'NS261202', 'cancelled'), false);
+});
+
+test('custom campaign promo codes are detectable as collisions', () => {
+  assert.equal(hasCampaignPromoCodeCollision('tet2026', DEFAULT_SEASONAL_CAMPAIGNS), true);
+  assert.equal(hasCampaignPromoCodeCollision('custom-only', DEFAULT_SEASONAL_CAMPAIGNS), false);
+});
+
+test('admin status transitions require the full deposit when paid amount is partial', () => {
+  assert.equal(requiresCompletedDepositBeforeStatus('deposited', 50000, 200000), true);
+  assert.equal(requiresCompletedDepositBeforeStatus('shot', 200000, 200000), false);
+  assert.equal(requiresCompletedDepositBeforeStatus('pending', 0, 200000), false);
+  assert.equal(requiresCompletedDepositBeforeStatus('cancelled', 0, 200000), false);
 });
 
 test('isValidVietnamesePhone validates VN mobile/landline formats and rejects garbage', () => {

@@ -22,7 +22,7 @@ import {
   Upload,
   X,
 } from 'lucide-react';
-import { DragEvent, useEffect, useMemo, useState } from 'react';
+import { DragEvent, useEffect, useMemo, useRef, useState } from 'react';
 import {
   canAuthenticateAdminWorker,
   clearSavedAdminBridgeConfig,
@@ -67,15 +67,19 @@ interface AdminPhotosPanelProps {
   onUpdatePortfolioItem: (item: PortfolioItem) => void;
   onDeletePortfolioItem: (id: string) => void;
   onReorderPortfolio: (nextList: PortfolioItem[]) => void;
-  onUpdateBooking: (updated: BookingRecord) => void;
+  onUpdateBooking: (updated: BookingRecord, options?: { skipCloudSync?: boolean }) => void;
   onDeleteBooking: (bookingCode: string) => void;
-  onUpdateGallery: (updated: GalleryRecord, options?: { skipCloudSync?: boolean }) => void;
+  onUpdateGallery: (
+    updated: GalleryRecord,
+    options?: { skipCloudSync?: boolean; mergePhoto?: GalleryPhoto },
+  ) => void;
   onMergeCloudGalleries?: (incoming: GalleryRecord[]) => void;
   onOpenDppForCode?: (bookingCode: string) => void;
 }
 
 interface UploadQueueItem {
   id: string;
+  bookingCode: string;
   filename: string;
   folderType: DrivePhotoKind;
   status: 'uploading' | 'done' | 'skipped' | 'error';
@@ -137,7 +141,21 @@ export function AdminPhotosPanel({
   const [failedThumbIds, setFailedThumbIds] = useState<Record<string, boolean>>({});
 
   // Hero Cover & Portfolio state (Tab 2)
-  const [heroUrlInput, setHeroUrlInput] = useState(siteContent.heroCoverUrl || '');
+  const [heroUrlInput, setHeroUrlInput] = useState(
+    siteContent.heroCoverUrl && !siteContent.heroCoverUrl.startsWith('data:')
+      ? siteContent.heroCoverUrl
+      : '',
+  );
+  const galleriesRef = useRef<GalleryRecord[]>(galleries);
+  galleriesRef.current = galleries;
+
+  useEffect(() => {
+    setHeroUrlInput(
+      siteContent.heroCoverUrl && !siteContent.heroCoverUrl.startsWith('data:')
+        ? siteContent.heroCoverUrl
+        : '',
+    );
+  }, [siteContent.heroCoverUrl]);
   const [editingId, setEditingId] = useState<string | null>(null);
   const [title, setTitle] = useState('');
   const [category, setCategory] = useState<PackageCategory>('solo');
@@ -373,24 +391,30 @@ export function AdminPhotosPanel({
       });
 
       if (row.booking) {
-        onUpdateBooking({
-          ...row.booking,
+        onUpdateBooking(
+          {
+            ...row.booking,
+            rootFolderId: result.rootFolderId,
+            rawFolderId: result.rawFolderId,
+            retouchFolderId: result.retouchFolderId,
+            driveFolderUrl: result.driveFolderUrl,
+          },
+          { skipCloudSync: true },
+        );
+      }
+
+      const baseGallery = ensureLocalGalleryForRow(row);
+      onUpdateGallery(
+        {
+          ...baseGallery,
           rootFolderId: result.rootFolderId,
           rawFolderId: result.rawFolderId,
           retouchFolderId: result.retouchFolderId,
           driveFolderUrl: result.driveFolderUrl,
-        });
-      }
-
-      const baseGallery = ensureLocalGalleryForRow(row);
-      onUpdateGallery({
-        ...baseGallery,
-        rootFolderId: result.rootFolderId,
-        rawFolderId: result.rawFolderId,
-        retouchFolderId: result.retouchFolderId,
-        driveFolderUrl: result.driveFolderUrl,
-        updatedAtIso: new Date().toISOString(),
-      });
+          updatedAtIso: new Date().toISOString(),
+        },
+        { skipCloudSync: true },
+      );
 
       setSelectedCode(row.bookingCode);
       setBridgeFeedback(
@@ -414,7 +438,7 @@ export function AdminPhotosPanel({
       if (onMergeCloudGalleries) {
         onMergeCloudGalleries(list);
       } else {
-        list.forEach((g) => onUpdateGallery(g));
+        list.forEach((g) => onUpdateGallery(g, { skipCloudSync: true }));
       }
       setBridgeFeedback(`Đã đồng bộ ${list.length} thư viện ảnh từ Firestore (nostaldern-drive).`);
     } catch (err) {
@@ -427,8 +451,14 @@ export function AdminPhotosPanel({
   const handleUploadFilesToDrive = async (
     filesInput: FileList | File[] | null,
     folderType: DrivePhotoKind,
+    overrideBookingCode?: string,
   ) => {
-    if (!selectedCustomer || !filesInput || filesInput.length === 0) return;
+    const targetRow = overrideBookingCode
+      ? customerRows.find(
+          (r) => r.bookingCode.toUpperCase() === overrideBookingCode.toUpperCase(),
+        ) ?? null
+      : selectedCustomer;
+    if (!targetRow || !filesInput || filesInput.length === 0) return;
     setBridgeError(null);
     setBridgeFeedback(null);
 
@@ -441,7 +471,10 @@ export function AdminPhotosPanel({
     }
 
     const files = Array.from(filesInput);
-    let workingGallery = ensureLocalGalleryForRow(selectedCustomer);
+    const latestFromRef = galleriesRef.current.find(
+      (g) => g.bookingCode.toUpperCase() === targetRow.bookingCode.toUpperCase(),
+    );
+    let workingGallery = latestFromRef ?? ensureLocalGalleryForRow(targetRow);
     const existingNamesInFolder = new Set(
       workingGallery.photos
         .filter((p) => (p.folderType ?? 'raw') === folderType)
@@ -452,6 +485,7 @@ export function AdminPhotosPanel({
       const isDuplicate = existingNamesInFolder.has(f.name.trim().toLowerCase());
       return {
         id: `${Date.now()}-${idx}-${f.name}`,
+        bookingCode: targetRow.bookingCode,
         filename: f.name,
         folderType,
         status: isDuplicate ? 'skipped' : 'uploading',
@@ -460,7 +494,7 @@ export function AdminPhotosPanel({
     });
     setUploadQueue((prev) => [...queueBatch, ...prev].slice(0, 40));
 
-    let workingBooking = selectedCustomer.booking;
+    let workingBooking = targetRow.booking;
     let successCount = 0;
     let skippedCount = 0;
 
@@ -473,27 +507,38 @@ export function AdminPhotosPanel({
       }
       try {
         const uploaded = await uploadPhotoToDriveViaWorker({
-          bookingCode: selectedCustomer.bookingCode,
-          customerName: selectedCustomer.customerName,
-          packageName: selectedCustomer.packageName,
-          galleryPin: selectedCustomer.pin,
-          retouchQuota: selectedCustomer.retouchQuota,
-          balanceAmount: selectedCustomer.balanceAmount,
+          bookingCode: targetRow.bookingCode,
+          customerName: targetRow.customerName,
+          packageName: targetRow.packageName,
+          galleryPin: targetRow.pin,
+          retouchQuota: targetRow.retouchQuota,
+          balanceAmount: targetRow.balanceAmount,
           folderType,
           file,
         });
 
         existingNamesInFolder.add(uploaded.photo.filename.trim().toLowerCase());
+        const freshest = galleriesRef.current.find(
+          (g) => g.bookingCode.toUpperCase() === targetRow.bookingCode.toUpperCase(),
+        );
+        const baseForMerge = freshest ?? workingGallery;
+        const mergedPhotos = baseForMerge.photos.some((p) => p.id === uploaded.photo.id)
+          ? baseForMerge.photos.map((p) => (p.id === uploaded.photo.id ? uploaded.photo : p))
+          : [...baseForMerge.photos, uploaded.photo];
+
         workingGallery = {
-          ...workingGallery,
+          ...baseForMerge,
           rootFolderId: uploaded.folders.rootFolderId,
           rawFolderId: uploaded.folders.rawFolderId,
           retouchFolderId: uploaded.folders.retouchFolderId,
           driveFolderUrl: uploaded.folders.driveFolderUrl,
-          photos: [...workingGallery.photos, uploaded.photo],
+          photos: mergedPhotos,
           updatedAtIso: new Date().toISOString(),
         };
-        onUpdateGallery(workingGallery, { skipCloudSync: true });
+        onUpdateGallery(workingGallery, {
+          skipCloudSync: true,
+          mergePhoto: uploaded.photo,
+        });
 
         if (workingBooking) {
           workingBooking = {
@@ -503,7 +548,7 @@ export function AdminPhotosPanel({
             retouchFolderId: uploaded.folders.retouchFolderId,
             driveFolderUrl: uploaded.folders.driveFolderUrl,
           };
-          onUpdateBooking(workingBooking);
+          onUpdateBooking(workingBooking, { skipCloudSync: true });
         }
 
         successCount += 1;
@@ -522,7 +567,7 @@ export function AdminPhotosPanel({
       const folderLabel = folderType === 'retouch' ? '02_Retouch' : '01_Anh_Goc';
       const skipNote = skippedCount > 0 ? ` (bỏ qua ${skippedCount} ảnh trùng tên)` : '';
       setBridgeFeedback(
-        `Đã đẩy thành công ${successCount}/${files.length} ảnh vào thư mục ${folderLabel} của đơn ${selectedCustomer.bookingCode}${skipNote}.`,
+        `Đã đẩy thành công ${successCount}/${files.length} ảnh vào thư mục ${folderLabel} của đơn ${targetRow.bookingCode}${skipNote}.`,
       );
     }
   };
@@ -531,12 +576,25 @@ export function AdminPhotosPanel({
     const failedItems = uploadQueue.filter((q) => q.status === 'error' && q.file);
     if (failedItems.length === 0) return;
     setUploadQueue((prev) => prev.filter((q) => !(q.status === 'error' && q.file)));
-    const byFolder: Record<DrivePhotoKind, File[]> = { raw: [], retouch: [] };
+
+    const groupedByOrder = new Map<string, { raw: File[]; retouch: File[] }>();
     failedItems.forEach((item) => {
-      if (item.file) byFolder[item.folderType].push(item.file);
+      if (!item.file) return;
+      const code = item.bookingCode || selectedCustomer?.bookingCode || '';
+      if (!code) return;
+      const bucket = groupedByOrder.get(code) ?? { raw: [], retouch: [] };
+      bucket[item.folderType].push(item.file);
+      groupedByOrder.set(code, bucket);
     });
-    if (byFolder.raw.length > 0) await handleUploadFilesToDrive(byFolder.raw, 'raw');
-    if (byFolder.retouch.length > 0) await handleUploadFilesToDrive(byFolder.retouch, 'retouch');
+
+    for (const [code, bucket] of groupedByOrder.entries()) {
+      if (bucket.raw.length > 0) {
+        await handleUploadFilesToDrive(bucket.raw, 'raw', code);
+      }
+      if (bucket.retouch.length > 0) {
+        await handleUploadFilesToDrive(bucket.retouch, 'retouch', code);
+      }
+    }
   };
 
   const handleDropZone = (e: DragEvent<HTMLDivElement>, folderType: DrivePhotoKind) => {
@@ -615,7 +673,9 @@ export function AdminPhotosPanel({
       CATEGORY_OPTIONS.find((c) => c.id === category)?.label || 'Solo & Portrait';
 
     if (editingId) {
+      const existingItem = portfolio.find((p) => p.id === editingId);
       onUpdatePortfolioItem({
+        ...(existingItem ?? {}),
         id: editingId,
         title: title.trim(),
         category,
@@ -745,7 +805,9 @@ export function AdminPhotosPanel({
                 <div className="flex flex-wrap items-center gap-2.5">
                   <span
                     className={`font-mono-num text-xs font-semibold ${
-                      bridgeAuthReady ? 'text-emerald-700' : 'text-amber-700'
+                      bridgeAuthReady
+                        ? 'text-emerald-700 dark:text-emerald-400'
+                        : 'text-amber-700 dark:text-amber-300'
                     }`}
                   >
                     {bridgeAuthReady
@@ -760,7 +822,7 @@ export function AdminPhotosPanel({
                     <button
                       type="button"
                       onClick={handleClearSavedBridge}
-                      className="inline-flex items-center gap-1 whitespace-nowrap rounded-lg border border-hairline bg-canvas px-2.5 py-1 text-[11px] font-semibold text-red-700 hover:bg-red-50"
+                      className="inline-flex items-center gap-1 whitespace-nowrap rounded-lg border border-hairline bg-canvas px-2.5 py-1 text-[11px] font-semibold text-red-700 hover:bg-red-50 dark:text-red-300 dark:hover:bg-red-950/40"
                     >
                       <X className="h-3 w-3" />
                       Xóa khóa đã lưu
@@ -810,10 +872,10 @@ export function AdminPhotosPanel({
           {bridgeFeedback && (
             <div
               role="status"
-              className="flex items-start justify-between gap-3 rounded-xl border border-emerald-300 bg-emerald-50 px-4 py-3 text-xs text-emerald-950"
+              className="flex items-start justify-between gap-3 rounded-xl border border-emerald-300 bg-emerald-50 px-4 py-3 text-xs text-emerald-950 dark:border-emerald-700/60 dark:bg-emerald-950/40 dark:text-emerald-200"
             >
               <span className="flex items-center gap-2">
-                <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-700" />
+                <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-700 dark:text-emerald-400" />
                 {bridgeFeedback}
               </span>
               <button
@@ -829,7 +891,7 @@ export function AdminPhotosPanel({
           {bridgeError && (
             <div
               role="alert"
-              className="flex items-start justify-between gap-3 rounded-xl border border-red-300 bg-red-50 px-4 py-3 text-xs text-red-900"
+              className="flex items-start justify-between gap-3 rounded-xl border border-red-300 bg-red-50 px-4 py-3 text-xs text-red-900 dark:border-red-800/60 dark:bg-red-950/40 dark:text-red-200"
             >
               <span>{bridgeError}</span>
               <button
@@ -937,12 +999,12 @@ export function AdminPhotosPanel({
                             <p className="truncate text-xs text-ink-secondary">{row.packageName}</p>
                             <div className="mt-1.5 flex flex-wrap items-center gap-1.5 text-[11px]">
                               {row.driveReady ? (
-                                <span className="inline-flex items-center gap-1 font-semibold text-emerald-700">
+                                <span className="inline-flex items-center gap-1 font-semibold text-emerald-700 dark:text-emerald-400">
                                   <FolderCheck className="h-3.5 w-3.5" />
                                   Đã tạo thư mục Drive
                                 </span>
                               ) : (
-                                <span className="inline-flex items-center gap-1 font-semibold text-amber-700">
+                                <span className="inline-flex items-center gap-1 font-semibold text-amber-700 dark:text-amber-300">
                                   <FolderPlus className="h-3.5 w-3.5" />
                                   Chưa tạo thư mục Drive
                                 </span>
@@ -997,7 +1059,7 @@ export function AdminPhotosPanel({
                                 onClick={() => setConfirmDeleteCode(row.bookingCode)}
                                 aria-label={`Xóa đơn ${row.bookingCode}`}
                                 title={`Xóa đơn ${row.bookingCode}`}
-                                className="rounded-lg border border-hairline bg-surface p-1.5 text-ink-muted hover:border-red-300 hover:text-red-700"
+                                className="rounded-lg border border-hairline bg-surface p-1.5 text-ink-muted hover:border-red-300 hover:text-red-700 dark:hover:border-red-700 dark:hover:text-red-300"
                               >
                                 <Trash2 className="h-3.5 w-3.5" />
                               </button>
@@ -1113,7 +1175,7 @@ export function AdminPhotosPanel({
                               setConfirmDeleteCode(`header-${selectedCustomer.bookingCode}`)
                             }
                             aria-label={`Xóa đơn ${selectedCustomer.bookingCode}`}
-                            className="inline-flex items-center gap-1 whitespace-nowrap rounded-xl border border-hairline bg-canvas px-2.5 py-2 text-xs font-semibold text-ink-muted hover:border-red-300 hover:text-red-700"
+                            className="inline-flex items-center gap-1 whitespace-nowrap rounded-xl border border-hairline bg-canvas px-2.5 py-2 text-xs font-semibold text-ink-muted hover:border-red-300 hover:text-red-700 dark:hover:border-red-700 dark:hover:text-red-300"
                           >
                             <Trash2 className="h-3.5 w-3.5" />
                             Xóa đơn
@@ -1250,17 +1312,18 @@ export function AdminPhotosPanel({
                               className="flex items-center justify-between gap-2 rounded-lg bg-canvas px-3 py-1.5"
                             >
                               <span className="min-w-0 truncate font-mono-num text-[11px] text-ink">
-                                [{item.folderType === 'retouch' ? '02_Retouch' : '01_Anh_Goc'}]{' '}
+                                [{item.bookingCode} ·{' '}
+                                {item.folderType === 'retouch' ? '02_Retouch' : '01_Anh_Goc'}]{' '}
                                 {item.filename}
                               </span>
                               <span
                                 className={`shrink-0 font-mono-num text-[11px] font-semibold ${
                                   item.status === 'done'
-                                    ? 'text-emerald-700'
+                                    ? 'text-emerald-700 dark:text-emerald-400'
                                     : item.status === 'skipped'
-                                      ? 'text-amber-700'
+                                      ? 'text-amber-700 dark:text-amber-300'
                                       : item.status === 'error'
-                                        ? 'text-red-700'
+                                        ? 'text-red-700 dark:text-red-300'
                                         : 'text-season'
                                 }`}
                               >
@@ -1337,7 +1400,8 @@ export function AdminPhotosPanel({
                             photo,
                             activeBridge.workerUrl,
                           );
-                          const thumbBroken = failedThumbIds[photo.id];
+                          const thumbKey = `${photo.id}:${thumbSrc}`;
+                          const thumbBroken = failedThumbIds[thumbKey];
                           return (
                             <div
                               key={photo.id}
@@ -1351,7 +1415,7 @@ export function AdminPhotosPanel({
                                     referrerPolicy="no-referrer"
                                     loading="lazy"
                                     onError={() =>
-                                      setFailedThumbIds((prev) => ({ ...prev, [photo.id]: true }))
+                                      setFailedThumbIds((prev) => ({ ...prev, [thumbKey]: true }))
                                     }
                                     className="h-full w-full object-cover"
                                   />
@@ -1382,7 +1446,7 @@ export function AdminPhotosPanel({
                                     <span
                                       className={
                                         kind === 'retouch'
-                                          ? 'font-semibold text-emerald-700'
+                                          ? 'font-semibold text-emerald-700 dark:text-emerald-400'
                                           : 'text-ink-secondary'
                                       }
                                     >
@@ -1417,7 +1481,7 @@ export function AdminPhotosPanel({
                                     type="button"
                                     onClick={() => void handleDeleteDrivePhoto(photo)}
                                     aria-label={`Gỡ ảnh ${photo.filename} khỏi đơn ${selectedCustomer.bookingCode}`}
-                                    className="rounded-md p-1 text-red-700 hover:bg-red-50"
+                                    className="rounded-md p-1 text-red-700 hover:bg-red-50 dark:text-red-300 dark:hover:bg-red-950/40"
                                   >
                                     <Trash2 className="h-3.5 w-3.5" />
                                   </button>
@@ -1471,7 +1535,7 @@ export function AdminPhotosPanel({
                     setHeroUrlInput('');
                     onUpdateSiteContent({ ...siteContent, heroCoverUrl: '' });
                   }}
-                  className="inline-flex items-center gap-1.5 rounded-xl border border-hairline bg-canvas px-3 py-2 text-xs font-semibold text-red-700 hover:bg-red-50"
+                  className="inline-flex items-center gap-1.5 rounded-xl border border-hairline bg-canvas px-3 py-2 text-xs font-semibold text-red-700 hover:bg-red-50 dark:text-red-300 dark:hover:bg-red-950/40"
                 >
                   <Trash2 className="h-3.5 w-3.5" />
                   Xóa ảnh bìa
@@ -1729,7 +1793,7 @@ export function AdminPhotosPanel({
                 </div>
 
                 {formError && (
-                  <p role="alert" className="text-xs font-medium text-red-700 sm:col-span-2">
+                  <p role="alert" className="text-xs font-medium text-red-700 dark:text-red-300 sm:col-span-2">
                     {formError}
                   </p>
                 )}
@@ -1802,9 +1866,14 @@ export function AdminPhotosPanel({
                             </button>
                             <button
                               type="button"
-                              onClick={() => onDeletePortfolioItem(item.id)}
+                              onClick={() => {
+                                if (editingId === item.id) {
+                                  resetForm();
+                                }
+                                onDeletePortfolioItem(item.id);
+                              }}
                               aria-label={`Xóa ảnh ${item.title}`}
-                              className="rounded-lg border border-hairline bg-surface p-1.5 text-red-700 hover:bg-red-50"
+                              className="rounded-lg border border-hairline bg-surface p-1.5 text-red-700 hover:bg-red-50 dark:text-red-300 dark:hover:bg-red-950/40"
                             >
                               <Trash2 className="h-3.5 w-3.5" />
                             </button>

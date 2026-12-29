@@ -63,7 +63,7 @@ export function recommendPackageFromQuiz(
 ): { packageId: string; reason: string } {
   if (vibe === 'sport') {
     return {
-      packageId: groupSize === 'class' ? 'sport-match' : 'sport-action',
+      packageId: groupSize === 'class' ? 'tournament-pack' : 'match-standard',
       reason: 'Gói chuyên bắt nét chuyển động tốc độ cao trên sân đấu.',
     };
   }
@@ -79,7 +79,7 @@ export function recommendPackageFromQuiz(
   if (groupSize === 'duo_squad') {
     if (vibe === 'night_reels') {
       return {
-        packageId: 'photo-reels-combo',
+        packageId: 'creator-combo',
         reason: 'Có cả bộ ảnh lẫn clip Reels bắt trend để đăng TikTok.',
       };
     }
@@ -91,7 +91,7 @@ export function recommendPackageFromQuiz(
   // Solo
   if (vibe === 'night_reels') {
     return {
-      packageId: budget === 'high' ? 'photo-reels-combo' : 'solo-night',
+      packageId: budget === 'high' ? 'creator-combo' : 'solo-night',
       reason: 'Tối ưu chụp đêm quán cafe / phố đèn và quay dựng clip dọc.',
     };
   }
@@ -103,8 +103,8 @@ export function recommendPackageFromQuiz(
   }
   if (budget === 'high') {
     return {
-      packageId: 'solo-pro',
-      reason: 'Nhiều thời gian đổi 2–3 trang phục & 12 ảnh retouch kỹ.',
+      packageId: 'solo-plus',
+      reason: 'Chụp thoải mái 2 góc/concept và 8 ảnh retouch kỹ.',
     };
   }
   return {

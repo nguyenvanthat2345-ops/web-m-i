@@ -118,9 +118,10 @@ export interface UploadedDriveFile {
 }
 
 /**
- * Uploads an uncompressed original image file directly to a target Drive folder via multipart upload.
- * Uses Blob composition instead of allocating a duplicate Uint8Array copy so large RAW files stay
- * comfortably inside Cloudflare Workers' 128 MB isolate memory limit.
+ * Uploads an uncompressed original image or RAW file directly to Google Drive via
+ * Resumable Upload (`uploadType=resumable`), streaming `file.stream()` with zero full-file
+ * buffering so DSLR JPEGs (>5 MB) and RAW (.CR2/.CR3 up to 50 MB) upload reliably within
+ * Cloudflare Workers memory limits.
  */
 export async function uploadFileToDrive(
   env: WorkerEnv,
@@ -130,45 +131,55 @@ export async function uploadFileToDrive(
   fileData: Blob | Uint8Array,
 ): Promise<UploadedDriveFile> {
   const token = await getDriveAccessToken(env);
-  const boundary = `nostaldern_${crypto.randomUUID().replace(/-/g, '')}`;
-  const metadataJson = JSON.stringify({
-    name: filename,
-    parents: [folderId],
-  });
-
   const safeMime = (mimeType || 'application/octet-stream').replace(/[\r\n]/g, '');
-  const part1 =
-    `--${boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n${metadataJson}\r\n` +
-    `--${boundary}\r\nContent-Type: ${safeMime}\r\n\r\n`;
-  const part3 = `\r\n--${boundary}--`;
+  const totalBytes = fileData instanceof Uint8Array ? fileData.byteLength : fileData.size;
 
-  const filePayload: BlobPart =
-    fileData instanceof Uint8Array
-      ? (fileData as unknown as BlobPart)
-      : fileData;
-  const fallbackSize = fileData instanceof Uint8Array ? fileData.byteLength : fileData.size;
-  const multipartBlob = new Blob([part1, filePayload, part3], {
-    type: `multipart/related; boundary=${boundary}`,
-  });
-
-  const res = await fetch(
-    `${DRIVE_UPLOAD_API}/files?uploadType=multipart&fields=id,name,mimeType,size&supportsAllDrives=true`,
+  const initRes = await fetch(
+    `${DRIVE_UPLOAD_API}/files?uploadType=resumable&fields=id,name,mimeType,size&supportsAllDrives=true`,
     {
       method: 'POST',
       headers: {
         Authorization: `Bearer ${token}`,
-        'Content-Type': `multipart/related; boundary=${boundary}`,
+        'Content-Type': 'application/json; charset=UTF-8',
+        'X-Upload-Content-Type': safeMime,
+        'X-Upload-Content-Length': String(totalBytes),
       },
-      body: multipartBlob,
+      body: JSON.stringify({
+        name: filename,
+        parents: [folderId],
+      }),
     },
   );
 
-  if (!res.ok) {
-    const errText = await res.text();
-    throw new Error(`Drive upload failed (${res.status}): ${errText.slice(0, 200)}`);
+  if (!initRes.ok) {
+    const errText = await initRes.text();
+    throw new Error(`Drive resumable init failed (${initRes.status}): ${errText.slice(0, 200)}`);
   }
 
-  const uploaded = (await res.json()) as {
+  const uploadUrl = (initRes.headers.get('Location') || '').trim();
+  await initRes.body?.cancel().catch(() => {});
+  if (!uploadUrl || !uploadUrl.startsWith('https://')) {
+    throw new Error('Drive resumable init succeeded without a valid HTTPS Location header');
+  }
+
+  const uploadBody: BodyInit =
+    fileData instanceof Uint8Array ? (fileData as BodyInit) : fileData.stream();
+
+  const uploadRes = await fetch(uploadUrl, {
+    method: 'PUT',
+    headers: {
+      'Content-Type': safeMime,
+      'Content-Length': String(totalBytes),
+    },
+    body: uploadBody,
+  });
+
+  if (!uploadRes.ok) {
+    const errText = await uploadRes.text();
+    throw new Error(`Drive upload failed (${uploadRes.status}): ${errText.slice(0, 200)}`);
+  }
+
+  const uploaded = (await uploadRes.json()) as {
     id: string;
     name: string;
     mimeType?: string;
@@ -178,7 +189,7 @@ export async function uploadFileToDrive(
     id: uploaded.id,
     name: uploaded.name,
     mimeType: uploaded.mimeType || mimeType || 'image/jpeg',
-    size: Number(uploaded.size ?? fallbackSize) || fallbackSize,
+    size: Number(uploaded.size ?? totalBytes) || totalBytes,
   };
 }
 
@@ -235,22 +246,44 @@ export async function streamFileFromDrive(
   const metaPromise = options?.skipMeta
     ? Promise.resolve(null)
     : fetch(
-        `${DRIVE_API}/files/${encodeURIComponent(fileId)}?fields=name,mimeType,size&supportsAllDrives=true`,
+        `${DRIVE_API}/files/${encodeURIComponent(fileId)}?fields=name,mimeType,size,trashed&supportsAllDrives=true`,
         { headers: { Authorization: `Bearer ${token}` } },
       );
 
   const [metaRes, mediaRes] = await Promise.all([metaPromise, mediaPromise]);
 
-  if (!mediaRes.ok && mediaRes.status !== 206) {
-    throw new Error(`Drive file fetch failed (${mediaRes.status})`);
-  }
-
   let name = options?.fallbackName || `${fileId}.jpg`;
   let mimeType = mediaRes.headers.get('content-type') || 'application/octet-stream';
-  if (metaRes && metaRes.ok) {
-    const meta = (await metaRes.json()) as { name?: string; mimeType?: string };
+  if (metaRes) {
+    if (metaRes.status === 404) {
+      await mediaRes.body?.cancel().catch(() => {});
+      await metaRes.body?.cancel().catch(() => {});
+      throw new Error('FILE_TRASHED');
+    }
+    if (!metaRes.ok) {
+      await mediaRes.body?.cancel().catch(() => {});
+      await metaRes.body?.cancel().catch(() => {});
+      throw new Error(`Drive metadata fetch failed (${metaRes.status})`);
+    }
+    const meta = (await metaRes.json()) as {
+      name?: string;
+      mimeType?: string;
+      trashed?: boolean;
+    };
+    if (meta.trashed === true) {
+      await mediaRes.body?.cancel().catch(() => {});
+      throw new Error('FILE_TRASHED');
+    }
     if (meta.name) name = meta.name;
     if (meta.mimeType) mimeType = meta.mimeType;
+  }
+
+  if (!mediaRes.ok && mediaRes.status !== 206) {
+    await mediaRes.body?.cancel().catch(() => {});
+    if (mediaRes.status === 404) {
+      throw new Error('FILE_TRASHED');
+    }
+    throw new Error(`Drive file fetch failed (${mediaRes.status})`);
   }
 
   return { response: mediaRes, name, mimeType };
@@ -275,9 +308,13 @@ export async function streamPreviewThumbnailFromDrive(
   const token = await getDriveAccessToken(env);
 
   const metaRes = await fetch(
-    `${DRIVE_API}/files/${encodeURIComponent(fileId)}?fields=name,mimeType,thumbnailLink&supportsAllDrives=true`,
+    `${DRIVE_API}/files/${encodeURIComponent(fileId)}?fields=name,mimeType,thumbnailLink,trashed&supportsAllDrives=true`,
     { headers: { Authorization: `Bearer ${token}` } },
   );
+  if (metaRes.status === 404) {
+    await metaRes.body?.cancel().catch(() => {});
+    throw new Error('FILE_TRASHED');
+  }
   if (!metaRes.ok) {
     throw new Error(`Drive metadata fetch failed (${metaRes.status})`);
   }
@@ -286,7 +323,11 @@ export async function streamPreviewThumbnailFromDrive(
     name?: string;
     mimeType?: string;
     thumbnailLink?: string;
+    trashed?: boolean;
   };
+  if (meta.trashed === true) {
+    throw new Error('FILE_TRASHED');
+  }
   const resizedThumbUrl = buildResizedDriveThumbnailUrl(meta.thumbnailLink, maxDimension);
   if (!resizedThumbUrl) {
     throw new Error('THUMBNAIL_PENDING');

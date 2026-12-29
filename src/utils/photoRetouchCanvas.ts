@@ -4,6 +4,10 @@ function clampByte(v: number): number {
   return v < 0 ? 0 : v > 255 ? 255 : Math.round(v);
 }
 
+function clampChannel(v: number): number {
+  return v < 0 ? 0 : v > 255 ? 255 : v;
+}
+
 function clampRange(v: number, min: number, max: number): number {
   if (!Number.isFinite(v)) return 0;
   return Math.max(min, Math.min(max, v));
@@ -23,6 +27,135 @@ export function sanitizeAdjustments(raw: Partial<RetouchAdjustments>): RetouchAd
     vignette: clampRange(Number(raw.vignette ?? 0), 0, 50),
     skinSmooth: clampRange(Number(raw.skinSmooth ?? 0), 0, 40),
   };
+}
+
+/**
+ * Pure RGBA buffer processor shared by Canvas rendering and unit tests.
+ * Clamps channels at tone-stage boundaries so shadow pixels never invert into neon artifacts.
+ */
+export function applyRetouchToImageData(
+  data: Uint8ClampedArray,
+  outW: number,
+  outH: number,
+  adjustments: RetouchAdjustments,
+  softData: Uint8ClampedArray | null = null,
+): void {
+  const safe = sanitizeAdjustments(adjustments);
+
+  const expMul = Math.pow(2, safe.exposure / 32);
+  const contrastFactor = 1 + safe.contrast / 55;
+  const highlightAmt = safe.highlights / 100;
+  const shadowAmt = safe.shadows / 100;
+  const warmthR = safe.warmth * 0.9;
+  const warmthB = -safe.warmth * 0.9;
+  const tintG = -safe.tint * 0.7;
+  const tintRB = safe.tint * 0.35;
+  const satFactor = 1 + safe.saturation / 60;
+  const vibFactor = safe.vibrance / 65;
+  const fadeFloor = safe.fade * 1.15;
+  const vignetteStrength = safe.vignette / 100;
+  const skinAlpha = (safe.skinSmooth / 40) * 0.42;
+
+  const cx = outW * 0.5;
+  const cy = outH * 0.5;
+  const maxDistSq = cx * cx + cy * cy || 1;
+
+  for (let y = 0; y < outH; y += 1) {
+    const dy = y - cy;
+    const dySq = dy * dy;
+    const rowOffset = y * outW;
+    for (let x = 0; x < outW; x += 1) {
+      const i = (rowOffset + x) * 4;
+      let r = data[i];
+      let g = data[i + 1];
+      let b = data[i + 2];
+
+      // 1. Selective skin smoothing (natural warm skin tones only, preserves eyes/hair/text)
+      if (softData && skinAlpha > 0) {
+        const isWarmSkin =
+          r > 75 &&
+          g > 45 &&
+          b > 25 &&
+          r > g &&
+          r > b &&
+          r - Math.min(g, b) > 12 &&
+          r - g < 105;
+        if (isWarmSkin) {
+          r = r * (1 - skinAlpha) + softData[i] * skinAlpha;
+          g = g * (1 - skinAlpha) + softData[i + 1] * skinAlpha;
+          b = b * (1 - skinAlpha) + softData[i + 2] * skinAlpha;
+        }
+      }
+
+      // 2. Exposure & White Balance (Warmth / Tint) — clamp to [0, 255] before luminance math
+      r = clampChannel(r * expMul + warmthR + tintRB);
+      g = clampChannel(g * expMul + tintG);
+      b = clampChannel(b * expMul + warmthB + tintRB);
+
+      // 3. Shadows & Highlights tone recovery
+      const lum = (0.299 * r + 0.587 * g + 0.114 * b) / 255;
+      if (shadowAmt !== 0) {
+        const shadowWeight = Math.pow(Math.max(0, 1 - lum), 1.8);
+        const lift = shadowAmt * 72 * shadowWeight;
+        r += lift;
+        g += lift;
+        b += lift;
+      }
+      if (highlightAmt !== 0) {
+        const hiWeight = Math.pow(Math.max(0, lum), 2.1);
+        const shift = highlightAmt * 68 * hiWeight;
+        r += shift;
+        g += shift;
+        b += shift;
+      }
+
+      // 4. Contrast around midpoint
+      if (safe.contrast !== 0) {
+        r = (r - 128) * contrastFactor + 128;
+        g = (g - 128) * contrastFactor + 128;
+        b = (b - 128) * contrastFactor + 128;
+      }
+
+      // Clamp channels to [0, 255] before Saturation & Vibrance to prevent negative-channel sign flips
+      r = clampChannel(r);
+      g = clampChannel(g);
+      b = clampChannel(b);
+
+      // 5. Saturation & Vibrance (vibrance boosts muted tones without oversaturating skin)
+      if (safe.saturation !== 0 || safe.vibrance !== 0) {
+        const gray = 0.299 * r + 0.587 * g + 0.114 * b;
+        const maxC = Math.max(r, g, b);
+        const minC = Math.min(r, g, b);
+        const currentSat = maxC > 0 ? clampRange((maxC - minC) / maxC, 0, 1) : 0;
+        const dynamicMul = Math.max(0, satFactor + vibFactor * (1 - currentSat));
+        r = clampChannel(gray + (r - gray) * dynamicMul);
+        g = clampChannel(gray + (g - gray) * dynamicMul);
+        b = clampChannel(gray + (b - gray) * dynamicMul);
+      }
+
+      // 6. Soft film fade (lifts deep blacks cleanly)
+      if (fadeFloor > 0) {
+        const scale = (255 - fadeFloor) / 255;
+        r = fadeFloor + r * scale;
+        g = fadeFloor + g * scale;
+        b = fadeFloor + b * scale;
+      }
+
+      // 7. Radial Vignette
+      if (vignetteStrength > 0) {
+        const dx = x - cx;
+        const distNorm = (dx * dx + dySq) / maxDistSq;
+        const vig = 1 - vignetteStrength * 0.65 * Math.pow(distNorm, 1.4);
+        r *= vig;
+        g *= vig;
+        b *= vig;
+      }
+
+      data[i] = clampByte(r);
+      data[i + 1] = clampByte(g);
+      data[i + 2] = clampByte(b);
+    }
+  }
 }
 
 /**
@@ -72,118 +205,7 @@ export function renderRetouchedImageToCanvas(
   }
 
   const imageData = ctx.getImageData(0, 0, outW, outH);
-  const data = imageData.data;
-
-  const expMul = Math.pow(2, safe.exposure / 32);
-  const contrastFactor = 1 + safe.contrast / 55;
-  const highlightAmt = safe.highlights / 100;
-  const shadowAmt = safe.shadows / 100;
-  const warmthR = safe.warmth * 0.9;
-  const warmthB = -safe.warmth * 0.9;
-  const tintG = -safe.tint * 0.7;
-  const tintRB = safe.tint * 0.35;
-  const satFactor = 1 + safe.saturation / 60;
-  const vibFactor = safe.vibrance / 65;
-  const fadeFloor = safe.fade * 1.15;
-  const vignetteStrength = safe.vignette / 100;
-  const skinAlpha = (safe.skinSmooth / 40) * 0.42;
-
-  const cx = outW * 0.5;
-  const cy = outH * 0.5;
-  const maxDistSq = cx * cx + cy * cy || 1;
-
-  for (let y = 0; y < outH; y += 1) {
-    const dy = y - cy;
-    const dySq = dy * dy;
-    const rowOffset = y * outW;
-    for (let x = 0; x < outW; x += 1) {
-      const i = (rowOffset + x) * 4;
-      let r = data[i];
-      let g = data[i + 1];
-      let b = data[i + 2];
-
-      // 1. Selective skin smoothing (natural warm skin tones only, preserves eyes/hair/text)
-      if (softData && skinAlpha > 0) {
-        const isWarmSkin =
-          r > 75 &&
-          g > 45 &&
-          b > 25 &&
-          r > g &&
-          r > b &&
-          r - Math.min(g, b) > 12 &&
-          r - g < 105;
-        if (isWarmSkin) {
-          r = r * (1 - skinAlpha) + softData[i] * skinAlpha;
-          g = g * (1 - skinAlpha) + softData[i + 1] * skinAlpha;
-          b = b * (1 - skinAlpha) + softData[i + 2] * skinAlpha;
-        }
-      }
-
-      // 2. Exposure & White Balance (Warmth / Tint)
-      r = r * expMul + warmthR + tintRB;
-      g = g * expMul + tintG;
-      b = b * expMul + warmthB + tintRB;
-
-      // 3. Shadows & Highlights tone recovery
-      const lum = (0.299 * r + 0.587 * g + 0.114 * b) / 255;
-      if (shadowAmt !== 0) {
-        const shadowWeight = Math.pow(Math.max(0, 1 - lum), 1.8);
-        const lift = shadowAmt * 72 * shadowWeight;
-        r += lift;
-        g += lift;
-        b += lift;
-      }
-      if (highlightAmt !== 0) {
-        const hiWeight = Math.pow(Math.max(0, lum), 2.1);
-        const shift = highlightAmt * 68 * hiWeight;
-        r += shift;
-        g += shift;
-        b += shift;
-      }
-
-      // 4. Contrast around midpoint
-      if (safe.contrast !== 0) {
-        r = (r - 128) * contrastFactor + 128;
-        g = (g - 128) * contrastFactor + 128;
-        b = (b - 128) * contrastFactor + 128;
-      }
-
-      // 5. Saturation & Vibrance (vibrance boosts muted tones without oversaturating skin)
-      if (safe.saturation !== 0 || safe.vibrance !== 0) {
-        const gray = 0.299 * r + 0.587 * g + 0.114 * b;
-        const maxC = Math.max(r, g, b);
-        const minC = Math.min(r, g, b);
-        const currentSat = maxC > 0 ? (maxC - minC) / maxC : 0;
-        const dynamicMul = satFactor + vibFactor * (1 - currentSat);
-        r = gray + (r - gray) * dynamicMul;
-        g = gray + (g - gray) * dynamicMul;
-        b = gray + (b - gray) * dynamicMul;
-      }
-
-      // 6. Soft film fade (lifts deep blacks cleanly)
-      if (fadeFloor > 0) {
-        const scale = (255 - fadeFloor) / 255;
-        r = fadeFloor + r * scale;
-        g = fadeFloor + g * scale;
-        b = fadeFloor + b * scale;
-      }
-
-      // 7. Radial Vignette
-      if (vignetteStrength > 0) {
-        const dx = x - cx;
-        const distNorm = (dx * dx + dySq) / maxDistSq;
-        const vig = 1 - vignetteStrength * 0.65 * Math.pow(distNorm, 1.4);
-        r *= vig;
-        g *= vig;
-        b *= vig;
-      }
-
-      data[i] = clampByte(r);
-      data[i + 1] = clampByte(g);
-      data[i + 2] = clampByte(b);
-    }
-  }
-
+  applyRetouchToImageData(imageData.data, outW, outH, safe, softData);
   ctx.putImageData(imageData, 0, 0);
 }
 

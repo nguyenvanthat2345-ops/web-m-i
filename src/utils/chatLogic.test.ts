@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { commitStrictChatWrites } from '../services/chatStore';
 import { ChatMessage, ChatThread } from '../types/studio';
 import {
   countTotalUnreadForAdmin,
@@ -60,6 +61,60 @@ test('mergeChatMessagesIdempotent deduplicates by id and sorts chronologically',
   assert.equal(merged.length, 2);
   assert.equal(merged[0].id, 'msg_1');
   assert.equal(merged[1].id, 'msg_2');
+});
+
+test('strict chat persistence stages thread and message together and commits once', async () => {
+  const thread: ChatThread = {
+    threadId: 'chat_0123456789abcdef0123456789abcdef',
+    customerName: 'Minh Anh',
+    customerPhone: '0942035977',
+    bookingCode: '',
+    status: 'open',
+    lastMessage: 'Xin chào',
+    lastMessageAtIso: '2026-12-28T10:00:00.000Z',
+    unreadByAdmin: 1,
+    unreadByCustomer: 0,
+    createdAtIso: '2026-12-28T10:00:00.000Z',
+  };
+  const message: ChatMessage = {
+    id: 'msg_0123456789abcdef0123456789abcdef',
+    threadId: thread.threadId,
+    sender: 'customer',
+    senderName: thread.customerName,
+    text: thread.lastMessage,
+    createdAtIso: thread.lastMessageAtIso,
+  };
+  const threadRef = { path: `chat_threads/${thread.threadId}` };
+  const messageRef = { path: `chat_threads/${thread.threadId}/messages/${message.id}` };
+  const writes: Array<{ ref: unknown; data: Record<string, unknown>; options?: unknown }> = [];
+  let commitCount = 0;
+  const batch = {
+    set(ref: unknown, data: unknown, options?: unknown) {
+      writes.push({ ref, data: data as Record<string, unknown>, options });
+    },
+    async commit() {
+      commitCount += 1;
+    },
+  } as unknown as Parameters<typeof commitStrictChatWrites>[0];
+
+  await commitStrictChatWrites(
+    batch,
+    threadRef as unknown as Parameters<typeof commitStrictChatWrites>[1],
+    messageRef as unknown as Parameters<typeof commitStrictChatWrites>[2],
+    thread,
+    message,
+  );
+
+  assert.equal(writes.length, 2);
+  assert.equal(writes[0].ref, threadRef);
+  assert.equal(writes[0].data.lastMessage, message.text);
+  assert.ok('updatedAt' in writes[0].data);
+  assert.deepEqual(writes[0].options, { merge: true });
+  assert.equal(writes[1].ref, messageRef);
+  assert.equal(writes[1].data.text, message.text);
+  assert.ok('createdAt' in writes[1].data);
+  assert.equal(writes[1].options, undefined);
+  assert.equal(commitCount, 1);
 });
 
 test('sortChatThreads prioritizes open threads by latest timestamp and sums admin unread counts', () => {
